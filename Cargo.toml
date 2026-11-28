@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["ferux-core", "kernel", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Diafyx/ferux"
+publish = false
+
+# Lints for every crate except ferux-core. ferux-core is the only crate that
+# may contain unsafe code, so it has its own copy of these lints in its
+# Cargo.toml, without the unsafe_code rule.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"

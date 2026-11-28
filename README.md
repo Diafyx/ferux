@@ -2,6 +2,7 @@
 
 A general-purpose operating system written in Rust, engineered for safety and correctness.
 
+[![CI](https://github.com/Diafyx/ferux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Diafyx/ferux/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 > **Status: pre-alpha.** Ferux does not boot yet. There is no release, and nothing here is ready for real use.
@@ -36,7 +37,38 @@ The current milestone and its issues are on the [milestones page](https://github
 
 ## Getting started
 
-There is nothing to build yet. Build and run instructions arrive with the Rust workspace and the build runner in milestone 0.1.0.
+You need [rustup](https://rustup.rs/). The toolchain is pinned in `rust-toolchain.toml`. Install it from the repository root:
+
+```sh
+rustup toolchain install
+```
+
+The workspace has three crates:
+
+| Crate | Purpose |
+|---|---|
+| `kernel` | The kernel, built for the `x86_64-unknown-none` target |
+| `ferux-core` | The trusted core, the only crate that may contain `unsafe` code |
+| `xtask` | The build tool, run with `cargo xtask` |
+
+Build the kernel:
+
+```sh
+cargo build -p kernel --target x86_64-unknown-none
+```
+
+### Checks
+
+CI runs these checks on every pull request. Run them locally before you push:
+
+```sh
+cargo fmt --all --check
+cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
+cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
+cargo test --workspace --exclude kernel
+```
+
+CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`).
 
 ## Contributing
 

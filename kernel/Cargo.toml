@@ -1,0 +1,19 @@
+[package]
+name = "kernel"
+description = "The Ferux kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# The kernel is built only for x86_64-unknown-none and has no host test
+# harness.
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

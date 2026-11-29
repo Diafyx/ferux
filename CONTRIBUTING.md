@@ -30,7 +30,7 @@ Every other issue uses these sections, in this order:
 
 1. Create a branch from `main` named `<type>/<issue>-<short-slug>`, for example `feat/7-serial-logging`. The type is one of `feat`, `fix`, `docs`, `test`, `ci`, `build`, `chore`, `perf` or `refactor`.
 2. Keep the change to the scope of one issue, with its tests and documentation.
-3. Run the checks locally before you push. The commands are listed in the README once the Rust workspace exists.
+3. Run the checks locally before you push. The commands are listed in the [README](README.md#checks).
 4. Open a pull request against `main`. Fill in every section of the pull request template, and link the issue with `Closes #<number>`.
 5. A pull request is merged when CI passes, every review thread is resolved, and a maintainer approves the change. Pull requests are merged with squash merge, so the pull request title becomes the commit message on `main`.
 6. To fix review comments, add new commits to the same branch. Do not force-push after review has started unless a maintainer asks for it.
@@ -80,7 +80,7 @@ Ferux's safety promise depends on these rules:
 - Keep `unsafe` blocks as small as possible, and expose them through safe functions.
 - A pull request that adds or changes `unsafe` code says so in its description and explains why safe code is not enough.
 
-Once the Rust workspace exists, CI checks the first two rules with Clippy (`undocumented_unsafe_blocks` and `missing_safety_doc`) and reports how much `unsafe` code exists.
+The build checks the first three rules. The compiler rejects `unsafe` code outside `ferux-core`. Clippy rejects an `unsafe` block without a `// SAFETY:` comment (`undocumented_unsafe_blocks`) and a public `unsafe fn` without a `# Safety` section (`missing_safety_doc`). CI also reports how much `unsafe` code `ferux-core` contains.
 
 ## Code style and tests
 

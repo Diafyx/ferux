@@ -13,3 +13,16 @@ updates:
     labels:
       - dependencies
       - "area: ci"
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: build
+    labels:
+      - dependencies
+      - "area: build"

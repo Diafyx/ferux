@@ -35,8 +35,6 @@ It does three things:
 
 The download uses the `curl` and `tar` programs, which Windows 10 and later, Linux and macOS provide.
 
-The kernel has no boot entry point yet, so the linker warns that it cannot find the entry symbol `_start`. This is expected until the kernel has an entry point.
-
 To build only the kernel, run `cargo build -p kernel --target x86_64-unknown-none`.
 
 ### Updating Limine
@@ -61,7 +59,9 @@ Then build and boot Ferux:
 cargo xtask run
 ```
 
-QEMU starts with the boot directory as a drive and the serial port on the terminal. Limine starts, loads the kernel and prints its progress on the serial port. The kernel has no entry point yet, so the CPU stops with a fault after Limine starts it. QEMU then exits, because it runs with `-no-reboot`.
+QEMU starts with the boot directory as a drive and the serial port on the terminal. Limine starts, loads the kernel and prints its progress on the serial port. The kernel then writes its log there and halts. The chapter [Boot and serial output](boot.md) shows what the output looks like.
+
+QEMU keeps running after the kernel halts. Stop it with Ctrl+C in the terminal, or close its window. QEMU runs with `-no-reboot`, so if the CPU resets after a fatal error, QEMU exits instead of starting again.
 
 Arguments after `--` are passed to QEMU. For example, to run without a window:
 

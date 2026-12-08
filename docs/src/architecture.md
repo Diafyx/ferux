@@ -8,8 +8,8 @@ The source is one Cargo workspace with three crates:
 
 | Crate | Kind | Purpose |
 |---|---|---|
-| `kernel` | `no_std` binary for `x86_64-unknown-none` | The kernel. It does not boot yet and contains only a panic handler. |
-| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It is empty today. |
+| `kernel` | `no_std` binary for `x86_64-unknown-none` | The kernel. It boots, writes its log to the serial port and halts. |
+| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the Limine requests, port I/O, the serial driver and a spin lock. |
 | `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files and runs Ferux in QEMU. |
 
 `x86_64-unknown-none` is a built-in Rust target for 64-bit x86 code that runs without an operating system underneath. Code for this target has no standard library. It uses `core`, the part of the Rust library that needs no operating system.
@@ -32,7 +32,7 @@ The rules cover Ferux's own code. Dependencies and the Rust compiler are trusted
 
 ## Rules for `unsafe` code
 
-1. `unsafe` code is allowed only in `ferux-core`. This includes `unsafe` attributes. For example, an entry point that the bootloader calls by name needs `#[unsafe(no_mangle)]`, so it is defined in `ferux-core`.
+1. `unsafe` code is allowed only in `ferux-core`. This includes `unsafe` attributes. For example, an entry point that the bootloader calls by name needs `#[unsafe(no_mangle)]`, so `ferux-core` provides it as the macro `entry_point!`. A macro from `ferux-core` can place `unsafe` code into another crate, so every macro it exports is reviewed as trusted code. See [The entry point](boot.md#the-entry-point).
 2. Every `unsafe` block has a `// SAFETY:` comment directly above it. The comment states which conditions the block relies on and why they hold.
 3. Every public `unsafe fn` has a `# Safety` section in its documentation. The section lists what the caller must guarantee.
 4. `unsafe` blocks are as small as possible and are exposed through safe functions.
@@ -59,4 +59,4 @@ The compiler and Clippy check the first three rules on every build. The lints ar
 
 `kernel` and `xtask` also state `#![forbid(unsafe_code)]` in their source, so the rule is visible where the code is.
 
-CI also counts the `unsafe` blocks, functions, implementations, traits and `extern` blocks in `ferux-core` on every pull request. It shows the counts in the summary of the `Unsafe count` job.
+CI also counts the `unsafe` blocks, functions, implementations, traits, `extern` blocks and attributes in `ferux-core` on every pull request. It shows the counts in the summary of the `Unsafe count` job.

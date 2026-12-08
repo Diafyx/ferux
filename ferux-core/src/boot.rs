@@ -1,0 +1,289 @@
+//! Booting through the Limine boot protocol.
+//!
+//! The kernel asks Limine for information with *requests*: structures with a
+//! fixed ID that Limine finds in the loaded kernel image. Before it starts the
+//! kernel, Limine writes a pointer to its *response* into each request it
+//! understood. The layouts and IDs follow the Limine protocol specification:
+//! <https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md>
+//!
+//! The kernel defines its entry point with [`entry_point!`]. Ferux reads the
+//! responses only after entry and never writes to them.
+
+use core::cell::UnsafeCell;
+use core::ffi::{CStr, c_char};
+use core::{ptr, slice};
+
+/// The base revision of the protocol that Ferux is written for.
+const BASE_REVISION: u64 = 6;
+
+/// The first two values of every request ID.
+const COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
+
+/// The base revision tag. Limine sets the third value to 0 if it supports the
+/// requested revision, and the second value to the revision it used.
+#[used]
+static BASE_REVISION_TAG: BaseRevisionTag = BaseRevisionTag(UnsafeCell::new([
+    0xf956_2b2d_5c95_a6c8,
+    0x6a7b_3849_4453_6bdc,
+    BASE_REVISION,
+]));
+
+#[used]
+static BOOTLOADER_INFO_REQUEST: Request<BootloaderInfoResponse> =
+    Request::new([0xf550_38d8_e2a1_202f, 0x2794_26fc_f5f5_9740]);
+
+#[used]
+static MEMORY_MAP_REQUEST: Request<MemoryMapResponse> =
+    Request::new([0x67cf_3d9d_378a_806f, 0xe304_acdf_c50c_3c62]);
+
+#[repr(C, align(8))]
+struct BaseRevisionTag(UnsafeCell<[u64; 3]>);
+
+// SAFETY: Limine writes the tag before the kernel starts. Afterwards, Ferux
+// only reads it, so sharing it between threads is sound.
+unsafe impl Sync for BaseRevisionTag {}
+
+/// A request: the ID, the request revision, and the response pointer that
+/// Limine fills in. Every request here has revision 0.
+#[repr(C, align(8))]
+struct Request<T> {
+    id: [u64; 4],
+    revision: u64,
+    response: UnsafeCell<*const T>,
+}
+
+// SAFETY: Limine writes the response pointer before the kernel starts.
+// Afterwards, Ferux only reads it, and the response is never written either,
+// so sharing the request between threads is sound.
+unsafe impl<T> Sync for Request<T> {}
+
+impl<T> Request<T> {
+    const fn new(id: [u64; 2]) -> Self {
+        Self {
+            id: [COMMON_MAGIC[0], COMMON_MAGIC[1], id[0], id[1]],
+            revision: 0,
+            response: UnsafeCell::new(ptr::null()),
+        }
+    }
+
+    /// The response, if Limine answered the request.
+    fn response(&self) -> Option<&'static T> {
+        // SAFETY: The pointer is valid to read, because it is a field of this
+        // request. Limine wrote it before the kernel started, which the
+        // compiler cannot see, so the read is volatile.
+        let response = unsafe { ptr::read_volatile(self.response.get()) };
+        // SAFETY: A pointer that Limine set points to a response of type `T`,
+        // as the protocol specifies for this request ID. Responses are in
+        // bootloader-reclaimable memory, which Ferux never reuses yet, so they
+        // stay valid for the rest of the run. Nothing writes to them.
+        unsafe { response.as_ref() }
+    }
+}
+
+#[repr(C)]
+struct BootloaderInfoResponse {
+    revision: u64,
+    name: *const c_char,
+    version: *const c_char,
+}
+
+#[repr(C)]
+struct MemoryMapResponse {
+    revision: u64,
+    entry_count: u64,
+    entries: *const *const MemoryMapEntry,
+}
+
+#[repr(C)]
+struct MemoryMapEntry {
+    base: u64,
+    length: u64,
+    kind: u64,
+}
+
+/// Defines the kernel entry point that Limine starts.
+///
+/// The argument is the kernel's main function, `fn() -> !`. The entry point
+/// checks the base revision, then calls it.
+///
+/// ```ignore
+/// ferux_core::entry_point!(kernel_main);
+///
+/// fn kernel_main() -> ! {
+///     ferux_core::cpu::halt_forever()
+/// }
+/// ```
+#[macro_export]
+macro_rules! entry_point {
+    ($main:path) => {
+        /// The entry point. Limine jumps here, and the linker uses `_start`
+        /// as the executable's entry address.
+        #[unsafe(no_mangle)]
+        extern "C" fn _start() -> ! {
+            let main: fn() -> ! = $main;
+            $crate::boot::start(main)
+        }
+    };
+}
+
+/// Runs the kernel's main function after checking the base revision.
+/// [`entry_point!`] calls it. Do not call it yourself.
+#[doc(hidden)]
+pub fn start(main: fn() -> !) -> ! {
+    if read_base_revision_tag()[2] != 0 {
+        // The responses may not have the layout that Ferux expects, so stop
+        // here. Report it on the serial port if there is one.
+        let serial = &crate::serial::COM1;
+        if serial.init().is_ok() {
+            serial.write_fmt(format_args!(
+                "\nerror: the bootloader does not support Limine base revision {BASE_REVISION}\n"
+            ));
+        }
+        crate::cpu::halt_forever();
+    }
+    main()
+}
+
+fn read_base_revision_tag() -> [u64; 3] {
+    // SAFETY: The tag is a static, so the pointer is valid to read. Limine
+    // wrote the tag before the kernel started, which the compiler cannot see,
+    // so the read is volatile.
+    unsafe { ptr::read_volatile(BASE_REVISION_TAG.0.get()) }
+}
+
+/// The base revision that Limine used to load Ferux. Limine sets it in the
+/// second value of the tag, and Ferux only runs if it is [`BASE_REVISION`].
+pub fn base_revision() -> u64 {
+    let tag = read_base_revision_tag();
+    // A bootloader that does not report the revision leaves the magic value.
+    if tag[1] == 0x6a7b_3849_4453_6bdc {
+        BASE_REVISION
+    } else {
+        tag[1]
+    }
+}
+
+/// The name and version of the bootloader.
+pub struct BootloaderInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+}
+
+/// Returns the bootloader's name and version, if Limine provided them.
+pub fn bootloader_info() -> Option<BootloaderInfo> {
+    let response = BOOTLOADER_INFO_REQUEST.response()?;
+    // SAFETY: The protocol specifies both pointers as non-null pointers to
+    // 0-terminated strings in bootloader-reclaimable memory, which stays
+    // valid and unchanged for the rest of the run (see `Request::response`).
+    let (name, version) = unsafe {
+        (
+            CStr::from_ptr(response.name),
+            CStr::from_ptr(response.version),
+        )
+    };
+    Some(BootloaderInfo {
+        name: name.to_str().unwrap_or("(not ASCII)"),
+        version: version.to_str().unwrap_or("(not ASCII)"),
+    })
+}
+
+/// The kind of a memory region, as Limine reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryKind {
+    /// Free RAM.
+    Usable,
+    /// Reserved by the firmware or the hardware.
+    Reserved,
+    /// ACPI tables, which can be reused once they are no longer needed.
+    AcpiReclaimable,
+    /// ACPI non-volatile storage.
+    AcpiNvs,
+    /// Memory that does not work reliably.
+    BadMemory,
+    /// Data from the bootloader, such as these responses. Reusable once it is
+    /// no longer needed.
+    BootloaderReclaimable,
+    /// The kernel and its modules.
+    ExecutableAndModules,
+    /// The framebuffer.
+    Framebuffer,
+    /// Reserved, but mapped by the bootloader, such as ACPI and EFI runtime
+    /// data.
+    ReservedMapped,
+    /// A kind that this version of Ferux does not know.
+    Unknown(u64),
+}
+
+impl MemoryKind {
+    fn from_raw(raw: u64) -> Self {
+        match raw {
+            0 => Self::Usable,
+            1 => Self::Reserved,
+            2 => Self::AcpiReclaimable,
+            3 => Self::AcpiNvs,
+            4 => Self::BadMemory,
+            5 => Self::BootloaderReclaimable,
+            6 => Self::ExecutableAndModules,
+            7 => Self::Framebuffer,
+            8 => Self::ReservedMapped,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// One region of the physical memory map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryRegion {
+    /// The physical start address.
+    pub base: u64,
+    /// The length in bytes.
+    pub length: u64,
+    pub kind: MemoryKind,
+}
+
+/// Returns the physical memory map, sorted by start address, if Limine
+/// provided it.
+pub fn memory_map() -> Option<impl Iterator<Item = MemoryRegion>> {
+    let response = MEMORY_MAP_REQUEST.response()?;
+    let count = usize::try_from(response.entry_count).ok()?;
+    // SAFETY: The protocol specifies `entries` as a pointer to an array of
+    // `entry_count` pointers, in bootloader-reclaimable memory that stays
+    // valid and unchanged for the rest of the run (see `Request::response`).
+    let entries = unsafe { slice::from_raw_parts(response.entries, count) };
+    Some(entries.iter().map(|&entry| {
+        // SAFETY: Each pointer in the array points to a memory map entry in
+        // the same bootloader-reclaimable memory.
+        let entry = unsafe { &*entry };
+        MemoryRegion {
+            base: entry.base,
+            length: entry.length,
+            kind: MemoryKind::from_raw(entry.kind),
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_kinds_follow_the_protocol_numbers() {
+        assert_eq!(MemoryKind::from_raw(0), MemoryKind::Usable);
+        assert_eq!(MemoryKind::from_raw(5), MemoryKind::BootloaderReclaimable);
+        assert_eq!(MemoryKind::from_raw(8), MemoryKind::ReservedMapped);
+        assert_eq!(MemoryKind::from_raw(9), MemoryKind::Unknown(9));
+    }
+
+    #[test]
+    fn request_ids_start_with_the_common_magic() {
+        assert_eq!(MEMORY_MAP_REQUEST.id[..2], COMMON_MAGIC);
+        assert_eq!(BOOTLOADER_INFO_REQUEST.id[..2], COMMON_MAGIC);
+    }
+
+    #[test]
+    fn requests_have_no_response_on_the_host() {
+        // No bootloader runs the host tests, so nothing fills in a response.
+        assert!(bootloader_info().is_none());
+        assert!(memory_map().is_none());
+    }
+}

@@ -5,7 +5,7 @@ A general-purpose operating system written in Rust, engineered for safety and co
 [![CI](https://github.com/Diafyx/ferux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Diafyx/ferux/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Status: pre-alpha.** Ferux does not boot yet. There is no release, and nothing here is ready for real use.
+> **Status: pre-alpha.** Ferux boots in QEMU, writes a log to the serial port and halts. There is no release, and nothing here is ready for real use.
 
 ## Overview
 

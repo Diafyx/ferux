@@ -1,0 +1,79 @@
+# Boot and serial output
+
+This chapter describes how Ferux starts and how it writes its first output.
+
+## Boot sequence
+
+1. The UEFI firmware starts Limine from `EFI/BOOT/BOOTX64.EFI` on the boot drive. In QEMU, the firmware is OVMF.
+2. Limine reads `EFI/BOOT/limine.conf` and loads the kernel file `boot/ferux` with the Limine boot protocol.
+3. Limine maps the kernel at `0xffffffff80000000` or above. The kernel is a position-independent executable, so Limine moves it there by itself.
+4. Limine finds the kernel's *requests* and fills in its *responses*, described below.
+5. Limine jumps to the kernel's entry point, `_start`. At this point, the CPU is in 64-bit mode with paging enabled, interrupts are disabled, the stack is at least 64 KiB, and the UEFI boot services have exited.
+6. `_start` checks the base revision, then calls the kernel's main function.
+7. The kernel sets up the serial port, logs what the bootloader reported, and halts.
+
+## Limine requests
+
+The kernel asks Limine for information with requests. A request is a structure with a fixed ID that Limine finds in the loaded kernel image. Before it starts the kernel, Limine writes a pointer to its response into each request it understood. The requests are defined in `ferux-core/src/boot.rs`, following the [Limine protocol specification](https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md).
+
+| Request | What Ferux gets |
+|---|---|
+| Base revision tag | Confirmation that Limine supports base revision 6 of the protocol, and loaded Ferux with it |
+| Bootloader info | The bootloader's name and version |
+| Memory map | The physical memory regions and their kinds, such as usable RAM, reserved memory and ACPI tables |
+
+If Limine does not support base revision 6, the responses may not have the layout that Ferux expects. The entry point then writes an error to the serial port and halts.
+
+The responses are in memory of the kind *bootloader reclaimable*. `ferux-core` gives safe access to them for the whole run, which is sound only as long as Ferux never reuses that memory. A future memory manager must keep these regions until Ferux no longer needs the responses.
+
+## The entry point
+
+Limine starts the kernel at the address of the ELF entry symbol `_start`. Defining it needs the `unsafe` attribute `#[unsafe(no_mangle)]`, which the `kernel` crate forbids. So `ferux-core` provides the macro `entry_point!`, and the kernel uses it:
+
+```rust,ignore
+ferux_core::entry_point!(kernel_main);
+
+fn kernel_main() -> ! {
+    // ...
+}
+```
+
+The macro expands to the `_start` function inside the `kernel` crate. The compiler does not report `unsafe` code that a macro from another crate produces, so `#![forbid(unsafe_code)]` does not stop this. The `unsafe` code is written in `ferux-core` and reviewed as part of the trusted core. Every macro that `ferux-core` exports is reviewed the same way.
+
+## Serial output
+
+The serial port is the first output of Ferux. QEMU shows it on the terminal, and CI can read it.
+
+`ferux-core` has a driver for the 16550 UART at COM1, I/O port `0x3F8`:
+
+- It sets the port to 115200 baud, 8 data bits, no parity and 1 stop bit.
+- It tests the UART in loopback mode: a byte it sends must come back. If the test fails, there is probably no serial port, and all output is dropped.
+- Before each byte, it waits until the UART can take the next one.
+- It sends a line feed as carriage return and line feed, which serial terminals expect.
+- All access to the UART goes through one spin lock, so lines from different callers do not mix.
+
+I/O port access is `unsafe`, because a write to a port can change how a device behaves. The driver owns the COM1 ports, uses them only while it holds the lock, and offers only safe functions.
+
+## The log
+
+The kernel writes its log to the serial port. Each message is one line with its level in front. The levels are, from most to least important:
+
+| Level | Macro | Meaning |
+|---|---|---|
+| `ERROR` | `error!` | Something failed. |
+| `WARN` | `warning!` | Something unexpected happened, but the kernel continues. |
+| `INFO` | `info!` | Normal progress. |
+| `DEBUG` | `debug!` | Details for finding problems. |
+
+All levels are written for now. A boot in QEMU looks like this, with the memory map shortened:
+
+```text
+[INFO ] Ferux 0.0.0 booting
+[INFO ] Limine base revision 6
+[INFO ] Bootloader: Limine 12.11.3
+[DEBUG] Memory 0x0000000000000000 - 0x0000000000001000 BootloaderReclaimable
+[DEBUG] Memory 0x0000000000001000 - 0x00000000000a0000 Usable
+...
+[INFO ] Memory map: 31 regions, 203 MiB usable
+[INFO ] Nothing more to do yet. Halting.
+```

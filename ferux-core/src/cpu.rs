@@ -1,0 +1,17 @@
+//! Instructions that control the CPU.
+
+use core::arch::asm;
+
+/// Stops the CPU core for good.
+///
+/// Interrupts are disabled first, so nothing wakes the core up again. The
+/// loop only matters for a non-maskable interrupt, after which the core
+/// stops again.
+pub fn halt_forever() -> ! {
+    loop {
+        // SAFETY: `cli` clears the interrupt flag and `hlt` waits for the next
+        // interrupt. Neither instruction reads or writes memory or the stack,
+        // and the kernel runs in ring 0, where both are allowed.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}

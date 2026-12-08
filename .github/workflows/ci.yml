@@ -132,10 +132,46 @@ jobs:
       - name: Check advisories, licenses, bans and sources
         run: cargo-deny --locked --all-features check
 
+  docs:
+    name: Docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      # Update each version together with its checksum.
+      MDBOOK_VERSION: 0.5.4
+      MDBOOK_SHA256: 5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89
+      LYCHEE_VERSION: 0.24.2
+      LYCHEE_SHA256: 73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mdBook and lychee
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o mdbook.tar.gz \
+            "https://github.com/rust-lang/mdBook/releases/download/v$MDBOOK_VERSION/mdbook-v$MDBOOK_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$MDBOOK_SHA256  mdbook.tar.gz" | sha256sum --check --strict
+          tar -xzf mdbook.tar.gz mdbook
+          name="lychee-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o lychee.tar.gz \
+            "https://github.com/lycheeverse/lychee/releases/download/lychee-v$LYCHEE_VERSION/$name.tar.gz"
+          echo "$LYCHEE_SHA256  lychee.tar.gz" | sha256sum --check --strict
+          tar -xzf lychee.tar.gz --strip-components=1 "$name/lychee"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Build the book
+        run: mdbook build docs
+      - name: Check the links in the book
+        # The 404 page links from the site root, so the root is the book.
+        run: lychee --offline --no-progress --no-ignore --include-fragments=anchor-only --extensions html --root-dir "$PWD/docs/book" docs/book
+
   ci-result:
     name: CI result
     if: always()
-    needs: [fmt, check, unsafe-count, deny]
+    needs: [fmt, check, unsafe-count, deny, docs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

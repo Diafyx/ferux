@@ -68,7 +68,11 @@ cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo test --workspace --exclude kernel
 ```
 
-CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`).
+CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds the documentation and checks its links. See [Building the documentation](docs/src/building.md#building-the-documentation).
+
+## Documentation
+
+The technical documentation is a book in [`docs/`](docs/), built with [mdBook](https://github.com/rust-lang/mdBook). It explains how Ferux is designed and how its parts work. Start with the [introduction](docs/src/introduction.md) and the [architecture overview](docs/src/architecture.md).
 
 ## Contributing
 

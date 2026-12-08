@@ -90,7 +90,7 @@ The build checks the first three rules. The compiler rejects `unsafe` code outsi
 
 ## Documentation
 
-Every pull request that adds or changes a feature updates the matching chapter of the documentation in `docs/`.
+Every pull request that adds or changes a feature updates the matching chapter of the documentation in `docs/`. The documentation is a book built with mdBook. CI builds it and fails if an internal link is broken. To build and check it locally, see [Building the documentation](docs/src/building.md#building-the-documentation).
 
 ## Dependencies
 

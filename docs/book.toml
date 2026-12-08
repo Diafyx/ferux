@@ -1,0 +1,18 @@
+[book]
+title = "Ferux"
+authors = ["The Ferux Authors"]
+description = "Technical documentation for Ferux, a general-purpose operating system written in Rust"
+language = "en"
+
+[rust]
+edition = "2024"
+
+[build]
+# A chapter in SUMMARY.md without a file is an error, not a new empty page.
+create-missing = false
+
+[output.html]
+# Keep quotes and dashes exactly as written.
+smart-punctuation = false
+git-repository-url = "https://github.com/Diafyx/ferux"
+edit-url-template = "https://github.com/Diafyx/ferux/edit/main/docs/{path}"

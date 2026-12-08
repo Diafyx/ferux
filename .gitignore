@@ -24,6 +24,9 @@ Thumbs.db
 /target/
 **/*.rs.bk
 
+# Documentation build output
+/docs/book/
+
 # QEMU and boot images
 *.iso
 *.img

@@ -77,6 +77,8 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     defaults:
       run:
+        # Job defaults replace the workflow defaults, so the shell is set again.
+        shell: bash
         # A path with a space, so the build tool is tested with one.
         working-directory: ferux checkout
     steps:

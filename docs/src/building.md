@@ -2,7 +2,7 @@
 
 ## Toolchain
 
-Ferux is built with a pinned nightly Rust toolchain. Nightly is needed for features that are not stable yet, such as the `x86-interrupt` calling convention and custom test frameworks. The date is pinned in `rust-toolchain.toml`, so every machine and every CI run uses the same compiler.
+Ferux is built with a pinned nightly Rust toolchain. Nightly is needed for features that are not stable yet, such as the `x86-interrupt` calling convention. The date is pinned in `rust-toolchain.toml`, so every machine and every CI run uses the same compiler.
 
 Install [rustup](https://rustup.rs/), then install the toolchain from the repository root:
 
@@ -90,12 +90,15 @@ CI runs these checks on every pull request. Run them before you push:
 
 ```sh
 cargo fmt --all --check
-cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
+cargo clippy -p kernel --target x86_64-unknown-none --lib --bins --test '*' -- -D warnings
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo clippy -p kernel --lib --tests -- -D warnings
 cargo test --workspace
 cargo xtask build
+cargo xtask test
 ```
+
+`cargo xtask test` needs QEMU and OVMF. The chapter [Testing](testing.md) describes what it checks.
 
 CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds this book and checks its links as described below.
 

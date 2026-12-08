@@ -1,0 +1,55 @@
+# Testing
+
+Ferux has two kinds of tests: unit tests that run on the host, and tests that boot kernels in QEMU. CI runs both on every pull request.
+
+## Unit tests
+
+```sh
+cargo test --workspace
+```
+
+These are ordinary Rust tests. They run on the host, with the standard library, so they can only test code that does not need the machine: for example the spin lock, the framebuffer format checks, the console and the build tool. `ferux-core` and the kernel library are `no_std` except in these tests.
+
+## Tests in QEMU
+
+```sh
+cargo xtask test
+```
+
+This builds the kernel and the test kernels, then boots each one in QEMU without a window. It needs QEMU and OVMF, set up as described in [Building and running](building.md). The runner reads the serial port from QEMU's standard output and decides whether each test case passed:
+
+| Test case | Kernel | Passes when |
+|---|---|---|
+| `boot` | The Ferux kernel | The serial output has the boot, screen, memory map and halt lines, and no `ERROR`, `WARN` or panic line. |
+| `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
+| `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
+| `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
+| `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
+| `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
+
+The `boot` case boots the same kernel file that users get, so CI tests the built kernel and not only the source.
+
+Each test case may run for 120 seconds. When it fails, the runner prints the reason and the last lines of the serial output, and `cargo xtask test` exits with an error.
+
+## Test kernels
+
+A test kernel is a file in `kernel/tests/`. It is a complete kernel with its own entry point and panic handler, and it uses the kernel library. Each one is listed in `kernel/Cargo.toml` with `harness = false`, because a kernel cannot use the standard test harness, and `test = false`, because it does not run on the host. Each test kernel boots on its own, so a test that panics cannot affect the others.
+
+A test kernel can end QEMU with a result. QEMU's `isa-debug-exit` device, which the runner adds at I/O port `0xF4`, stops QEMU when a value is written to its port:
+
+```rust,ignore
+use ferux_core::qemu::{self, Outcome};
+
+qemu::exit(Outcome::Success); // QEMU exits with status 33
+qemu::exit(Outcome::Failure); // QEMU exits with status 35
+```
+
+`ferux_core::qemu` is behind the `qemu-exit` feature, which only the test kernels enable, through the kernel's dev-dependencies. So the Ferux kernel itself never writes to port `0xF4`, which may belong to another device on real hardware.
+
+The `runner_pass` and `runner_fail` cases check the runner itself: a test kernel that reports a failure must not pass.
+
+## Adding a test kernel
+
+1. Add `kernel/tests/<name>.rs`, based on an existing test kernel.
+2. List it in `kernel/Cargo.toml` as a `[[test]]` with `harness = false` and `test = false`.
+3. Add a case to `CASES` in `xtask/src/test.rs` that says what the kernel must print, or how it must exit.

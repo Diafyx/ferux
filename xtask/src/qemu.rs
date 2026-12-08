@@ -56,27 +56,7 @@ impl RunOptions {
 /// Starts QEMU with the boot directory as a FAT drive and returns QEMU's exit
 /// code.
 pub fn run(layout: &Layout, options: &RunOptions) -> Result<ExitCode, String> {
-    let firmware = find_firmware()?;
-    let qemu = env::var_os("FERUX_QEMU").unwrap_or_else(|| "qemu-system-x86_64".into());
-
-    let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
-    pflash.push(escape_option(&firmware)?);
-
-    let mut command = Command::new(&qemu);
-    // QEMU runs in the target directory, so the boot drive is the short
-    // relative path `boot`. The QEMU `fat:` syntax cannot express every
-    // absolute path, such as a Windows path with a drive letter.
-    //
-    // The drive is writable (`rw`), because QEMU stops with "Block node is
-    // read-only" for a read-only FAT drive here. The guest can only change
-    // files in `target/boot`, which every build creates again.
-    command
-        .current_dir(&layout.target)
-        .args(["-machine", "q35", "-m", "256M"])
-        .arg("-drive")
-        .arg(pflash)
-        .args(["-drive", "format=raw,file=fat:rw:boot"])
-        .args(["-serial", "stdio", "-no-reboot"]);
+    let (mut command, firmware) = command(layout, "boot")?;
     if options.gdb {
         command.args(["-s", "-S"]);
         println!("QEMU waits for GDB on localhost:1234. Connect from the repository root with:");
@@ -92,17 +72,52 @@ pub fn run(layout: &Layout, options: &RunOptions) -> Result<ExitCode, String> {
     command.args(&options.qemu_args);
 
     println!("Starting QEMU with firmware {}", firmware.display());
-    let status = command.status().map_err(|e| {
-        format!(
-            "could not start QEMU ({}): {e}. Install QEMU, or set FERUX_QEMU to the QEMU program.",
-            qemu.to_string_lossy()
-        )
-    })?;
+    let status = command.status().map_err(|e| start_error(&command, &e))?;
     Ok(match status.code() {
         Some(0) => ExitCode::SUCCESS,
         Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         None => ExitCode::FAILURE,
     })
+}
+
+/// Returns the QEMU command that boots the boot directory `boot_dir`, a path
+/// relative to the target directory, and the firmware file it uses. The
+/// serial port is on QEMU's standard output.
+pub fn command(layout: &Layout, boot_dir: &str) -> Result<(Command, PathBuf), String> {
+    let firmware = find_firmware()?;
+    let qemu = env::var_os("FERUX_QEMU").unwrap_or_else(|| "qemu-system-x86_64".into());
+
+    let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
+    pflash.push(escape_option(&firmware)?);
+
+    let mut command = Command::new(&qemu);
+    // QEMU runs in the target directory, so the boot drive is a short
+    // relative path such as `boot`. The QEMU `fat:` syntax cannot express
+    // every absolute path, such as a Windows path with a drive letter.
+    //
+    // The drive is writable (`rw`), because QEMU stops with "Block node is
+    // read-only" for a read-only FAT drive here. The guest can only change
+    // files in the boot directory, which every build creates again.
+    command
+        .current_dir(&layout.target)
+        .args(["-machine", "q35", "-m", "256M"])
+        .arg("-drive")
+        .arg(pflash)
+        .arg("-drive")
+        .arg(format!(
+            "format=raw,file=fat:rw:{}",
+            boot_dir.replace(',', ",,")
+        ))
+        .args(["-serial", "stdio", "-no-reboot"]);
+    Ok((command, firmware))
+}
+
+/// The error message for a QEMU command that could not start.
+pub fn start_error(command: &Command, error: &std::io::Error) -> String {
+    format!(
+        "could not start QEMU ({}): {error}. Install QEMU, or set FERUX_QEMU to the QEMU program.",
+        command.get_program().to_string_lossy()
+    )
 }
 
 /// Finds the OVMF firmware file: `FERUX_OVMF` if set, otherwise the first of

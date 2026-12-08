@@ -66,11 +66,12 @@ CI runs these checks on every pull request. Run them locally before you push:
 
 ```sh
 cargo fmt --all --check
-cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
+cargo clippy -p kernel --target x86_64-unknown-none --lib --bins --test '*' -- -D warnings
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo clippy -p kernel --lib --tests -- -D warnings
 cargo test --workspace
 cargo xtask build
+cargo xtask test
 ```
 
 CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds the documentation and checks its links. See [Building the documentation](docs/src/building.md#building-the-documentation).

@@ -4,6 +4,7 @@
 
 mod limine;
 mod qemu;
+mod test;
 
 use std::env;
 use std::fs;
@@ -16,6 +17,7 @@ Usage: cargo xtask <command>
 Commands:
   build       Build the kernel and the boot directory
   run         Build, then boot Ferux in QEMU
+  test        Build, then run the boot tests and the test kernels in QEMU
   help        Print this help
 
 Options for run:
@@ -56,6 +58,14 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
             }
             build(&Layout::new())?;
             Ok(ExitCode::SUCCESS)
+        }
+        "test" => {
+            if let Some(arg) = rest.first() {
+                return Err(format!("unexpected argument `{arg}` for `test`"));
+            }
+            let layout = Layout::new();
+            build(&layout)?;
+            test::run(&layout)
         }
         "run" => {
             let options = qemu::RunOptions::parse(rest)?;
@@ -123,20 +133,35 @@ verbose: yes
 /// ```
 fn build(layout: &Layout) -> Result<(), String> {
     println!("Building the kernel");
+    let mut command = cargo(layout, &["build", "--package", "kernel"]);
+    run(&mut command, "cargo build")?;
+
+    let boot = layout.boot();
+    make_boot_dir(layout, &boot, &layout.kernel())?;
+    println!("Boot directory: {}", boot.display());
+    Ok(())
+}
+
+/// Returns the Cargo command `cargo <args>` for the kernel target. It runs in
+/// the workspace root and uses the workspace target directory.
+fn cargo(layout: &Layout, args: &[&str]) -> Command {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
         .current_dir(&layout.root)
-        .args(["build", "--package", "kernel", "--target", KERNEL_TARGET])
+        .args(args)
+        .args(["--target", KERNEL_TARGET])
         .arg("--target-dir")
         .arg(&layout.target);
-    run(&mut command, "cargo build")?;
+    command
+}
 
+/// Creates the boot directory `boot` for the kernel file `kernel`, replacing
+/// any old one.
+fn make_boot_dir(layout: &Layout, boot: &Path, kernel: &Path) -> Result<(), String> {
     let limine = limine::fetch(&layout.target)?;
-
-    let boot = layout.boot();
     if boot.exists() {
-        fs::remove_dir_all(&boot).map_err(|e| io_error("remove", &boot, &e))?;
+        fs::remove_dir_all(boot).map_err(|e| io_error("remove", boot, &e))?;
     }
     let efi_boot = boot.join("EFI").join("BOOT");
     let kernel_dir = boot.join("boot");
@@ -146,10 +171,7 @@ fn build(layout: &Layout) -> Result<(), String> {
     copy(&limine, &efi_boot.join("BOOTX64.EFI"))?;
     let conf = efi_boot.join("limine.conf");
     fs::write(&conf, LIMINE_CONF).map_err(|e| io_error("write", &conf, &e))?;
-    copy(&layout.kernel(), &kernel_dir.join("ferux"))?;
-
-    println!("Boot directory: {}", boot.display());
-    Ok(())
+    copy(kernel, &kernel_dir.join("ferux"))
 }
 
 /// Runs a command and fails if it does not exit successfully.

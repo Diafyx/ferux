@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Ending a test run in QEMU. Only the test kernels enable it.
+qemu-exit = []
+
 # The workspace lints without unsafe_code = "forbid". Keep the rest in sync
 # with [workspace.lints] in the root Cargo.toml.
 [lints.rust]

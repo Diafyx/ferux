@@ -17,5 +17,7 @@ pub mod cpu;
 pub mod framebuffer;
 pub mod panic;
 mod port;
+#[cfg(feature = "qemu-exit")]
+pub mod qemu;
 pub mod serial;
 pub mod sync;

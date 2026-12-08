@@ -10,7 +10,7 @@ This chapter describes how Ferux starts and how it writes its first output.
 4. Limine finds the kernel's *requests* and fills in its *responses*, described below.
 5. Limine jumps to the kernel's entry point, `_start`. At this point, the CPU is in 64-bit mode with paging enabled, interrupts are disabled, the stack is at least 64 KiB, and the UEFI boot services have exited.
 6. `_start` checks the base revision, then calls the kernel's main function.
-7. The kernel sets up the serial port, logs what the bootloader reported, and halts.
+7. The kernel sets up the serial port and the [screen](console.md), logs what the bootloader reported, and halts.
 
 ## Limine requests
 
@@ -21,6 +21,7 @@ The kernel asks Limine for information with requests. A request is a structure w
 | Base revision tag | Confirmation that Limine supports base revision 6 of the protocol, and loaded Ferux with it |
 | Bootloader info | The bootloader's name and version |
 | Memory map | The physical memory regions and their kinds, such as usable RAM, reserved memory and ACPI tables |
+| Framebuffer | The screen's pixel memory and its format, described in [Framebuffer console](console.md) |
 
 If Limine does not support base revision 6, the responses may not have the layout that Ferux expects. The entry point then writes an error to the serial port and halts.
 
@@ -56,7 +57,7 @@ I/O port access is `unsafe`, because a write to a port can change how a device b
 
 ## The log
 
-The kernel writes its log to the serial port. Each message is one line with its level in front. The levels are, from most to least important:
+The kernel writes its log to the serial port and to the [screen](console.md). Each message is one line with its level in front. The levels are, from most to least important:
 
 | Level | Macro | Meaning |
 |---|---|---|
@@ -70,10 +71,11 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 ```text
 [INFO ] Ferux 0.0.0 booting
 [INFO ] Limine base revision 6
+[INFO ] Screen: 1280x800 pixels, 32 bits per pixel, 160x50 text console
 [INFO ] Bootloader: Limine 12.11.3
 [DEBUG] Memory 0x0000000000000000 - 0x0000000000001000 BootloaderReclaimable
 [DEBUG] Memory 0x0000000000001000 - 0x00000000000a0000 Usable
 ...
-[INFO ] Memory map: 31 regions, 203 MiB usable
+[INFO ] Memory map: 33 regions, 203 MiB usable
 [INFO ] Nothing more to do yet. Halting.
 ```

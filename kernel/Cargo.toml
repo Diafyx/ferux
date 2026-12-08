@@ -7,8 +7,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# The kernel is built only for x86_64-unknown-none and has no host test
-# harness.
+# The library holds the kernel code that the binary uses. Unlike the binary,
+# it also builds for the host, so its unit tests run with `cargo test`.
+[lib]
+path = "src/lib.rs"
+bench = false
+
+# The kernel binary is built only for x86_64-unknown-none and has no host
+# test harness.
 [[bin]]
 name = "kernel"
 path = "src/main.rs"

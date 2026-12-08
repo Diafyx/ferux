@@ -59,7 +59,7 @@ Then build and boot Ferux:
 cargo xtask run
 ```
 
-QEMU starts with the boot directory as a drive and the serial port on the terminal. Limine starts, loads the kernel and prints its progress on the serial port. The kernel then writes its log there and halts. The chapter [Boot and serial output](boot.md) shows what the output looks like.
+QEMU starts with the boot directory as a drive and the serial port on the terminal. Limine starts, loads the kernel and prints its progress on the serial port. The kernel then writes its log to the serial port and the QEMU window, and halts. The chapter [Boot and serial output](boot.md) shows what the output looks like.
 
 QEMU keeps running after the kernel halts. Stop it with Ctrl+C in the terminal, or close its window. QEMU runs with `-no-reboot`, so if the CPU resets after a fatal error, QEMU exits instead of starting again.
 
@@ -92,7 +92,8 @@ CI runs these checks on every pull request. Run them before you push:
 cargo fmt --all --check
 cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
-cargo test --workspace --exclude kernel
+cargo clippy -p kernel --lib --tests -- -D warnings
+cargo test --workspace
 cargo xtask build
 ```
 

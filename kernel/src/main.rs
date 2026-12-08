@@ -2,30 +2,37 @@
 //!
 //! Limine loads the kernel and starts it at the entry point that
 //! [`ferux_core::entry_point!`] defines. The kernel then sets up the serial
-//! port, logs what the bootloader reports, and halts.
+//! port and the screen, logs what the bootloader reports, and halts.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
-mod log;
-
 use core::panic::PanicInfo;
 
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu;
-
-use crate::log::{debug, error, info, warning};
+use kernel::{debug, error, info, log, warning};
 
 ferux_core::entry_point!(kernel_main);
 
 fn kernel_main() -> ! {
-    if !log::init() {
-        // Without a serial port there is no output yet.
-        cpu::halt_forever();
-    }
+    let outputs = log::init();
     info!("Ferux {} booting", env!("CARGO_PKG_VERSION"));
     info!("Limine base revision {}", boot::base_revision());
+
+    match outputs.screen {
+        Some((format, columns, rows)) => info!(
+            "Screen: {}x{} pixels, {} bits per pixel, {columns}x{rows} text console",
+            format.width(),
+            format.height(),
+            format.bytes_per_pixel() * 8
+        ),
+        None => warning!("No framebuffer that Ferux can draw on, so the log goes to serial only"),
+    }
+    if !outputs.serial {
+        warning!("No serial port, so the log goes to the screen only");
+    }
 
     match boot::bootloader_info() {
         Some(bootloader) => info!("Bootloader: {} {}", bootloader.name, bootloader.version),

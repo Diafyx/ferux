@@ -1,11 +1,13 @@
 # Sets one size label on each pull request from the number of changed lines.
-# This workflow runs on pull_request_target, so its token can write labels.
 # It only reads pull request metadata through the API. It never checks out,
 # builds or runs pull request code.
+#
+# Pull requests from forks get a read-only token, so the workflow cannot set
+# their label. It skips them with a notice, and a maintainer sets the label.
 name: PR size
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
 
 permissions: {}
@@ -27,8 +29,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::notice::This pull request comes from a fork, so its token cannot write labels. A maintainer sets the size label."
+            exit 0
+          fi
+
           # Lockfiles do not count toward the size.
           changed="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '
             [.[] | select(.filename | test("(^|/)Cargo[.]lock$") | not) | .additions + .deletions] | add // 0

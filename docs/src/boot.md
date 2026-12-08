@@ -51,7 +51,7 @@ The serial port is the first output of Ferux. QEMU shows it on the terminal, and
 - It tests the UART in loopback mode: a byte it sends must come back. If the test fails, there is probably no serial port, and all output is dropped.
 - Before each byte, it waits until the UART can take the next one.
 - It sends a line feed as carriage return and line feed, which serial terminals expect.
-- All access to the UART goes through one spin lock, so lines from different callers do not mix.
+- All access to the UART goes through one spin lock, so lines from different callers do not mix. Only a [panic report](panics.md) may take over the lock.
 
 I/O port access is `unsafe`, because a write to a port can change how a device behaves. The driver owns the COM1 ports, uses them only while it holds the lock, and offers only safe functions.
 

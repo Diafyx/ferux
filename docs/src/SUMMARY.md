@@ -6,3 +6,4 @@
 - [Building and running](building.md)
 - [Boot and serial output](boot.md)
 - [Framebuffer console](console.md)
+- [Panic reports](panics.md)

@@ -12,11 +12,17 @@ use ferux_core::framebuffer::Format;
 
 use crate::font;
 
-/// The text color: light gray.
-const FOREGROUND: (u8, u8, u8) = (0xcc, 0xcc, 0xcc);
+/// A color with 8 bits each for red, green and blue.
+pub type Color = (u8, u8, u8);
+
+/// The normal text color: light gray.
+pub const GRAY: Color = (0xcc, 0xcc, 0xcc);
+
+/// The text color for errors: red.
+pub const RED: Color = (0xff, 0x55, 0x55);
 
 /// The background color: black.
-const BACKGROUND: (u8, u8, u8) = (0x00, 0x00, 0x00);
+const BACKGROUND: Color = (0x00, 0x00, 0x00);
 
 /// A text console that draws into a framebuffer.
 pub struct Console<'a> {
@@ -42,7 +48,6 @@ impl<'a> Console<'a> {
     /// Panics if `buffer` is too short for `format`.
     pub fn new(buffer: &'a mut [u8], format: Format) -> Self {
         assert!(buffer.len() >= format.buffer_len());
-        let color = |(red, green, blue)| format.color(red, green, blue).to_le_bytes();
         let mut console = Self {
             buffer,
             format,
@@ -50,8 +55,8 @@ impl<'a> Console<'a> {
             rows: format.height() / font::HEIGHT,
             column: 0,
             row: 0,
-            foreground: color(FOREGROUND),
-            background: color(BACKGROUND),
+            foreground: pixel(&format, GRAY),
+            background: pixel(&format, BACKGROUND),
         };
         console.clear_pixel_rows(0, format.height());
         console
@@ -65,6 +70,12 @@ impl<'a> Console<'a> {
     /// The number of rows of text.
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Sets the color of the text written from now on. The default is
+    /// [`GRAY`].
+    pub fn set_color(&mut self, color: Color) {
+        self.foreground = pixel(&self.format, color);
     }
 
     /// Writes one character. `'\n'` starts a new line and `'\r'` returns to
@@ -137,6 +148,11 @@ impl<'a> Console<'a> {
         let start = y * self.format.pitch() + x * size;
         self.buffer[start..start + size].copy_from_slice(&color[..size]);
     }
+}
+
+/// Returns the bytes of the pixel for `color`, in the order they are stored.
+fn pixel(format: &Format, (red, green, blue): Color) -> [u8; 4] {
+    format.color(red, green, blue).to_le_bytes()
 }
 
 impl fmt::Write for Console<'_> {
@@ -244,6 +260,26 @@ mod tests {
     #[test]
     fn scrolls_at_the_bottom() {
         assert_eq!(write(2, 2, "a\nb\nc\nd"), ["c ", "d "]);
+    }
+
+    #[test]
+    fn set_color_changes_the_color_of_new_text() {
+        let format = format(2, 1);
+        let mut buffer = buffer(format);
+        let mut console = Console::new(&mut buffer, format);
+        console.write_char('#');
+        console.set_color(RED);
+        console.write_char('#');
+        let row = 8 * format.pitch();
+        let pixels: Vec<[u8; 4]> = buffer[row..row + 16 * 4]
+            .chunks(4)
+            .map(|pixel| pixel.try_into().unwrap())
+            .collect();
+        // Pixel row 8 of `#` has set pixels.
+        let gray = [0xcc, 0xcc, 0xcc, 0x00];
+        let red = [0x55, 0x55, 0xff, 0x00];
+        assert!(pixels[..8].contains(&gray) && !pixels[..8].contains(&red));
+        assert!(pixels[8..].contains(&red) && !pixels[8..].contains(&gray));
     }
 
     #[test]

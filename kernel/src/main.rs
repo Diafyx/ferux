@@ -67,8 +67,9 @@ fn kernel_main() -> ! {
     cpu::halt_forever()
 }
 
-/// Stops the CPU core when the kernel panics.
+/// Reports a panic on the serial port and the screen, then stops the CPU
+/// core.
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
-    cpu::halt_forever()
+fn panic(info: &PanicInfo<'_>) -> ! {
+    ferux_core::panic::report_and_halt(info, log::report_panic)
 }

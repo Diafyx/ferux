@@ -5,3 +5,4 @@
 - [Architecture overview](architecture.md)
 - [Building and running](building.md)
 - [Boot and serial output](boot.md)
+- [Framebuffer console](console.md)

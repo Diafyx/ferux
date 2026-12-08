@@ -11,7 +11,10 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{ptr, slice};
+
+use crate::framebuffer::{Channel, Format, Framebuffer};
 
 /// The base revision of the protocol that Ferux is written for.
 const BASE_REVISION: u64 = 6;
@@ -35,6 +38,10 @@ static BOOTLOADER_INFO_REQUEST: Request<BootloaderInfoResponse> =
 #[used]
 static MEMORY_MAP_REQUEST: Request<MemoryMapResponse> =
     Request::new([0x67cf_3d9d_378a_806f, 0xe304_acdf_c50c_3c62]);
+
+#[used]
+static FRAMEBUFFER_REQUEST: Request<FramebufferResponse> =
+    Request::new([0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b]);
 
 #[repr(C, align(8))]
 struct BaseRevisionTag(UnsafeCell<[u64; 3]>);
@@ -99,6 +106,31 @@ struct MemoryMapEntry {
     base: u64,
     length: u64,
     kind: u64,
+}
+
+#[repr(C)]
+struct FramebufferResponse {
+    revision: u64,
+    framebuffer_count: u64,
+    framebuffers: *const *const FramebufferEntry,
+}
+
+/// The fields of revision 0. Later revisions add fields after these, which
+/// Ferux does not read.
+#[repr(C)]
+struct FramebufferEntry {
+    address: *mut u8,
+    width: u64,
+    height: u64,
+    pitch: u64,
+    bits_per_pixel: u16,
+    memory_model: u8,
+    red_mask_size: u8,
+    red_mask_shift: u8,
+    green_mask_size: u8,
+    green_mask_shift: u8,
+    blue_mask_size: u8,
+    blue_mask_shift: u8,
 }
 
 /// Defines the kernel entry point that Limine starts.
@@ -185,6 +217,71 @@ pub fn bootloader_info() -> Option<BootloaderInfo> {
         name: name.to_str().unwrap_or("(not ASCII)"),
         version: version.to_str().unwrap_or("(not ASCII)"),
     })
+}
+
+/// Set once the framebuffer has been handed out.
+static FRAMEBUFFER_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Returns the first framebuffer that Limine set up, if there is one in a
+/// format that Ferux can draw on.
+///
+/// The framebuffer is handed out only once, so its owner is the only code
+/// that can reach the pixel memory. Later calls return `None`.
+pub fn take_framebuffer() -> Option<Framebuffer> {
+    if FRAMEBUFFER_TAKEN.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let response = FRAMEBUFFER_REQUEST.response()?;
+    if response.framebuffer_count == 0 {
+        return None;
+    }
+    // SAFETY: The protocol specifies `framebuffers` as a pointer to an array
+    // of `framebuffer_count` pointers, so the first one is valid to read. The
+    // array and the entries are in bootloader-reclaimable memory that stays
+    // valid and unchanged for the rest of the run (see `Request::response`).
+    let entry = unsafe { &**response.framebuffers };
+    let format = framebuffer_format(entry)?;
+    if entry.address.is_null() {
+        return None;
+    }
+    // SAFETY: Limine maps the framebuffer at `address`, readable and
+    // writable, for `pitch * height` bytes. That is `format.buffer_len()`,
+    // which `Format::new` checked is at most `isize::MAX`. The memory is of
+    // the framebuffer kind, which Ferux never uses for anything else, and
+    // every byte value is a valid `u8`. `FRAMEBUFFER_TAKEN` makes sure that
+    // this is the only reference to the memory, so it can be mutable and
+    // live for the rest of the run.
+    let buffer = unsafe { slice::from_raw_parts_mut(entry.address, format.buffer_len()) };
+    Some(Framebuffer { buffer, format })
+}
+
+/// The only memory model in the Limine protocol: pixels with red, green and
+/// blue bit fields.
+const MEMORY_MODEL_RGB: u8 = 1;
+
+/// Returns the format of a framebuffer, or `None` if Ferux cannot draw on it.
+fn framebuffer_format(entry: &FramebufferEntry) -> Option<Format> {
+    if entry.memory_model != MEMORY_MODEL_RGB {
+        return None;
+    }
+    Format::new(
+        usize::try_from(entry.width).ok()?,
+        usize::try_from(entry.height).ok()?,
+        usize::try_from(entry.pitch).ok()?,
+        entry.bits_per_pixel,
+        Channel {
+            size: entry.red_mask_size,
+            shift: entry.red_mask_shift,
+        },
+        Channel {
+            size: entry.green_mask_size,
+            shift: entry.green_mask_shift,
+        },
+        Channel {
+            size: entry.blue_mask_size,
+            shift: entry.blue_mask_shift,
+        },
+    )
 }
 
 /// The kind of a memory region, as Limine reports it.
@@ -278,6 +375,32 @@ mod tests {
     fn request_ids_start_with_the_common_magic() {
         assert_eq!(MEMORY_MAP_REQUEST.id[..2], COMMON_MAGIC);
         assert_eq!(BOOTLOADER_INFO_REQUEST.id[..2], COMMON_MAGIC);
+        assert_eq!(FRAMEBUFFER_REQUEST.id[..2], COMMON_MAGIC);
+    }
+
+    #[test]
+    fn framebuffer_format_reads_the_entry() {
+        let mut entry = FramebufferEntry {
+            address: ptr::null_mut(),
+            width: 1280,
+            height: 800,
+            pitch: 5120,
+            bits_per_pixel: 32,
+            memory_model: MEMORY_MODEL_RGB,
+            red_mask_size: 8,
+            red_mask_shift: 16,
+            green_mask_size: 8,
+            green_mask_shift: 8,
+            blue_mask_size: 8,
+            blue_mask_shift: 0,
+        };
+        let format = framebuffer_format(&entry).unwrap();
+        assert_eq!((format.width(), format.height()), (1280, 800));
+        assert_eq!(format.color(0x12, 0x34, 0x56), 0x0012_3456);
+
+        // Ferux only knows the RGB memory model.
+        entry.memory_model = 2;
+        assert!(framebuffer_format(&entry).is_none());
     }
 
     #[test]
@@ -285,5 +408,6 @@ mod tests {
         // No bootloader runs the host tests, so nothing fills in a response.
         assert!(bootloader_info().is_none());
         assert!(memory_map().is_none());
+        assert!(take_framebuffer().is_none());
     }
 }

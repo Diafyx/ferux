@@ -8,13 +8,13 @@ The source is one Cargo workspace with three crates:
 
 | Crate | Kind | Purpose |
 |---|---|---|
-| `kernel` | `no_std` binary for `x86_64-unknown-none` | The kernel. It boots, writes its log to the serial port and halts. |
-| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the Limine requests, port I/O, the serial driver and a spin lock. |
+| `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, writes its log to the serial port and the screen, and halts. The library holds the console, its font and the log, so their unit tests run on the host. |
+| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the Limine requests, framebuffer access, port I/O, the serial driver and a spin lock. |
 | `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files and runs Ferux in QEMU. |
 
 `x86_64-unknown-none` is a built-in Rust target for 64-bit x86 code that runs without an operating system underneath. Code for this target has no standard library. It uses `core`, the part of the Rust library that needs no operating system.
 
-The kernel is `#![no_std]` and `#![no_main]`. It does not link the standard library, and it has no ordinary `main` function, because a bootloader starts it instead of an operating system. `ferux-core` is also `no_std`, except in host tests, which run on the standard test harness.
+The kernel is `#![no_std]` and `#![no_main]`. It does not link the standard library, and it has no ordinary `main` function, because a bootloader starts it instead of an operating system. `ferux-core` and the kernel library are also `no_std`, except in host tests, which run on the standard test harness.
 
 ## The trusted core
 

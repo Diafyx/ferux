@@ -51,11 +51,14 @@ The workspace has three crates:
 | `ferux-core` | The trusted core, the only crate that may contain `unsafe` code |
 | `xtask` | The build tool, run with `cargo xtask` |
 
-Build the kernel:
+Build the kernel and the boot files, then boot Ferux in QEMU:
 
 ```sh
-cargo build -p kernel --target x86_64-unknown-none
+cargo xtask build
+cargo xtask run
 ```
+
+`cargo xtask run` needs QEMU and the OVMF UEFI firmware. See [Building and running](docs/src/building.md) for the setup on Linux and Windows.
 
 ### Checks
 
@@ -66,6 +69,7 @@ cargo fmt --all --check
 cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo test --workspace --exclude kernel
+cargo xtask build
 ```
 
 CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds the documentation and checks its links. See [Building the documentation](docs/src/building.md#building-the-documentation).

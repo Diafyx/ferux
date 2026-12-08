@@ -2,6 +2,14 @@
 
 use core::arch::asm;
 
+/// Disables interrupts on this CPU core.
+pub fn disable_interrupts() {
+    // SAFETY: `cli` only clears the interrupt flag. It does not read or write
+    // memory or the stack, and the kernel runs in ring 0, where it is
+    // allowed.
+    unsafe { asm!("cli", options(nomem, nostack)) };
+}
+
 /// Stops the CPU core for good.
 ///
 /// Interrupts are disabled first, so nothing wakes the core up again. The

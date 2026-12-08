@@ -5,6 +5,7 @@
 
 use core::fmt;
 
+use crate::panic::PanicToken;
 use crate::port;
 use crate::sync::SpinLock;
 
@@ -104,6 +105,18 @@ impl Serial {
         let mut writer = Writer { base: state.base };
         // `Writer` never fails, so an error can only come from a `Display`
         // implementation. The text written so far stays sent.
+        let _ = fmt::write(&mut writer, args);
+    }
+
+    /// Writes formatted text for a panic report. Like
+    /// [`write_fmt`](Self::write_fmt), but takes the lock even if the code
+    /// that panicked holds it (see [`crate::panic`]).
+    pub fn write_fmt_in_panic(&self, token: &mut PanicToken, args: fmt::Arguments<'_>) {
+        let state = self.state.lock_in_panic(token);
+        if !state.ready {
+            return;
+        }
+        let mut writer = Writer { base: state.base };
         let _ = fmt::write(&mut writer, args);
     }
 }

@@ -30,7 +30,7 @@ The console in `kernel/src/console.rs` divides the screen into cells of 8 by 16 
 - When the text reaches the bottom, all rows move up by one, and the last row starts empty.
 - Pixels at the right and bottom edges that do not fill a whole cell stay black.
 
-The text is light gray on black. Writing a character changes only its own cell. Scrolling copies the pixel rows up in one move.
+The text is light gray on black. [Panic reports](panics.md) are red. Writing a character changes only its own cell. Scrolling copies the pixel rows up in one move.
 
 ## The font
 

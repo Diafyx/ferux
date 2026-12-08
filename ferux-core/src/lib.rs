@@ -15,6 +15,7 @@
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
+pub mod panic;
 mod port;
 pub mod serial;
 pub mod sync;

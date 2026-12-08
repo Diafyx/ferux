@@ -5,6 +5,9 @@ use core::hint;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::cpu;
+use crate::panic::{self, PanicToken};
+
 /// A spin lock: a lock that waits in a loop until it is free.
 ///
 /// It gives one user at a time access to the value inside. It does not
@@ -32,7 +35,13 @@ impl<T> SpinLock<T> {
 
     /// Waits until the lock is free, then takes it. The lock is released when
     /// the returned guard is dropped.
+    ///
+    /// During a panic report, this halts the CPU core instead. The report
+    /// uses [`lock_in_panic`](Self::lock_in_panic).
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        if panic::is_panicking() {
+            cpu::halt_forever();
+        }
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -43,6 +52,18 @@ impl<T> SpinLock<T> {
                 hint::spin_loop();
             }
         }
+        SpinLockGuard { lock: self }
+    }
+
+    /// Takes the lock for a panic report, even if it is held.
+    ///
+    /// A held lock belongs to code that stopped for good when the panic began
+    /// (see [`crate::panic`]), so its guard is never used again. The value
+    /// may be in the middle of a change. The returned guard borrows the
+    /// token, so there is only one such guard at a time.
+    pub fn lock_in_panic<'a>(&'a self, _token: &'a mut PanicToken) -> SpinLockGuard<'a, T> {
+        // `Acquire`, as in `lock`, makes the last holder's writes visible.
+        self.locked.swap(true, Ordering::Acquire);
         SpinLockGuard { lock: self }
     }
 }
@@ -58,8 +79,10 @@ impl<T> Deref for SpinLockGuard<'_, T> {
 
     fn deref(&self) -> &T {
         // SAFETY: The guard exists only while the lock is held, so no other
-        // reference to the value exists. The `Acquire` ordering in `lock`
-        // makes the last holder's writes visible here.
+        // reference to the value is in use. A guard from `lock_in_panic` can
+        // exist next to an older guard, but the older guard's code never runs
+        // again (see `crate::panic`). The `Acquire` ordering in `lock` makes
+        // the last holder's writes visible here.
         unsafe { &*self.lock.value.get() }
     }
 }
@@ -118,5 +141,16 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(*lock.lock(), 40_000);
+    }
+
+    #[test]
+    fn lock_in_panic_takes_a_held_lock() {
+        let lock = SpinLock::new(1);
+        // A holder that never releases the lock, like code that panicked.
+        std::mem::forget(lock.lock());
+        let mut token = PanicToken::for_test();
+        *lock.lock_in_panic(&mut token) += 1;
+        // The guard from `lock_in_panic` releases the lock when dropped.
+        assert_eq!(*lock.lock(), 2);
     }
 }

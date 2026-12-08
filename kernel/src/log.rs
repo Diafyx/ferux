@@ -6,13 +6,15 @@
 //! ```
 
 use core::fmt::{self, Write};
+use core::panic::{Location, PanicInfo};
 
 use ferux_core::boot;
 use ferux_core::framebuffer::Format;
+use ferux_core::panic::PanicToken;
 use ferux_core::serial::COM1;
 use ferux_core::sync::SpinLock;
 
-use crate::console::Console;
+use crate::console::{self, Console};
 
 /// The console on the screen, once [`init`] has set it up.
 static CONSOLE: SpinLock<Option<Console<'static>>> = SpinLock::new(None);
@@ -79,6 +81,53 @@ pub fn write(level: Level, args: fmt::Arguments<'_>) {
     }
 }
 
+/// Writes the report for a panic to the serial port and, in red, to the
+/// screen. The kernel's panic handler passes this function to
+/// [`ferux_core::panic::report_and_halt`].
+///
+/// The report starts on a new line, because the panic may have stopped a
+/// line in the middle. It looks like this:
+///
+/// ```text
+/// KERNEL PANIC: attempt to divide by zero
+///   at kernel/src/main.rs:42:13
+/// ```
+pub fn report_panic(token: &mut PanicToken, info: &PanicInfo<'_>) {
+    let report = Report {
+        message: info.message(),
+        location: info.location(),
+    };
+    // Serial first: it is the simpler output, so the report most likely gets
+    // out there even if drawing on the screen fails.
+    COM1.write_fmt_in_panic(token, format_args!("\n{report}"));
+    if let Some(console) = CONSOLE.lock_in_panic(token).as_mut() {
+        console.set_color(console::RED);
+        let _ = write!(console, "\n{report}");
+    }
+}
+
+/// A panic report: the message and where the panic happened.
+struct Report<'a, M> {
+    message: M,
+    location: Option<&'a Location<'a>>,
+}
+
+impl<M: fmt::Display> fmt::Display for Report<'_, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "KERNEL PANIC: {}", self.message)?;
+        match self.location {
+            Some(location) => writeln!(
+                f,
+                "  at {}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            ),
+            None => writeln!(f, "  at an unknown location"),
+        }
+    }
+}
+
 /// Logs a message at the [`Level::Error`] level.
 #[macro_export]
 macro_rules! error {
@@ -101,4 +150,37 @@ macro_rules! info {
 #[macro_export]
 macro_rules! debug {
     ($($arg:tt)*) => { $crate::log::write($crate::log::Level::Debug, format_args!($($arg)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_shows_the_message_and_the_location() {
+        let location = Location::caller();
+        let report = Report {
+            message: "attempt to divide by zero",
+            location: Some(location),
+        };
+        let expected = format!(
+            "KERNEL PANIC: attempt to divide by zero\n  at {}:{}:{}\n",
+            location.file(),
+            location.line(),
+            location.column()
+        );
+        assert_eq!(report.to_string(), expected);
+    }
+
+    #[test]
+    fn report_without_a_location_says_so() {
+        let report = Report {
+            message: "oops",
+            location: None,
+        };
+        assert_eq!(
+            report.to_string(),
+            "KERNEL PANIC: oops\n  at an unknown location\n"
+        );
+    }
 }

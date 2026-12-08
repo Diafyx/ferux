@@ -123,6 +123,7 @@ jobs:
           impls="$(count 'unsafe[[:space:]]+impl[[:space:]<]')"
           traits="$(count 'unsafe[[:space:]]+trait[[:space:]]')"
           externs="$(count 'unsafe[[:space:]]+extern[[:space:]]+("[^"]*"[[:space:]]*)?[{]')"
+          attributes="$(count '#[[]unsafe[(]')"
           {
             echo "## Unsafe code in ferux-core"
             echo
@@ -133,6 +134,7 @@ jobs:
             echo "| \`unsafe impl\` | $impls |"
             echo "| \`unsafe trait\` | $traits |"
             echo "| \`unsafe extern\` blocks | $externs |"
+            echo "| \`unsafe\` attributes | $attributes |"
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"
 

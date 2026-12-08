@@ -65,6 +65,39 @@ jobs:
       - name: Test the host crates
         run: cargo test --locked --workspace --exclude kernel
 
+  boot-files:
+    name: Boot files (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    defaults:
+      run:
+        # Job defaults replace the workflow defaults, so the shell is set again.
+        shell: bash
+        # A path with a space, so the build tool is tested with one.
+        working-directory: ferux checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: ferux checkout
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Build the kernel and the boot directory
+        run: cargo --locked xtask build
+      - name: Check the boot directory
+        run: |
+          set -euo pipefail
+          for file in EFI/BOOT/BOOTX64.EFI EFI/BOOT/limine.conf boot/ferux; do
+            test -s "target/boot/$file" || { echo "::error::Missing target/boot/$file"; exit 1; }
+          done
+          echo "The boot directory is complete."
+
   unsafe-count:
     name: Unsafe count
     runs-on: ubuntu-24.04
@@ -171,7 +204,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [fmt, check, unsafe-count, deny, docs]
+    needs: [fmt, check, boot-files, unsafe-count, deny, docs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

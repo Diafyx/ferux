@@ -1,0 +1,172 @@
+//! Boots Ferux in QEMU with UEFI firmware.
+
+use std::env;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use crate::Layout;
+
+/// Where OVMF, the UEFI firmware for QEMU, is installed on common systems.
+/// `FERUX_OVMF` overrides the search.
+const FIRMWARE_PATHS: &[&str] = &[
+    // Debian and Ubuntu, package `ovmf`
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    // Fedora, package `edk2-ovmf`
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+    // Arch Linux, package `edk2-ovmf`
+    "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+    // macOS, QEMU from Homebrew
+    "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
+    "/usr/local/share/qemu/edk2-x86_64-code.fd",
+    // Windows, QEMU from qemu.org
+    r"C:\Program Files\qemu\share\edk2-x86_64-code.fd",
+];
+
+/// The options of `cargo xtask run`.
+pub struct RunOptions {
+    /// Wait for GDB before the CPU starts.
+    gdb: bool,
+    /// Extra arguments for QEMU, given after `--`.
+    qemu_args: Vec<String>,
+}
+
+impl RunOptions {
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let mut options = Self {
+            gdb: false,
+            qemu_args: Vec::new(),
+        };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--gdb" => options.gdb = true,
+                "--" => {
+                    options.qemu_args = args.cloned().collect();
+                    break;
+                }
+                other => return Err(format!("unexpected argument `{other}` for `run`")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// Starts QEMU with the boot directory as a FAT drive and returns QEMU's exit
+/// code.
+pub fn run(layout: &Layout, options: &RunOptions) -> Result<ExitCode, String> {
+    let firmware = find_firmware()?;
+    let qemu = env::var_os("FERUX_QEMU").unwrap_or_else(|| "qemu-system-x86_64".into());
+
+    let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
+    pflash.push(escape_option(&firmware)?);
+
+    let mut command = Command::new(&qemu);
+    // QEMU runs in the target directory, so the boot drive is the short
+    // relative path `boot`. The QEMU `fat:` syntax cannot express every
+    // absolute path, such as a Windows path with a drive letter.
+    //
+    // The drive is writable (`rw`), because QEMU stops with "Block node is
+    // read-only" for a read-only FAT drive here. The guest can only change
+    // files in `target/boot`, which every build creates again.
+    command
+        .current_dir(&layout.target)
+        .args(["-machine", "q35", "-m", "256M"])
+        .arg("-drive")
+        .arg(pflash)
+        .args(["-drive", "format=raw,file=fat:rw:boot"])
+        .args(["-serial", "stdio", "-no-reboot"]);
+    if options.gdb {
+        command.args(["-s", "-S"]);
+        println!("QEMU waits for GDB on localhost:1234. Connect from the repository root with:");
+        println!(
+            "  gdb {} -ex \"target remote localhost:1234\"",
+            Path::new("target")
+                .join(crate::KERNEL_TARGET)
+                .join("debug")
+                .join("kernel")
+                .display()
+        );
+    }
+    command.args(&options.qemu_args);
+
+    println!("Starting QEMU with firmware {}", firmware.display());
+    let status = command.status().map_err(|e| {
+        format!(
+            "could not start QEMU ({}): {e}. Install QEMU, or set FERUX_QEMU to the QEMU program.",
+            qemu.to_string_lossy()
+        )
+    })?;
+    Ok(match status.code() {
+        Some(0) => ExitCode::SUCCESS,
+        Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        None => ExitCode::FAILURE,
+    })
+}
+
+/// Finds the OVMF firmware file: `FERUX_OVMF` if set, otherwise the first of
+/// `FIRMWARE_PATHS` that exists.
+fn find_firmware() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("FERUX_OVMF") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "FERUX_OVMF is set to {}, but that file does not exist",
+            path.display()
+        ));
+    }
+    FIRMWARE_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            "could not find the OVMF UEFI firmware. Install it (on Debian and Ubuntu: \
+             `sudo apt install ovmf`), or set FERUX_OVMF to the firmware code file."
+                .to_string()
+        })
+}
+
+/// Escapes a path for a QEMU `-drive` option value, where a comma separates
+/// options and a doubled comma stands for one comma.
+fn escape_option(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("the path {} is not valid UTF-8", path.display()))?;
+    Ok(text.replace(',', ",,"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_no_options() {
+        let options = RunOptions::parse(&[]).unwrap();
+        assert!(!options.gdb);
+        assert!(options.qemu_args.is_empty());
+    }
+
+    #[test]
+    fn parse_gdb_and_qemu_args() {
+        let options = RunOptions::parse(&args(&["--gdb", "--", "-display", "none"])).unwrap();
+        assert!(options.gdb);
+        assert_eq!(options.qemu_args, args(&["-display", "none"]));
+    }
+
+    #[test]
+    fn parse_rejects_unknown_options() {
+        assert!(RunOptions::parse(&args(&["--fast"])).is_err());
+    }
+
+    #[test]
+    fn escape_doubles_commas() {
+        assert_eq!(escape_option(Path::new("/a,b/c d")).unwrap(), "/a,,b/c d");
+    }
+}

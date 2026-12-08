@@ -12,19 +12,77 @@ rustup toolchain install
 
 This installs the pinned compiler with the `rust-src`, `rustfmt`, `clippy` and `llvm-tools` components and the `x86_64-unknown-none` target. Cargo then uses it for every command in the repository.
 
-## Building the kernel
+## Building
+
+The build tool `xtask` builds the kernel and everything needed to boot it:
 
 ```sh
-cargo build -p kernel --target x86_64-unknown-none
+cargo xtask build
 ```
 
-The kernel binary is written to `target/x86_64-unknown-none/debug/kernel`.
+It does three things:
 
-The kernel has no boot entry point yet, so the linker warns that it cannot find the entry symbol `_start`. This is expected until Ferux boots.
+1. It builds the kernel for `x86_64-unknown-none`. The kernel is written to `target/x86_64-unknown-none/debug/kernel`.
+2. It downloads the [Limine](https://github.com/limine-bootloader/limine) bootloader, an exact release set in `xtask/src/limine.rs`, and checks its SHA-256 checksum. A file with a wrong checksum is deleted, and the build stops with an error. The checked file is cached in `target/limine/`, so later builds need no network.
+3. It lays out the boot directory, which QEMU uses as a FAT drive:
+
+   ```text
+   target/boot/
+     EFI/BOOT/BOOTX64.EFI   Limine, started by the UEFI firmware
+     EFI/BOOT/limine.conf   the Limine configuration
+     boot/ferux             the kernel
+   ```
+
+The download uses the `curl` and `tar` programs, which Windows 10 and later, Linux and macOS provide.
+
+The kernel has no boot entry point yet, so the linker warns that it cannot find the entry symbol `_start`. This is expected until the kernel has an entry point.
+
+To build only the kernel, run `cargo build -p kernel --target x86_64-unknown-none`.
+
+### Updating Limine
+
+To move to a new Limine release, change the version and both SHA-256 checksums in `xtask/src/limine.rs` in the same commit. The checksums are those of the release file `limine-binary.tar.gz` and of the `BOOTX64.EFI` file inside it.
 
 ## Running
 
-Ferux does not boot yet. This section will describe how to run Ferux in QEMU once the build tool can create a boot image.
+Ferux runs in [QEMU](https://www.qemu.org/), with OVMF as the UEFI firmware.
+
+On Debian and Ubuntu, install both with:
+
+```sh
+sudo apt install qemu-system-x86 ovmf
+```
+
+On Windows, install QEMU from [qemu.org](https://www.qemu.org/download/#windows). It includes the UEFI firmware as `share\edk2-x86_64-code.fd`, and `xtask` finds it in the default install folder. Windows security features such as Smart App Control can block QEMU and newly built programs. In that case, build and run Ferux in WSL with the Debian and Ubuntu steps.
+
+Then build and boot Ferux:
+
+```sh
+cargo xtask run
+```
+
+QEMU starts with the boot directory as a drive and the serial port on the terminal. Limine starts, loads the kernel and prints its progress on the serial port. The kernel has no entry point yet, so the CPU stops with a fault after Limine starts it. QEMU then exits, because it runs with `-no-reboot`.
+
+Arguments after `--` are passed to QEMU. For example, to run without a window:
+
+```sh
+cargo xtask run -- -display none
+```
+
+### Debugging with GDB
+
+```sh
+cargo xtask run --gdb
+```
+
+QEMU stops before the first instruction and waits for GDB on `localhost:1234`. The command prints how to connect GDB with the kernel's symbols.
+
+### Settings
+
+| Variable | Meaning |
+|---|---|
+| `FERUX_QEMU` | The QEMU program to run. The default is `qemu-system-x86_64` from the `PATH`. |
+| `FERUX_OVMF` | The OVMF firmware code file. By default, `xtask` searches the usual install locations on Linux, macOS and Windows. |
 
 ## Checks
 
@@ -35,6 +93,7 @@ cargo fmt --all --check
 cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo test --workspace --exclude kernel
+cargo xtask build
 ```
 
 CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds this book and checks its links as described below.

@@ -7,3 +7,4 @@
 - [Boot and serial output](boot.md)
 - [Framebuffer console](console.md)
 - [Panic reports](panics.md)
+- [Testing](testing.md)

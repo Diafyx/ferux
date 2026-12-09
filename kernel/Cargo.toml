@@ -21,8 +21,39 @@ path = "src/main.rs"
 test = false
 bench = false
 
+# The test kernels: each file in tests/ is a kernel that `cargo xtask test`
+# boots in QEMU. They are built only for x86_64-unknown-none, so they are not
+# part of the host test run (`test = false`).
+[[test]]
+name = "panic"
+harness = false
+test = false
+
+[[test]]
+name = "panic_serial_lock"
+harness = false
+test = false
+
+[[test]]
+name = "panic_console_lock"
+harness = false
+test = false
+
+[[test]]
+name = "runner_pass"
+harness = false
+test = false
+
+[[test]]
+name = "runner_fail"
+harness = false
+test = false
+
 [dependencies]
 ferux-core = { path = "../ferux-core" }
+
+[dev-dependencies]
+ferux-core = { path = "../ferux-core", features = ["qemu-exit"] }
 
 [lints]
 workspace = true

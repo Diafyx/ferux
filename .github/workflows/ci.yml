@@ -56,8 +56,8 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: Clippy (kernel)
-        run: cargo clippy --locked -p kernel --target x86_64-unknown-none -- -D warnings
+      - name: Clippy (kernel and test kernels)
+        run: cargo clippy --locked -p kernel --target x86_64-unknown-none --lib --bins --test '*' -- -D warnings
       - name: Clippy (host crates)
         run: cargo clippy --locked --workspace --exclude kernel --all-targets -- -D warnings
       - name: Clippy (kernel library on the host)
@@ -99,6 +99,25 @@ jobs:
             test -s "target/boot/$file" || { echo "::error::Missing target/boot/$file"; exit 1; }
           done
           echo "The boot directory is complete."
+
+  qemu-tests:
+    name: QEMU tests (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Boot the kernel and the test kernels in QEMU
+        run: cargo --locked xtask test
 
   unsafe-count:
     name: Unsafe count
@@ -208,7 +227,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [fmt, check, boot-files, unsafe-count, deny, docs]
+    needs: [fmt, check, boot-files, qemu-tests, unsafe-count, deny, docs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

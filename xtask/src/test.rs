@@ -1,0 +1,476 @@
+//! `cargo xtask test`: boots the kernel and the test kernels in QEMU and
+//! checks what they do.
+//!
+//! Each test case boots one kernel without a display and reads the serial
+//! port from QEMU's standard output. A case passes when:
+//!
+//! - [`Expect::Output`]: the serial output contains every expected text and
+//!   none of the forbidden ones. These kernels halt at the end, so the runner
+//!   stops QEMU once the expected texts are there.
+//! - [`Expect::Exit`]: QEMU exits with the expected status. Test kernels end
+//!   QEMU through the `isa-debug-exit` device.
+//!
+//! The test kernels are the files in `kernel/tests/`.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitCode, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::{Layout, cargo, make_boot_dir, qemu};
+
+/// How long one test case may run. The boot takes a few seconds, so this
+/// leaves room for slow machines without hardware acceleration.
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The QEMU exit status when a test kernel reports success, as defined by
+/// `ferux_core::qemu::Outcome::Success`.
+const EXIT_SUCCESS: i32 = 33;
+
+/// The QEMU exit status when a test kernel reports a failure, as defined by
+/// `ferux_core::qemu::Outcome::Failure`.
+const EXIT_FAILURE: i32 = 35;
+
+/// The QEMU options that every test case adds: no window, and the
+/// `isa-debug-exit` device at I/O port `0xF4`.
+const QEMU_TEST_ARGS: &[&str] = &[
+    "-display",
+    "none",
+    "-device",
+    "isa-debug-exit,iobase=0xf4,iosize=0x01",
+];
+
+/// The kernel that a test case boots.
+#[derive(Clone, Copy, Debug)]
+enum Kernel {
+    /// The Ferux kernel itself.
+    Main,
+    /// A test kernel from `kernel/tests/<name>.rs`.
+    Test(&'static str),
+}
+
+/// What a test case expects.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    /// The serial output contains every text of `texts` and none of
+    /// `forbidden`.
+    Output {
+        texts: &'static [&'static str],
+        forbidden: &'static [&'static str],
+    },
+    /// QEMU exits with this status.
+    Exit(i32),
+}
+
+/// One test case.
+struct Case {
+    name: &'static str,
+    kernel: Kernel,
+    expect: Expect,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        name: "boot",
+        kernel: Kernel::Main,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] Ferux ",
+                "[INFO ] Screen: ",
+                "[INFO ] Memory map: ",
+                "[INFO ] Nothing more to do yet. Halting.",
+            ],
+            forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
+        },
+    },
+    Case {
+        name: "panic",
+        kernel: Kernel::Test("panic"),
+        expect: Expect::Output {
+            texts: &["KERNEL PANIC: test panic 42\n", "  at ", "panic.rs:"],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "panic_serial_lock",
+        kernel: Kernel::Test("panic_serial_lock"),
+        expect: Expect::Output {
+            texts: &[
+                "KERNEL PANIC: panic while the serial lock is held\n",
+                "  at ",
+                "panic_serial_lock.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "panic_console_lock",
+        kernel: Kernel::Test("panic_console_lock"),
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] shown on serial\n",
+                "KERNEL PANIC: panic while the console lock is held\n",
+                "  at ",
+                "panic_console_lock.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    // The runner checks itself: a kernel that reports success must give the
+    // success status, and one that reports failure the failure status.
+    Case {
+        name: "runner_pass",
+        kernel: Kernel::Test("runner_pass"),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "runner_fail",
+        kernel: Kernel::Test("runner_fail"),
+        expect: Expect::Exit(EXIT_FAILURE),
+    },
+];
+
+/// Runs every test case. The kernel itself must already be built.
+pub fn run(layout: &Layout) -> Result<ExitCode, String> {
+    let tests = build_test_kernels(layout)?;
+    println!();
+    println!("Running {} test cases in QEMU", CASES.len());
+    let mut failed = Vec::new();
+    for case in CASES {
+        let kernel = match case.kernel {
+            Kernel::Main => layout.kernel(),
+            Kernel::Test(name) => tests
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("Cargo did not report the test kernel `{name}`"))?,
+        };
+        let started = Instant::now();
+        let run = run_case(layout, case, &kernel)?;
+        let seconds = started.elapsed().as_secs_f32();
+        match judge(case.expect, &run) {
+            Ok(()) => println!("test {} ... ok ({seconds:.1} s)", case.name),
+            Err(reason) => {
+                println!("test {} ... FAILED ({seconds:.1} s): {reason}", case.name);
+                print_tail("serial output", &run.serial);
+                print_tail("QEMU messages", &run.stderr);
+                failed.push(case.name);
+            }
+        }
+    }
+    println!();
+    if failed.is_empty() {
+        println!("All {} test cases passed.", CASES.len());
+        Ok(ExitCode::SUCCESS)
+    } else {
+        println!(
+            "{} of {} test cases failed: {}",
+            failed.len(),
+            CASES.len(),
+            failed.join(", ")
+        );
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+/// Builds the test kernels and returns the path of each, by name.
+fn build_test_kernels(layout: &Layout) -> Result<HashMap<String, PathBuf>, String> {
+    println!("Building the test kernels");
+    let mut args = vec![
+        "test",
+        "--package",
+        "kernel",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ];
+    for case in CASES {
+        if let Kernel::Test(name) = case.kernel {
+            args.extend(["--test", name]);
+        }
+    }
+    let output = cargo(layout, &args)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("could not start `cargo test`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo test` could not build the test kernels ({})",
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout.lines().filter_map(test_executable).collect())
+}
+
+/// Reads one line of Cargo's JSON messages. Returns the target name and the
+/// executable if the line reports a built test target.
+fn test_executable(line: &str) -> Option<(String, PathBuf)> {
+    if json_string(line, "reason")? != "compiler-artifact" {
+        return None;
+    }
+    let target = &line[line.find("\"target\":{")?..];
+    if !target.contains("\"kind\":[\"test\"]") {
+        return None;
+    }
+    let name = json_string(target, "name")?;
+    let executable = json_string(line, "executable")?;
+    Some((name, PathBuf::from(executable)))
+}
+
+/// Returns the first string value of `"key":` in a line of JSON. Handles the
+/// escapes that Cargo writes in names and paths.
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let start = json.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let mut value = String::new();
+    let mut chars = json[start..].chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => match chars.next()? {
+                'n' => value.push('\n'),
+                't' => value.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    value.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                other => value.push(other),
+            },
+            c => value.push(c),
+        }
+    }
+}
+
+/// What happened when a test case ran.
+#[derive(Debug, Default)]
+struct Run {
+    /// The serial output.
+    serial: String,
+    /// QEMU's own messages.
+    stderr: String,
+    /// QEMU's exit status, if QEMU exited by itself.
+    status: Option<i32>,
+    /// Whether the runner stopped QEMU because the time ran out.
+    timed_out: bool,
+}
+
+/// Boots the kernel of `case` in QEMU and collects what happened.
+fn run_case(layout: &Layout, case: &Case, kernel: &Path) -> Result<Run, String> {
+    let boot_dir = format!("test-boot/{}", case.name);
+    make_boot_dir(layout, &layout.target.join(&boot_dir), kernel)?;
+    let (mut command, _) = qemu::command(layout, &boot_dir)?;
+    command
+        .args(QEMU_TEST_ARGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| qemu::start_error(&command, &e))?;
+
+    let (sender, receiver) = mpsc::channel();
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let reader = thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(count @ 1..) = stdout.read(&mut buffer) {
+            if sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let stderr_reader = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        text
+    });
+
+    let mut run = Run::default();
+    let mut serial = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => serial.extend(chunk),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+        if let Expect::Output { texts, .. } = case.expect {
+            let text = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
+            if texts.iter().all(|t| text.contains(t)) {
+                // The kernel halts after its last line. Give it a moment to
+                // write anything forbidden, then stop QEMU.
+                thread::sleep(Duration::from_millis(500));
+                stop(&mut child)?;
+                break;
+            }
+        }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            run.status = status.code();
+            break;
+        }
+        if Instant::now() > deadline {
+            run.timed_out = true;
+            stop(&mut child)?;
+            break;
+        }
+    }
+    let _ = reader.join();
+    serial.extend(receiver.try_iter().flatten());
+    run.serial = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
+    run.stderr = String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).into_owned();
+    Ok(run)
+}
+
+/// Stops QEMU and waits until it has exited.
+fn stop(child: &mut Child) -> Result<(), String> {
+    child
+        .kill()
+        .and_then(|()| child.wait())
+        .map(|_| ())
+        .map_err(|e| format!("could not stop QEMU: {e}"))
+}
+
+/// Checks a run against what its case expects.
+fn judge(expect: Expect, run: &Run) -> Result<(), String> {
+    let ending = if run.timed_out {
+        format!("stopped after {} s", TIMEOUT.as_secs())
+    } else {
+        match run.status {
+            Some(status) => format!("QEMU exited with status {status}"),
+            None => "QEMU was stopped".to_string(),
+        }
+    };
+    match expect {
+        Expect::Output { texts, forbidden } => {
+            if let Some(text) = texts.iter().find(|t| !run.serial.contains(*t)) {
+                return Err(format!("no `{}` on serial ({ending})", text.trim_end()));
+            }
+            if let Some(text) = forbidden.iter().find(|t| run.serial.contains(*t)) {
+                return Err(format!("unexpected `{text}` on serial"));
+            }
+            Ok(())
+        }
+        Expect::Exit(expected) if run.status == Some(expected) => Ok(()),
+        Expect::Exit(expected) => Err(format!("expected exit status {expected}, but {ending}")),
+    }
+}
+
+/// Prints the last lines of `text`, without terminal escape sequences.
+fn print_tail(title: &str, text: &str) {
+    let clean = strip_escapes(text);
+    let lines: Vec<&str> = clean.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    println!("--- {title}, last lines:");
+    for line in &lines[lines.len().saturating_sub(30)..] {
+        println!("  {line}");
+    }
+}
+
+/// Removes ANSI escape sequences, such as the colors and screen commands
+/// that Limine writes to the serial port.
+fn strip_escapes(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            clean.push(c);
+            continue;
+        }
+        // A control sequence: ESC `[`, parameters, then a final letter.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(texts: &'static [&'static str], forbidden: &'static [&'static str]) -> Expect {
+        Expect::Output { texts, forbidden }
+    }
+
+    fn run(serial: &str, status: Option<i32>) -> Run {
+        Run {
+            serial: serial.to_string(),
+            status,
+            ..Run::default()
+        }
+    }
+
+    #[test]
+    fn output_passes_when_every_text_is_there() {
+        let expect = output(&["booting", "Halting"], &["ERROR"]);
+        assert!(judge(expect, &run("booting\nHalting\n", None)).is_ok());
+    }
+
+    #[test]
+    fn output_fails_when_a_text_is_missing() {
+        let expect = output(&["booting", "Halting"], &[]);
+        let timed_out = Run {
+            timed_out: true,
+            ..run("booting\n", None)
+        };
+        let error = judge(expect, &timed_out).unwrap_err();
+        assert!(error.contains("`Halting`") && error.contains("stopped after"));
+    }
+
+    #[test]
+    fn output_fails_on_a_forbidden_text() {
+        let expect = output(&["Halting"], &["[ERROR]"]);
+        assert!(judge(expect, &run("[ERROR] x\nHalting\n", None)).is_err());
+    }
+
+    #[test]
+    fn exit_must_match_the_expected_status() {
+        assert!(judge(Expect::Exit(EXIT_SUCCESS), &run("", Some(33))).is_ok());
+        assert!(judge(Expect::Exit(EXIT_SUCCESS), &run("", Some(35))).is_err());
+        assert!(judge(Expect::Exit(EXIT_FAILURE), &run("", Some(35))).is_ok());
+        assert!(judge(Expect::Exit(EXIT_SUCCESS), &run("", None)).is_err());
+    }
+
+    #[test]
+    fn reads_test_executables_from_cargo_messages() {
+        let line = r#"{"reason":"compiler-artifact","package_id":"path+file:///x/kernel#0.0.0","manifest_path":"C:\\x\\kernel\\Cargo.toml","target":{"kind":["test"],"crate_types":["bin"],"name":"panic","src_path":"/x/kernel/tests/panic.rs"},"executable":"C:\\x\\target\\deps\\panic-1a2b","fresh":true}"#;
+        let (name, path) = test_executable(line).unwrap();
+        assert_eq!(name, "panic");
+        assert_eq!(path, PathBuf::from(r"C:\x\target\deps\panic-1a2b"));
+    }
+
+    #[test]
+    fn ignores_other_cargo_messages() {
+        let library = r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"kernel"},"executable":null}"#;
+        let finished = r#"{"reason":"build-finished","success":true}"#;
+        assert!(test_executable(library).is_none());
+        assert!(test_executable(finished).is_none());
+    }
+
+    #[test]
+    fn json_strings_are_unescaped() {
+        assert_eq!(
+            json_string(r#"{"a":"x\"y\\z\u00e9"}"#, "a").as_deref(),
+            Some("x\"y\\zé")
+        );
+    }
+
+    #[test]
+    fn escapes_are_removed() {
+        assert_eq!(strip_escapes("\u{1b}[2J\u{1b}[0;31mred\u{1b}[0m."), "red.");
+    }
+
+    #[test]
+    fn every_case_has_a_unique_name() {
+        let mut names: Vec<_> = CASES.iter().map(|case| case.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), CASES.len());
+    }
+}

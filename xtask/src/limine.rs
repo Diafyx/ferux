@@ -11,7 +11,7 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-/// The Limine release. Update the version and both checksums together.
+/// The Limine release. Update the version and all checksums together.
 const VERSION: &str = "12.11.3";
 
 /// The release file with the prebuilt Limine binaries.
@@ -20,20 +20,73 @@ const ARCHIVE: &str = "limine-binary.tar.gz";
 /// SHA-256 of `ARCHIVE` in this release.
 const ARCHIVE_SHA256: &str = "1bd3116e73f58024abd4b288e6045aa5b2b74a3be5326820c7b06a0a9a6d30e6";
 
-/// SHA-256 of `BOOTX64.EFI` in `ARCHIVE`, to check the cached copy.
-const BOOTX64_SHA256: &str = "fd626947031dda41f0c2f972c17d0efa8d703a4ca8098dbf10b9af55da564c68";
+/// The files that the build takes from `ARCHIVE`, with their SHA-256, to
+/// check the cached copies.
+const FILES: &[(&str, &str)] = &[
+    (
+        EFI,
+        "fd626947031dda41f0c2f972c17d0efa8d703a4ca8098dbf10b9af55da564c68",
+    ),
+    (
+        UEFI_CD,
+        "f0dbf2ecc6796650c387df85bd66acb9c6ac60393fff7b8ba8ca899b9ee1876e",
+    ),
+    (
+        LICENSE,
+        "f174b8ff78f6f8982a1fc992668f8486eb8cf598f6938923c22e9bb50f8338a8",
+    ),
+    (
+        THIRD_PARTY,
+        "98129ecc922ca7520794838aa181c41e17c292af1d37daa45bcc1ddc1ae824a6",
+    ),
+];
 
-/// Returns the path of Limine's x86-64 UEFI executable, `BOOTX64.EFI`.
-/// Downloads and checks it first if there is no valid cached copy.
-pub fn fetch(target: &Path) -> Result<PathBuf, String> {
-    let dir = target.join("limine").join(VERSION);
-    let efi = dir.join("BOOTX64.EFI");
-    if efi.is_file() && sha256_file(&efi)? == BOOTX64_SHA256 {
-        return Ok(efi);
+/// Limine's x86-64 UEFI executable.
+const EFI: &str = "BOOTX64.EFI";
+/// The FAT image that UEFI firmware starts Limine from on a CD.
+const UEFI_CD: &str = "limine-uefi-cd.bin";
+/// Limine's license.
+const LICENSE: &str = "LICENSE";
+/// The notices of the third-party code in Limine's binaries. Limine requires
+/// it to come with every copy of them.
+const THIRD_PARTY: &str = "3RDPARTY.md";
+
+/// The checked Limine files in the cache.
+pub struct Limine {
+    dir: PathBuf,
+}
+
+impl Limine {
+    /// Limine's x86-64 UEFI executable, `BOOTX64.EFI`.
+    pub fn efi(&self) -> PathBuf {
+        self.dir.join(EFI)
+    }
+
+    /// The FAT image with `BOOTX64.EFI` that UEFI firmware starts from a CD.
+    pub fn uefi_cd(&self) -> PathBuf {
+        self.dir.join(UEFI_CD)
+    }
+
+    /// Limine's license and third-party notices, which must come with every
+    /// copy of Limine.
+    pub fn notices(&self) -> [PathBuf; 2] {
+        [self.dir.join(LICENSE), self.dir.join(THIRD_PARTY)]
+    }
+}
+
+/// Returns the checked Limine files. Downloads and checks them first if
+/// there is no valid cached copy.
+pub fn fetch(target: &Path) -> Result<Limine, String> {
+    let limine = Limine {
+        dir: target.join("limine").join(VERSION),
+    };
+    let dir = &limine.dir;
+    if cache_is_valid(dir)? {
+        return Ok(limine);
     }
 
     println!("Downloading Limine {VERSION}");
-    fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let url = format!(
         "https://github.com/limine-bootloader/limine/releases/download/v{VERSION}/{ARCHIVE}"
     );
@@ -42,7 +95,7 @@ pub fn fetch(target: &Path) -> Result<PathBuf, String> {
     // names. Some tar programs read a Windows path such as `C:\...` as a
     // remote host name.
     let mut curl = Command::new("curl");
-    curl.current_dir(&dir)
+    curl.current_dir(dir)
         .args([
             "--proto",
             "=https",
@@ -61,19 +114,33 @@ pub fn fetch(target: &Path) -> Result<PathBuf, String> {
     verify(&archive, ARCHIVE_SHA256)?;
 
     let mut tar = Command::new("tar");
-    tar.current_dir(&dir).args([
-        "-xzf",
-        ARCHIVE,
-        "--strip-components=1",
-        "limine-binary/BOOTX64.EFI",
-        "limine-binary/LICENSE",
-    ]);
+    tar.current_dir(dir)
+        .args(["-xzf", ARCHIVE, "--strip-components=1"])
+        .args(
+            FILES
+                .iter()
+                .map(|(name, _)| format!("limine-binary/{name}")),
+        );
     crate::run(&mut tar, "tar")?;
-    verify(&efi, BOOTX64_SHA256)?;
+    for (name, sha256) in FILES {
+        verify(&dir.join(name), sha256)?;
+    }
 
     fs::remove_file(&archive)
         .map_err(|e| format!("could not remove {}: {e}", archive.display()))?;
-    Ok(efi)
+    Ok(limine)
+}
+
+/// Whether the cache folder `dir` holds every file of `FILES` with the
+/// expected checksum.
+fn cache_is_valid(dir: &Path) -> Result<bool, String> {
+    for (name, sha256) in FILES {
+        let path = dir.join(name);
+        if !path.is_file() || sha256_file(&path)? != *sha256 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Checks the SHA-256 of a file. On a mismatch, deletes the file and fails.
@@ -89,7 +156,7 @@ fn verify(path: &Path, expected: &str) -> Result<(), String> {
     };
     Err(format!(
         "SHA-256 mismatch for {}\n  expected: {expected}\n  actual:   {actual}\n{removed}\n\
-         If Limine was updated on purpose, update the version and both checksums in xtask/src/limine.rs.",
+         If Limine was updated on purpose, update the version and all checksums in xtask/src/limine.rs.",
         path.display()
     ))
 }
@@ -150,10 +217,20 @@ mod tests {
 
     #[test]
     fn verify_rejects_and_deletes_a_wrong_file() {
+        let (_, expected) = FILES[0];
         let path = test_file("mismatch", b"not limine");
-        let error = verify(&path, BOOTX64_SHA256).unwrap_err();
+        let error = verify(&path, expected).unwrap_err();
         assert!(error.contains("SHA-256 mismatch"), "{error}");
-        assert!(error.contains(BOOTX64_SHA256), "{error}");
+        assert!(error.contains(expected), "{error}");
         assert!(!path.exists(), "the file must be deleted");
+    }
+
+    #[test]
+    fn cache_with_a_missing_or_wrong_file_is_not_valid() {
+        // A folder with one wrong file and the other files missing.
+        let path = test_file("cache", b"not limine");
+        let dir = path.parent().unwrap();
+        fs::rename(&path, dir.join(EFI)).unwrap();
+        assert!(!cache_is_valid(dir).unwrap());
     }
 }

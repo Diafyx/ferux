@@ -23,7 +23,7 @@ cargo xtask build
 It does three things:
 
 1. It builds the kernel for `x86_64-unknown-none`. The kernel is written to `target/x86_64-unknown-none/debug/kernel`.
-2. It downloads the [Limine](https://github.com/limine-bootloader/limine) bootloader, an exact release set in `xtask/src/limine.rs`, and checks its SHA-256 checksum. A file with a wrong checksum is deleted, and the build stops with an error. The checked file is cached in `target/limine/`, so later builds need no network.
+2. It downloads the [Limine](https://github.com/limine-bootloader/limine) bootloader, an exact release set in `xtask/src/limine.rs`, and checks the SHA-256 checksum of the download and of each file it takes from it. A file with a wrong checksum is deleted, and the build stops with an error. The checked files are cached in `target/limine/`, so later builds need no network.
 3. It lays out the boot directory, which QEMU uses as a FAT drive:
 
    ```text
@@ -39,7 +39,23 @@ To build only the kernel, run `cargo build -p kernel --target x86_64-unknown-non
 
 ### Updating Limine
 
-To move to a new Limine release, change the version and both SHA-256 checksums in `xtask/src/limine.rs` in the same commit. The checksums are those of the release file `limine-binary.tar.gz` and of the `BOOTX64.EFI` file inside it.
+To move to a new Limine release, change the version and all SHA-256 checksums in `xtask/src/limine.rs` in the same commit. The checksums are those of the release file `limine-binary.tar.gz` and of the four files the build takes from it: `BOOTX64.EFI`, `limine-uefi-cd.bin`, `LICENSE` and `3RDPARTY.md`.
+
+## Building the ISO image
+
+```sh
+cargo xtask image
+```
+
+This builds the kernel with `--release` and writes a bootable ISO image to `target/image/ferux-x86_64.iso`. The chapter [Releases](releases.md) describes what is in it. The release profile in `Cargo.toml` keeps the integer overflow checks and debug assertions on, so the release kernel checks as much as a debug build.
+
+The image is written by [xorriso](https://www.gnu.org/software/xorriso/). On Debian and Ubuntu, install it with:
+
+```sh
+sudo apt install xorriso
+```
+
+On Windows, build the image in WSL.
 
 ## Running
 
@@ -96,9 +112,11 @@ cargo clippy -p kernel --lib --tests -- -D warnings
 cargo test --workspace
 cargo xtask build
 cargo xtask test
+cargo xtask image
+cargo xtask check-image target/image/ferux-x86_64.iso
 ```
 
-`cargo xtask test` needs QEMU and OVMF. The chapter [Testing](testing.md) describes what it checks.
+`cargo xtask test` and `cargo xtask check-image` need QEMU and OVMF, and `cargo xtask image` needs xorriso. The chapter [Testing](testing.md) describes what they check.
 
 CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds this book and checks its links as described below.
 

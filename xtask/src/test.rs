@@ -11,6 +11,9 @@
 //!   QEMU through the `isa-debug-exit` device.
 //!
 //! The test kernels are the files in `kernel/tests/`.
+//!
+//! `cargo xtask check-image` uses the same runner to boot an ISO image and
+//! check it like the `boot` case.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -20,7 +23,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{Layout, cargo, make_boot_dir, qemu};
+use crate::qemu::{self, Drive};
+use crate::{Layout, cargo, make_boot_dir};
 
 /// How long one test case may run. The boot takes a few seconds, so this
 /// leaves room for slow machines without hardware acceleration.
@@ -72,19 +76,22 @@ struct Case {
     expect: Expect,
 }
 
+/// What the Ferux kernel must print when it boots.
+const BOOT: Expect = Expect::Output {
+    texts: &[
+        "[INFO ] Ferux ",
+        "[INFO ] Screen: ",
+        "[INFO ] Memory map: ",
+        "[INFO ] Nothing more to do yet. Halting.",
+    ],
+    forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
+};
+
 const CASES: &[Case] = &[
     Case {
         name: "boot",
         kernel: Kernel::Main,
-        expect: Expect::Output {
-            texts: &[
-                "[INFO ] Ferux ",
-                "[INFO ] Screen: ",
-                "[INFO ] Memory map: ",
-                "[INFO ] Nothing more to do yet. Halting.",
-            ],
-            forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
-        },
+        expect: BOOT,
     },
     Case {
         name: "panic",
@@ -147,17 +154,12 @@ pub fn run(layout: &Layout) -> Result<ExitCode, String> {
                 .cloned()
                 .ok_or_else(|| format!("Cargo did not report the test kernel `{name}`"))?,
         };
+        let boot_dir = format!("test-boot/{}", case.name);
+        make_boot_dir(layout, &layout.target.join(&boot_dir), &kernel)?;
         let started = Instant::now();
-        let run = run_case(layout, case, &kernel)?;
-        let seconds = started.elapsed().as_secs_f32();
-        match judge(case.expect, &run) {
-            Ok(()) => println!("test {} ... ok ({seconds:.1} s)", case.name),
-            Err(reason) => {
-                println!("test {} ... FAILED ({seconds:.1} s): {reason}", case.name);
-                print_tail("serial output", &run.serial);
-                print_tail("QEMU messages", &run.stderr);
-                failed.push(case.name);
-            }
+        let run = run_case(layout, case.expect, &Drive::BootDir(&boot_dir))?;
+        if !report(case.name, case.expect, &run, started) {
+            failed.push(case.name);
         }
     }
     println!();
@@ -172,6 +174,40 @@ pub fn run(layout: &Layout) -> Result<ExitCode, String> {
             failed.join(", ")
         );
         Ok(ExitCode::FAILURE)
+    }
+}
+
+/// Boots the ISO image `image` and checks that the kernel boots as in the
+/// `boot` test case.
+pub fn check_image(layout: &Layout, image: &Path) -> Result<ExitCode, String> {
+    if !image.is_file() {
+        return Err(format!("the image {} does not exist", image.display()));
+    }
+    println!("Booting {} in QEMU", image.display());
+    let started = Instant::now();
+    let run = run_case(layout, BOOT, &Drive::Cdrom(image))?;
+    Ok(if report("image", BOOT, &run, started) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Prints the result of a test case that started at `started`. On a failure,
+/// also prints the end of the output. Returns whether the case passed.
+fn report(name: &str, expect: Expect, run: &Run, started: Instant) -> bool {
+    let seconds = started.elapsed().as_secs_f32();
+    match judge(expect, run) {
+        Ok(()) => {
+            println!("test {name} ... ok ({seconds:.1} s)");
+            true
+        }
+        Err(reason) => {
+            println!("test {name} ... FAILED ({seconds:.1} s): {reason}");
+            print_tail("serial output", &run.serial);
+            print_tail("QEMU messages", &run.stderr);
+            false
+        }
     }
 }
 
@@ -255,11 +291,10 @@ struct Run {
     timed_out: bool,
 }
 
-/// Boots the kernel of `case` in QEMU and collects what happened.
-fn run_case(layout: &Layout, case: &Case, kernel: &Path) -> Result<Run, String> {
-    let boot_dir = format!("test-boot/{}", case.name);
-    make_boot_dir(layout, &layout.target.join(&boot_dir), kernel)?;
-    let (mut command, _) = qemu::command(layout, &boot_dir)?;
+/// Boots `drive` in QEMU and collects what happened. Stops QEMU early once
+/// the output that `expect` asks for is there.
+fn run_case(layout: &Layout, expect: Expect, drive: &Drive<'_>) -> Result<Run, String> {
+    let (mut command, _) = qemu::command(layout, drive)?;
     command
         .args(QEMU_TEST_ARGS)
         .stdin(Stdio::null())
@@ -294,7 +329,7 @@ fn run_case(layout: &Layout, case: &Case, kernel: &Path) -> Result<Run, String> 
             Ok(chunk) => serial.extend(chunk),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
-        if let Expect::Output { texts, .. } = case.expect {
+        if let Expect::Output { texts, .. } = expect {
             let text = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
             if texts.iter().all(|t| text.contains(t)) {
                 // The kernel halts after its last line. Give it a moment to

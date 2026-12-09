@@ -29,3 +29,9 @@ released under the BSD 2-Clause license:
   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
   POSSIBILITY OF SUCH DAMAGE.
+
+The release images of Ferux include the Limine bootloader
+(https://github.com/limine-bootloader/limine), Copyright (C) 2019-2026
+Mintsuki and contributors, released under the BSD 2-Clause license. Each
+image holds the Limine license in boot/limine/LICENSE and the notices of the
+third-party code in Limine in boot/limine/3RDPARTY.md.

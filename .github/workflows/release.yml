@@ -1,0 +1,136 @@
+# Builds the Ferux ISO image, boots it in QEMU, and creates a build
+# provenance attestation for it. For a version tag, it also creates a draft
+# GitHub release with the image and its checksum. A manual run does
+# everything except the release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and boot the image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The full history, to check that a tag is on main.
+          fetch-depth: 0
+      - name: Install QEMU, OVMF and xorriso
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf xorriso
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Name the image
+        id: name
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "kernel") | .version')"
+          if [ "$REF_TYPE" = tag ]; then
+            if [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::The tag $REF_NAME does not match the version $version in Cargo.toml."
+              exit 1
+            fi
+            # A release is made only from a commit on main.
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::The tag $REF_NAME does not point to a commit on main."
+              exit 1
+            fi
+            name="ferux-$version-x86_64"
+          else
+            name="ferux-$version-${GITHUB_SHA::12}-x86_64"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "Image name: $name"
+      - name: Build the image
+        run: |
+          set -euo pipefail
+          # The file dates in the image are the commit date.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo --locked xtask image
+      - name: Boot the image in QEMU
+        run: cargo --locked xtask check-image target/image/ferux-x86_64.iso
+      - name: Add the checksum
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp target/image/ferux-x86_64.iso "dist/$NAME.iso"
+          cd dist
+          sha256sum "$NAME.iso" > "$NAME.iso.sha256"
+          cat "$NAME.iso.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Attest and release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The environment needs the maintainer's approval before this job starts.
+    environment: release
+    permissions:
+      # Create the draft release.
+      contents: write
+      # Sign the attestation and store it.
+      id-token: write
+      attestations: write
+    env:
+      NAME: ${{ needs.build.outputs.name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: dist
+      - name: Check the checksum
+        working-directory: dist
+        run: sha256sum --check --strict "$NAME.iso.sha256"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ needs.build.outputs.name }}.iso
+      - name: Create the draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          The changes in this release are listed in [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md).
+
+          To check a download and boot it in QEMU, see [Releases](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/src/releases.md).
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Ferux ${TAG#v}" --notes-file notes.md \
+            "dist/$NAME.iso" "dist/$NAME.iso.sha256"

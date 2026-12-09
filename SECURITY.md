@@ -2,7 +2,11 @@
 
 ## Supported versions
 
-Ferux is in pre-alpha and has no release yet. Security fixes are made on the `main` branch only. This section will list the supported versions once releases exist.
+Ferux is in pre-alpha. Only the latest release receives security fixes. Fixes are made on the `main` branch and published in a new release.
+
+| Version | Supported |
+|---|---|
+| 0.1.x | Yes |
 
 ## Reporting a vulnerability
 

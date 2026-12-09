@@ -1,6 +1,6 @@
 # Releases
 
-Each Ferux release on GitHub has a bootable ISO image for x86-64 and its SHA-256 checksum. Releases follow [Semantic Versioning](https://semver.org/), and the changes in each one are listed in `CHANGELOG.md`.
+Each Ferux release on GitHub has a bootable ISO image for x86-64 and its SHA-256 checksum. Releases follow [Semantic Versioning](https://semver.org/), and the changes in each one are listed in [`CHANGELOG.md`](https://github.com/Diafyx/ferux/blob/main/CHANGELOG.md).
 
 ## The release image
 
@@ -17,7 +17,16 @@ boot/limine/LICENSE              the Limine license
 boot/limine/3RDPARTY.md          the notices of the third-party code in Limine
 ```
 
-The kernel is a release build, with integer overflow checks and debug assertions kept on. Ferux is tested in QEMU only. It is not tested on real hardware.
+The kernel is a release build, with integer overflow checks and debug assertions kept on.
+
+## Supported platforms
+
+| Platform | Firmware | Status |
+|---|---|---|
+| x86-64 in QEMU | UEFI | Supported, tested in CI |
+| x86-64 hardware | UEFI | Not tested |
+
+The image does not boot with BIOS firmware. Other architectures are not supported.
 
 ## Verifying a download
 

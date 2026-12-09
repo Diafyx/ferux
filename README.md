@@ -5,7 +5,7 @@ A general-purpose operating system written in Rust, engineered for safety and co
 [![CI](https://github.com/Diafyx/ferux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Diafyx/ferux/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Status: pre-alpha.** Ferux boots in QEMU, writes a log to the serial port and the screen, and halts. A kernel panic prints a report on both. There is no release, and nothing here is ready for real use.
+> **Status: pre-alpha.** Ferux boots in QEMU, writes a log to the serial port and the screen, and halts. A kernel panic prints a report on both. Nothing here is ready for real use.
 
 ## Overview
 
@@ -92,7 +92,16 @@ Then boot it in QEMU with UEFI firmware, here with the OVMF path on Debian and U
 qemu-system-x86_64 -machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -cdrom ferux-0.1.0-x86_64.iso -serial stdio
 ```
 
-See [Releases](docs/src/releases.md) for the details and for how a release is made.
+See [Releases](docs/src/releases.md) for the details and for how a release is made. The changes in each release are listed in [CHANGELOG.md](CHANGELOG.md).
+
+### Supported platforms
+
+| Platform | Firmware | Status |
+|---|---|---|
+| x86-64 in QEMU | UEFI | Supported, tested in CI |
+| x86-64 hardware | UEFI | Not tested |
+
+BIOS boot and other architectures are not supported.
 
 ## Documentation
 

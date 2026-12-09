@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "ferux-core"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "hybrid-array"
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ferux-core",
 ]
@@ -97,7 +97,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "sha2",
 ]

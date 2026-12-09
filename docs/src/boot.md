@@ -69,7 +69,7 @@ The kernel writes its log to the serial port and to the [screen](console.md). Ea
 All levels are written for now. A boot in QEMU looks like this, with the memory map shortened:
 
 ```text
-[INFO ] Ferux 0.0.0 booting
+[INFO ] Ferux 0.1.0 booting
 [INFO ] Limine base revision 6
 [INFO ] Screen: 1280x800 pixels, 32 bits per pixel, 160x50 text console
 [INFO ] Bootloader: Limine 12.11.3

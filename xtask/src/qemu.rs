@@ -2,7 +2,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use crate::Layout;
@@ -56,7 +56,7 @@ impl RunOptions {
 /// Starts QEMU with the boot directory as a FAT drive and returns QEMU's exit
 /// code.
 pub fn run(layout: &Layout, options: &RunOptions) -> Result<ExitCode, String> {
-    let (mut command, firmware) = command(layout, "boot")?;
+    let (mut command, firmware) = command(layout, &Drive::BootDir("boot"))?;
     if options.gdb {
         command.args(["-s", "-S"]);
         println!("QEMU waits for GDB on localhost:1234. Connect from the repository root with:");
@@ -80,34 +80,53 @@ pub fn run(layout: &Layout, options: &RunOptions) -> Result<ExitCode, String> {
     })
 }
 
-/// Returns the QEMU command that boots the boot directory `boot_dir`, a path
-/// relative to the target directory, and the firmware file it uses. The
-/// serial port is on QEMU's standard output.
-pub fn command(layout: &Layout, boot_dir: &str) -> Result<(Command, PathBuf), String> {
+/// What QEMU boots from.
+pub enum Drive<'a> {
+    /// A boot directory, as a path relative to the target directory.
+    BootDir(&'a str),
+    /// An ISO image, as a CD.
+    Cdrom(&'a Path),
+}
+
+/// Returns the QEMU command that boots `drive`, and the firmware file it
+/// uses. The serial port is on QEMU's standard output.
+pub fn command(layout: &Layout, drive: &Drive<'_>) -> Result<(Command, PathBuf), String> {
     let firmware = find_firmware()?;
     let qemu = env::var_os("FERUX_QEMU").unwrap_or_else(|| "qemu-system-x86_64".into());
 
     let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
     pflash.push(escape_option(&firmware)?);
 
+    let drive = match drive {
+        // QEMU runs in the target directory, so the boot directory is a short
+        // relative path such as `boot`. The QEMU `fat:` syntax cannot express
+        // every absolute path, such as a Windows path with a drive letter.
+        //
+        // The drive is writable (`rw`), because QEMU stops with "Block node
+        // is read-only" for a read-only FAT drive here. The guest can only
+        // change files in the boot directory, which every build creates
+        // again.
+        Drive::BootDir(dir) => format!("format=raw,file=fat:rw:{}", dir.replace(',', ",,")),
+        // The same drive that `-cdrom` adds, with the format given so QEMU
+        // does not have to guess it.
+        Drive::Cdrom(image) => {
+            let image = path::absolute(image)
+                .map_err(|e| format!("could not find {}: {e}", image.display()))?;
+            format!(
+                "format=raw,media=cdrom,index=2,file={}",
+                escape_option(&image)?
+            )
+        }
+    };
+
     let mut command = Command::new(&qemu);
-    // QEMU runs in the target directory, so the boot drive is a short
-    // relative path such as `boot`. The QEMU `fat:` syntax cannot express
-    // every absolute path, such as a Windows path with a drive letter.
-    //
-    // The drive is writable (`rw`), because QEMU stops with "Block node is
-    // read-only" for a read-only FAT drive here. The guest can only change
-    // files in the boot directory, which every build creates again.
     command
         .current_dir(&layout.target)
         .args(["-machine", "q35", "-m", "256M"])
         .arg("-drive")
         .arg(pflash)
         .arg("-drive")
-        .arg(format!(
-            "format=raw,file=fat:rw:{}",
-            boot_dir.replace(',', ",,")
-        ))
+        .arg(drive)
         .args(["-serial", "stdio", "-no-reboot"]);
     Ok((command, firmware))
 }

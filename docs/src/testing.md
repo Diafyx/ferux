@@ -27,9 +27,18 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
 | `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
 
-The `boot` case boots the same kernel file that users get, so CI tests the built kernel and not only the source.
+The `boot` case boots the debug build of the kernel. The release image is checked the same way, see below.
 
 Each test case may run for 120 seconds. When it fails, the runner prints the reason and the last lines of the serial output, and `cargo xtask test` exits with an error.
+
+## Testing the release image
+
+```sh
+cargo xtask image
+cargo xtask check-image target/image/ferux-x86_64.iso
+```
+
+`cargo xtask image` builds the [release image](releases.md). `cargo xtask check-image` boots an ISO image from a CD drive in QEMU and checks it like the `boot` case. CI runs both on every pull request, and the release workflow boots the exact file that it then publishes.
 
 ## Test kernels
 

@@ -10,7 +10,7 @@ The source is one Cargo workspace with three crates:
 |---|---|---|
 | `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, writes its log to the serial port and the screen, and halts. The library holds the console, its font and the log, so their unit tests run on the host. |
 | `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the Limine requests, framebuffer access, port I/O, the serial driver, a spin lock and the support for panic reports. |
-| `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files, runs Ferux in QEMU, and runs the [tests in QEMU](testing.md). |
+| `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files and the [release image](releases.md), runs Ferux in QEMU, and runs the [tests in QEMU](testing.md). |
 
 `x86_64-unknown-none` is a built-in Rust target for 64-bit x86 code that runs without an operating system underneath. Code for this target has no standard library. It uses `core`, the part of the Rust library that needs no operating system.
 

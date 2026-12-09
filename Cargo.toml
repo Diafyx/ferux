@@ -19,3 +19,9 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
+
+# Release builds, such as the kernel in the release image, keep the integer
+# overflow checks and debug assertions of debug builds.
+[profile.release]
+overflow-checks = true
+debug-assertions = true

@@ -110,14 +110,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install QEMU and OVMF
+      - name: Install QEMU, OVMF and xorriso
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf xorriso
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Boot the kernel and the test kernels in QEMU
         run: cargo --locked xtask test
+      - name: Build the release image
+        run: cargo --locked xtask image
+      - name: Boot the release image in QEMU
+        run: cargo --locked xtask check-image target/image/ferux-x86_64.iso
 
   unsafe-count:
     name: Unsafe count

@@ -8,3 +8,4 @@
 - [Framebuffer console](console.md)
 - [Panic reports](panics.md)
 - [Testing](testing.md)
+- [Releases](releases.md)

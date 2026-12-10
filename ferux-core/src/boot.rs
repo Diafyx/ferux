@@ -195,6 +195,25 @@ pub fn base_revision() -> u64 {
     }
 }
 
+// Symbols that the linker defines: the start of the kernel image and the end
+// of its last section. Only their addresses are used. The memory at `_end`
+// may not be mapped.
+#[cfg(target_os = "none")]
+unsafe extern "C" {
+    static __executable_start: u8;
+    static _end: u8;
+}
+
+/// Returns the virtual address range of the kernel image in memory, from its
+/// first byte to the end of its last section.
+#[cfg(target_os = "none")]
+pub fn kernel_image() -> core::ops::Range<u64> {
+    // Taking the address of a symbol does not read the memory there, so it is
+    // safe. The linker defines both symbols for every executable it writes.
+    let (start, end) = (&raw const __executable_start, &raw const _end);
+    start as u64..end as u64
+}
+
 /// The name and version of the bootloader.
 pub struct BootloaderInfo {
     pub name: &'static str,

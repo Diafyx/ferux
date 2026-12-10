@@ -67,7 +67,7 @@ On Debian and Ubuntu, install both with:
 sudo apt install qemu-system-x86 ovmf
 ```
 
-On Windows, install QEMU from [qemu.org](https://www.qemu.org/download/#windows). It includes the UEFI firmware as `share\edk2-x86_64-code.fd`, and `xtask` finds it in the default install folder. Windows security features such as Smart App Control can block QEMU and newly built programs. In that case, build and run Ferux in WSL with the Debian and Ubuntu steps.
+On Windows, install QEMU from [qemu.org](https://www.qemu.org/download/#windows). It includes the UEFI firmware as `share\edk2-x86_64-code.fd`, and `xtask` finds it in the default install folder. CI tests Ferux on Windows with QEMU 11.1.0, from the installers that page links to. Windows security features such as Smart App Control can block QEMU and newly built programs. In that case, build and run Ferux in WSL with the Debian and Ubuntu steps.
 
 Then build and boot Ferux:
 

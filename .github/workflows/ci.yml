@@ -101,26 +101,77 @@ jobs:
           echo "The boot directory is complete."
 
   qemu-tests:
-    name: QEMU tests (ubuntu-24.04)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    name: QEMU tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    env:
+      # QEMU for Windows: the installer for the QEMU 11.1.0 release from
+      # https://qemu.weilnetz.de/w64/, which qemu.org links to. Update the
+      # file name and the checksum together.
+      QEMU_INSTALLER: qemu-w64-setup-20260811.exe
+      QEMU_INSTALLER_SHA512: 5bcf9eed634e8575a37b74f445af41a2fe4106da512d0c30c368301d4c105037fdfab40a5287367a28a957624cddebbc8c07e16c88ab6634f554cdf3d16bf543
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install QEMU, OVMF and xorriso
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf xorriso
+      # The cache is saved only when the job succeeds, so it never keeps a
+      # file that failed the checksum. The file is checked again after every
+      # restore.
+      - name: Restore the QEMU installer from the cache
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/qemu-installer
+          key: qemu-installer-${{ env.QEMU_INSTALLER_SHA512 }}
+      - name: Install QEMU
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'qemu-installer'
+          $installer = Join-Path $dir $env:QEMU_INSTALLER
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          if (-not (Test-Path $installer)) {
+            curl.exe --proto '=https' --tlsv1.2 -sSfL --retry 3 -o $installer "https://qemu.weilnetz.de/w64/2026/$env:QEMU_INSTALLER"
+            if ($LASTEXITCODE -ne 0) { throw "The download failed." }
+          }
+          $hash = (Get-FileHash -Algorithm SHA512 -Path $installer).Hash.ToLowerInvariant()
+          if ($hash -ne $env:QEMU_INSTALLER_SHA512) {
+            Remove-Item $installer
+            throw "The QEMU installer has the wrong SHA-512 checksum: $hash"
+          }
+          # /S installs silently into the default folder, C:\Program Files\qemu.
+          $process = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "The QEMU installer failed with exit code $($process.ExitCode)." }
+          $qemu = Join-Path $env:ProgramFiles 'qemu'
+          foreach ($file in 'qemu-system-x86_64.exe', 'share\edk2-x86_64-code.fd') {
+            if (-not (Test-Path (Join-Path $qemu $file))) { throw "The QEMU install has no $file." }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $qemu
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      - name: Show the QEMU version
+        run: qemu-system-x86_64 --version
       - name: Boot the kernel and the test kernels in QEMU
         run: cargo --locked xtask test
+      # On Windows, the release image is built in WSL, as the documentation
+      # describes, so these steps run on Linux only.
       - name: Build the release image
+        if: runner.os == 'Linux'
         run: cargo --locked xtask image
       - name: Boot the release image in QEMU
+        if: runner.os == 'Linux'
         run: cargo --locked xtask check-image target/image/ferux-x86_64.iso
 
   unsafe-count:

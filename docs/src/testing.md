@@ -1,6 +1,6 @@
 # Testing
 
-Ferux has two kinds of tests: unit tests that run on the host, and tests that boot kernels in QEMU. CI runs both on every pull request.
+Ferux has two kinds of tests: unit tests that run on the host, and tests that boot kernels in QEMU. CI runs both on every pull request, on Linux and on Windows.
 
 ## Unit tests
 
@@ -38,7 +38,7 @@ cargo xtask image
 cargo xtask check-image target/image/ferux-x86_64.iso
 ```
 
-`cargo xtask image` builds the [release image](releases.md). `cargo xtask check-image` boots an ISO image from a CD drive in QEMU and checks it like the `boot` case. CI runs both on every pull request, and the release workflow boots the exact file that it then publishes.
+`cargo xtask image` builds the [release image](releases.md). `cargo xtask check-image` boots an ISO image from a CD drive in QEMU and checks it like the `boot` case. CI runs both on every pull request on Linux, and the release workflow boots the exact file that it then publishes.
 
 ## Test kernels
 

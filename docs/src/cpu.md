@@ -1,6 +1,6 @@
 # CPU setup
 
-This chapter describes the tables that Ferux sets up in the CPU at boot. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that a later version of Ferux reuses. So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs`.
+This chapter describes the tables that Ferux sets up in the CPU at boot, and how it handles CPU exceptions. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that a later version of Ferux reuses, and with no Interrupt Descriptor Table (IDT). So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs` and `ferux-core/src/cpu/idt.rs`.
 
 ## The Global Descriptor Table
 
@@ -35,7 +35,7 @@ Ferux has three IST stacks of 16 KiB each, static in the kernel image:
 | 2 | Non-maskable interrupt |
 | 3 | Machine check |
 
-The entries of the Interrupt Descriptor Table that use these stacks come with the exception handlers. The IST stacks have no guard pages.
+The [IDT entries](#the-interrupt-descriptor-table) for these three exceptions select these stacks. The IST stacks have no guard pages.
 
 The TSS has no I/O permission bitmap. The stack pointers for a change from user mode to the kernel are unused until Ferux has user mode.
 
@@ -53,6 +53,63 @@ The kernel calls `gdt::init` once, right after the log is set up, and logs `GDT 
 
 `gdt::active` returns the tables and selectors that the CPU uses at the moment, as the CPU reports them.
 
+## The Interrupt Descriptor Table
+
+When an exception or an interrupt happens, the CPU looks up its *vector*, a number from 0 to 255, in the IDT, and runs the handler that the entry points to. Vectors 0 to 31 are CPU exceptions, such as a page fault (14). Vectors 32 to 255 are for hardware and software interrupts.
+
+Ferux's IDT has an entry for each of the 256 vectors. Every entry is an *interrupt gate*: the CPU disables interrupts before the handler runs, and the handler runs in the kernel code segment, in ring 0. Three entries switch to an IST stack first:
+
+| Vector | Exception | IST stack |
+|---|---|---|
+| 2 | Non-maskable interrupt | 2 |
+| 8 | Double fault | 1 |
+| 18 | Machine check | 3 |
+
+`ferux_core::cpu::idt::init` builds the IDT and loads it with `lidt`. The kernel calls it once, right after `gdt::init`, and logs `IDT loaded`. It returns an error if the GDT is not loaded yet, because the entries use its code segment and IST stacks, or if the IDT is loaded already.
+
+## Entry stubs
+
+For some exceptions the CPU pushes an *error code* on the stack, with details about the fault. For others it pushes nothing. So each vector has a small entry stub, written as a naked function, which is a function without any code added by the compiler:
+
+1. If the CPU pushed no error code, the stub pushes 0 in its place.
+2. The stub pushes its vector number and jumps to the shared entry routine.
+
+The CPU pushes an error code for vectors 8, 10 to 14, 17, 21, 29 and 30.
+
+The entry routine then:
+
+1. Pushes all 15 general-purpose registers. The stack now holds a complete `Frame`: the registers, the vector, the error code, and what the CPU pushed (RIP, CS, RFLAGS, RSP and SS).
+2. Clears the direction flag, which Rust code expects to be clear.
+3. Aligns the stack to 16 bytes, as the calling convention requires, and calls `dispatch` in Rust with the address of the frame.
+4. When `dispatch` returns, restores the registers, drops the vector and the error code, and returns to the interrupted code with `iretq`.
+
+The routine does not save the SSE registers. The kernel is built for a target that uses no SSE registers, and that target has no *red zone*, an area below the stack pointer that functions may use without moving it. So the handler cannot overwrite anything that the interrupted code still needs.
+
+## Exception reports
+
+`dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault report also has CR2, the address that the code tried to use. A report looks like this:
+
+```text
+KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
+  CR2=0xffffffffffffffff
+  RIP=0xffffffff8000e647 CS=0x0000000000000008 RFLAGS=0x0000000000000086
+  RSP=0xffff80000dd2cf40 SS=0x0000000000000010
+  RAX=0x1111111111111111 RBX=0x2222222222222222 RCX=0x3333333333333333
+  RDX=0x4444444444444444 RSI=0x5555555555555555 RDI=0x6666666666666666
+  RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999
+  R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc
+  R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff
+  at ferux-core/src/cpu/idt.rs:389:5
+```
+
+For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
+
+An interrupt on vectors 32 to 255 is fatal as well for now, and its report starts with `unexpected interrupt (vector N)`. Drivers that handle these vectors come later.
+
+## Breakpoints
+
+A breakpoint (`int3`) is not fatal. `idt::init` takes a function that runs for each breakpoint. The kernel passes `log::report_breakpoint`, which logs the line `Breakpoint, continuing at RIP=` with the address of the instruction after `int3`. The function runs with interrupts disabled. If it waits for a lock that the interrupted code holds, the CPU core hangs.
+
 ## Testing
 
 The `gdt` test kernel calls `gdt::init`, then checks that:
@@ -61,4 +118,16 @@ The `gdt` test kernel calls `gdt::init`, then checks that:
 - CS, SS and the task register hold Ferux's selectors;
 - a second call to `gdt::init` is refused.
 
-Unit tests check the encoding of the descriptors.
+The exception test kernels use functions from `ferux_core::cpu::trigger`, which only the test kernels build, through the `exception-tests` Cargo feature. Each function loads every general-purpose register with a known value, such as `0x1111111111111111` in RAX, then causes an exception with an instruction that changes no register. So the report must show exactly these values, which proves that the entry routine saved each register in its place.
+
+| Test kernel | Exception | Checks |
+|---|---|---|
+| `breakpoint` | Breakpoint | `idt::init` is refused before the GDT and a second time. The breakpoint function runs once and sees every register value. Every register has its value again after the code continues. |
+| `divide_error` | Divide error, from a division by a zero in memory | The report has the exception, the selectors and every register value, and no CR2. |
+| `invalid_opcode` | Invalid opcode, from `ud2` | As for `divide_error`. |
+| `general_protection_fault` | General protection fault, from a read at a non-canonical address | As for `divide_error`, with error code 0. |
+| `page_fault` | Page fault, from a read at the unmapped address `0xffffffffffffffff` | As for `divide_error`, with error code 0 and CR2 set to the address. |
+
+There is no double fault test yet. It comes with the handling of stack overflows, because a stack overflow is the realistic way to cause one.
+
+Unit tests check the encoding of the descriptors and the IDT entries, which vectors have an error code and switch stacks, and the text of the reports.

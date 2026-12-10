@@ -82,11 +82,37 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Ferux ",
         "[INFO ] Screen: ",
         "[INFO ] GDT and TSS loaded",
+        "[INFO ] IDT loaded",
         "[INFO ] Memory map: ",
         "[INFO ] Nothing more to do yet. Halting.",
     ],
     forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
 };
+
+/// What a test kernel must print when a CPU exception stops it: the first
+/// line of the report after `CPU exception: `, any `more` texts, the kernel
+/// selectors, and every register with the value that
+/// `ferux_core::cpu::trigger::PATTERNS` gave it.
+macro_rules! exception_report {
+    ($first:literal, [$($more:literal),*], forbidden: $forbidden:expr) => {
+        Expect::Output {
+            texts: &[
+                concat!("KERNEL PANIC: CPU exception: ", $first, "\n"),
+                $($more,)*
+                " CS=0x0000000000000008 RFLAGS=0x",
+                " SS=0x0000000000000010\n",
+                "  RAX=0x1111111111111111 RBX=0x2222222222222222 RCX=0x3333333333333333\n",
+                "  RDX=0x4444444444444444 RSI=0x5555555555555555 RDI=0x6666666666666666\n",
+                "  RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999\n",
+                "  R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc\n",
+                "  R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff\n",
+                "  at ",
+                "idt.rs:",
+            ],
+            forbidden: $forbidden,
+        }
+    };
+}
 
 const CASES: &[Case] = &[
     Case {
@@ -131,6 +157,39 @@ const CASES: &[Case] = &[
         name: "gdt",
         kernel: Kernel::Test("gdt"),
         expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "breakpoint",
+        kernel: Kernel::Test("breakpoint"),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "divide_error",
+        kernel: Kernel::Test("divide_error"),
+        expect: exception_report!("divide error (vector 0)", [], forbidden: &["CR2="]),
+    },
+    Case {
+        name: "invalid_opcode",
+        kernel: Kernel::Test("invalid_opcode"),
+        expect: exception_report!("invalid opcode (vector 6)", [], forbidden: &["CR2="]),
+    },
+    Case {
+        name: "general_protection_fault",
+        kernel: Kernel::Test("general_protection_fault"),
+        expect: exception_report!(
+            "general protection fault (vector 13), error code 0x0",
+            [],
+            forbidden: &["CR2="]
+        ),
+    },
+    Case {
+        name: "page_fault",
+        kernel: Kernel::Test("page_fault"),
+        expect: exception_report!(
+            "page fault (vector 14), error code 0x0",
+            ["  CR2=0xffffffffffffffff\n"],
+            forbidden: &[]
+        ),
     },
     // The runner checks itself: a kernel that reports success must give the
     // success status, and one that reports failure the failure status.

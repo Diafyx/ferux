@@ -45,6 +45,31 @@ harness = false
 test = false
 
 [[test]]
+name = "breakpoint"
+harness = false
+test = false
+
+[[test]]
+name = "divide_error"
+harness = false
+test = false
+
+[[test]]
+name = "invalid_opcode"
+harness = false
+test = false
+
+[[test]]
+name = "general_protection_fault"
+harness = false
+test = false
+
+[[test]]
+name = "page_fault"
+harness = false
+test = false
+
+[[test]]
 name = "runner_pass"
 harness = false
 test = false
@@ -58,7 +83,7 @@ test = false
 ferux-core = { path = "../ferux-core" }
 
 [dev-dependencies]
-ferux-core = { path = "../ferux-core", features = ["qemu-exit"] }
+ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests"] }
 
 [lints]
 workspace = true

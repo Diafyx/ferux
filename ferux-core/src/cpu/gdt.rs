@@ -145,12 +145,17 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, PartialEq, Eq)]
 pub struct AlreadyLoaded;
 
-/// The operand of `lgdt` and `sgdt`: the size of the table minus 1, and its
-/// address.
+/// The operand of `lgdt`, `sgdt` and `lidt`: the size of the table minus 1,
+/// and its address.
 #[repr(C, packed)]
-struct DescriptorTablePointer {
-    limit: u16,
-    base: u64,
+pub(super) struct DescriptorTablePointer {
+    pub(super) limit: u16,
+    pub(super) base: u64,
+}
+
+/// Whether [`init`] has run.
+pub(super) fn is_loaded() -> bool {
+    LOADED.load(Ordering::Acquire)
 }
 
 /// Builds Ferux's GDT and TSS, loads them, and reloads every segment

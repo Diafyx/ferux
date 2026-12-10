@@ -18,6 +18,8 @@ The report starts on a new line, because the panic may have stopped a log line i
 
 A panic report has no stack trace yet.
 
+A fatal CPU exception, such as a page fault, also ends in a panic. Its message has the exception and the saved CPU registers, see [Exception reports](cpu.md#exception-reports).
+
 ## Panics while a lock is held
 
 The serial port and the console each have a lock, so lines from different callers do not mix. A panic can happen while one of these locks is held, for example inside the log code. Waiting for that lock would hang forever, and no report would appear.

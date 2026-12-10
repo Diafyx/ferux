@@ -3,6 +3,9 @@
 use core::arch::asm;
 
 pub mod gdt;
+pub mod idt;
+#[cfg(feature = "exception-tests")]
+pub mod trigger;
 
 /// Disables interrupts on this CPU core.
 pub fn disable_interrupts() {

@@ -2,8 +2,8 @@
 //!
 //! Limine loads the kernel and starts it at the entry point that
 //! [`ferux_core::entry_point!`] defines. The kernel then sets up the serial
-//! port and the screen, loads its own GDT and TSS, logs what the bootloader
-//! reports, and halts.
+//! port and the screen, loads its own GDT, TSS and IDT, logs what the
+//! bootloader reports, and halts.
 
 #![no_std]
 #![no_main]
@@ -12,7 +12,7 @@
 use core::panic::PanicInfo;
 
 use ferux_core::boot::{self, MemoryKind};
-use ferux_core::cpu::{self, gdt};
+use ferux_core::cpu::{self, gdt, idt};
 use kernel::{debug, error, info, log, warning};
 
 ferux_core::entry_point!(kernel_main);
@@ -24,6 +24,8 @@ fn kernel_main() -> ! {
 
     gdt::init().expect("the GDT is loaded only once, here");
     info!("GDT and TSS loaded");
+    idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here, after the GDT");
+    info!("IDT loaded");
 
     match outputs.screen {
         Some((format, columns, rows)) => info!(

@@ -9,6 +9,7 @@ use core::fmt::{self, Write};
 use core::panic::{Location, PanicInfo};
 
 use ferux_core::boot;
+use ferux_core::cpu::idt::Frame;
 use ferux_core::framebuffer::Format;
 use ferux_core::panic::PanicToken;
 use ferux_core::serial::COM1;
@@ -104,6 +105,12 @@ pub fn report_panic(token: &mut PanicToken, info: &PanicInfo<'_>) {
         console.set_color(console::RED);
         let _ = write!(console, "\n{report}");
     }
+}
+
+/// Logs a breakpoint (`int3`). The kernel passes this function to
+/// [`ferux_core::cpu::idt::init`]. The code continues after the breakpoint.
+pub fn report_breakpoint(frame: &Frame) {
+    crate::info!("Breakpoint, continuing at RIP={:#018x}", frame.rip);
 }
 
 /// A panic report: the message and where the panic happened.

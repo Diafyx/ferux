@@ -1,0 +1,357 @@
+//! The Global Descriptor Table (GDT) and the Task State Segment (TSS).
+//!
+//! In 64-bit mode, the CPU ignores most of what segments used to do, such as
+//! the base address and the limit of code and data. Three things are still
+//! needed:
+//!
+//! - A code segment. It tells the CPU to run 64-bit code in ring 0, the most
+//!   privileged level.
+//! - A data segment, for the stack segment register.
+//! - A TSS. In 64-bit mode it holds no task state, only stack addresses. Its
+//!   Interrupt Stack Table (IST) lists stacks that the CPU switches to before
+//!   it runs the handler of a chosen exception, whatever the stack pointer
+//!   was. The double fault handler needs this, because a double fault often
+//!   happens when the stack itself is broken.
+//!
+//! Limine's GDT is in bootloader-reclaimable memory, which a later version of
+//! Ferux reuses. So Ferux builds its own GDT and TSS in the kernel image and
+//! loads them with [`init`].
+//!
+//! The layout of the GDT:
+//!
+//! | Selector | Entry |
+//! |---|---|
+//! | `0x00` | The null descriptor, which the CPU requires |
+//! | `0x08` | [`KERNEL_CODE`]: 64-bit code, ring 0 |
+//! | `0x10` | [`KERNEL_DATA`]: data, ring 0 |
+//! | `0x18` | [`TSS`]: the TSS, which takes two entries |
+
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// The selector of the 64-bit kernel code segment.
+pub const KERNEL_CODE: u16 = 0x08;
+
+/// The selector of the kernel data segment.
+pub const KERNEL_DATA: u16 = 0x10;
+
+/// The selector of the TSS.
+pub const TSS: u16 = 0x18;
+
+/// The size of each IST stack.
+pub const IST_STACK_SIZE: usize = 16 * 1024;
+
+/// The stacks in the Interrupt Stack Table. The value of each is the number
+/// that an IDT entry uses to pick the stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IstStack {
+    /// For double faults.
+    DoubleFault = 1,
+    /// For non-maskable interrupts.
+    NonMaskableInterrupt = 2,
+    /// For machine checks.
+    MachineCheck = 3,
+}
+
+/// The number of IST stacks, one for each [`IstStack`].
+const IST_STACK_COUNT: usize = 3;
+
+/// The code segment descriptor: present, ring 0, code, readable, 64-bit.
+/// Base and limit are ignored in 64-bit mode. The accessed bit is already
+/// set, so the CPU does not write it.
+const KERNEL_CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
+
+/// The data segment descriptor: present, ring 0, data, writable. The
+/// accessed bit is already set, so the CPU does not write it.
+const KERNEL_DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
+
+/// The access byte of the TSS descriptor: present, ring 0, available 64-bit
+/// TSS. `ltr` changes it to "busy".
+const TSS_ACCESS: u64 = 0x89;
+
+/// The TSS in its 64-bit layout. The CPU reads it at fixed offsets, so it is
+/// packed: `rsp` starts at offset 4, which is not 8-byte aligned.
+#[repr(C, packed(4))]
+struct TaskStateSegment {
+    reserved_0: u32,
+    /// The stack pointers for a change to rings 0 to 2. Unused until Ferux
+    /// has user mode.
+    rsp: [u64; 3],
+    reserved_1: u64,
+    /// The Interrupt Stack Table: the top of IST stacks 1 to 7.
+    ist: [u64; 7],
+    reserved_2: u64,
+    reserved_3: u16,
+    /// The offset of the I/O permission bitmap. It is the size of the TSS,
+    /// which means that there is no bitmap.
+    io_map_base: u16,
+}
+
+const TSS_SIZE: usize = size_of::<TaskStateSegment>();
+const _: () = assert!(TSS_SIZE == 104);
+
+impl TaskStateSegment {
+    const fn new(ist: [u64; 7]) -> Self {
+        Self {
+            reserved_0: 0,
+            rsp: [0; 3],
+            reserved_1: 0,
+            ist,
+            reserved_2: 0,
+            reserved_3: 0,
+            io_map_base: TSS_SIZE as u16,
+        }
+    }
+}
+
+/// The GDT and the TSS.
+#[repr(C, align(16))]
+struct Tables {
+    gdt: [u64; 5],
+    tss: TaskStateSegment,
+}
+
+struct TablesCell(UnsafeCell<Tables>);
+
+// SAFETY: Only `init` writes the tables, and `LOADED` lets it run only once.
+// After that, only the CPU uses them. Rust code never creates a reference to
+// them, so sharing the cell between threads is sound.
+unsafe impl Sync for TablesCell {}
+
+static TABLES: TablesCell = TablesCell(UnsafeCell::new(Tables {
+    gdt: [0; 5],
+    tss: TaskStateSegment::new([0; 7]),
+}));
+
+/// One IST stack. Rust code never reads or writes it. Only the CPU uses it,
+/// as a stack.
+#[repr(C, align(16))]
+struct Stack(UnsafeCell<[u8; IST_STACK_SIZE]>);
+
+// SAFETY: Rust code never creates a reference to the stack memory. Only the
+// CPU uses it, so sharing it between threads is sound.
+unsafe impl Sync for Stack {}
+
+static IST_STACKS: [Stack; IST_STACK_COUNT] =
+    [const { Stack(UnsafeCell::new([0; IST_STACK_SIZE])) }; IST_STACK_COUNT];
+
+/// Set by the first call to [`init`].
+static LOADED: AtomicBool = AtomicBool::new(false);
+
+/// [`init`] was called before. The tables are loaded only once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AlreadyLoaded;
+
+/// The operand of `lgdt` and `sgdt`: the size of the table minus 1, and its
+/// address.
+#[repr(C, packed)]
+struct DescriptorTablePointer {
+    limit: u16,
+    base: u64,
+}
+
+/// Builds Ferux's GDT and TSS, loads them, and reloads every segment
+/// register and the task register. Call it once, at boot, on the CPU core
+/// that boots.
+///
+/// A second call changes nothing and returns [`AlreadyLoaded`].
+pub fn init() -> Result<(), AlreadyLoaded> {
+    if LOADED.swap(true, Ordering::AcqRel) {
+        return Err(AlreadyLoaded);
+    }
+
+    let mut ist = [0; 7];
+    for (entry, stack) in ist.iter_mut().zip(&IST_STACKS) {
+        // The stack grows down, so the CPU starts at the end of the memory.
+        // The end is 16-byte aligned, as the CPU and Rust code expect.
+        *entry = (stack.0.get() as usize + IST_STACK_SIZE) as u64;
+    }
+
+    let tables = TABLES.0.get();
+    // SAFETY: `tables` points to a static, so it is valid. `LOADED` was
+    // false, so this is the only call that gets here. The CPU does not use
+    // the tables yet, and Rust code never creates a reference to them, so
+    // nothing else reads or writes them now. The assignments write through
+    // the pointer, without creating references.
+    let pointer = unsafe {
+        (*tables).tss = TaskStateSegment::new(ist);
+        let [tss_low, tss_high] = tss_descriptor(&raw const (*tables).tss as u64);
+        (*tables).gdt = [
+            0,
+            KERNEL_CODE_DESCRIPTOR,
+            KERNEL_DATA_DESCRIPTOR,
+            tss_low,
+            tss_high,
+        ];
+        DescriptorTablePointer {
+            limit: (size_of::<[u64; 5]>() - 1) as u16,
+            base: &raw const (*tables).gdt as u64,
+        }
+    };
+
+    // SAFETY:
+    // - The GDT and the TSS are in a static, so they stay valid for the rest
+    //   of the run. The static is writable memory, as `ltr` needs: it sets
+    //   the busy bit in the TSS descriptor.
+    // - The entries at `KERNEL_CODE` and `KERNEL_DATA` are a valid 64-bit
+    //   code segment and a valid data segment for ring 0, the ring the kernel
+    //   runs in. So the code runs on in the same mode after each reload.
+    // - The far return pops the new code selector and the address of the
+    //   label right after it, so execution continues at the next
+    //   instruction. It pops what the two pushes before it pushed, so the
+    //   stack ends as it started.
+    // - In 64-bit mode, the data segment base is 0 and its limit is not
+    //   checked, so memory accesses through SS, DS, ES, FS and GS are
+    //   unchanged. Ferux does not use the FS and GS base registers.
+    // - `TSS` selects a valid, available 64-bit TSS descriptor. `LOADED`
+    //   makes sure `ltr` runs only once, so the descriptor is not busy yet.
+    unsafe {
+        asm!(
+            "lgdt [{pointer}]",
+            "push {code}",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ss, {data:x}",
+            "mov ds, {data:x}",
+            "mov es, {data:x}",
+            "mov fs, {data:x}",
+            "mov gs, {data:x}",
+            "ltr {tss:x}",
+            pointer = in(reg) &raw const pointer,
+            code = in(reg) u64::from(KERNEL_CODE),
+            data = in(reg) KERNEL_DATA,
+            tss = in(reg) TSS,
+            tmp = out(reg) _,
+            options(preserves_flags),
+        );
+    }
+    Ok(())
+}
+
+/// The descriptor tables that the CPU uses, as the CPU reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Active {
+    /// The address of the GDT.
+    pub gdt: u64,
+    /// The address of the TSS, read from its descriptor in the GDT. `None`
+    /// if the task register selects no descriptor inside the GDT.
+    pub tss: Option<u64>,
+    /// The code segment selector (CS).
+    pub code_segment: u16,
+    /// The stack segment selector (SS).
+    pub stack_segment: u16,
+    /// The task register (TR).
+    pub task_register: u16,
+}
+
+/// Returns the descriptor tables and selectors that the CPU uses now.
+pub fn active() -> Active {
+    let mut pointer = DescriptorTablePointer { limit: 0, base: 0 };
+    let (code_segment, stack_segment, task_register): (u16, u16, u16);
+    // SAFETY: `sgdt` writes 10 bytes to `pointer`, which is a local of that
+    // size. The other instructions only copy registers into registers. None
+    // of them changes the CPU state.
+    unsafe {
+        asm!(
+            "sgdt [{pointer}]",
+            "mov {cs:x}, cs",
+            "mov {ss:x}, ss",
+            "str {tr:x}",
+            pointer = in(reg) &raw mut pointer,
+            cs = out(reg) code_segment,
+            ss = out(reg) stack_segment,
+            tr = out(reg) task_register,
+            options(nostack, preserves_flags),
+        );
+    }
+    let (base, limit) = (pointer.base, u64::from(pointer.limit));
+
+    // A 64-bit TSS descriptor takes 16 bytes. The low 3 bits of a selector
+    // are not part of the offset.
+    let offset = u64::from(task_register & !0b111);
+    let tss = (offset != 0 && offset + 15 <= limit).then(|| {
+        let entry = (base + offset) as *const u64;
+        // SAFETY: The CPU uses this GDT, so all of it, up to its limit, is
+        // mapped, and the check above keeps both entries inside the limit.
+        // The table need not be 8-byte aligned, so the reads are unaligned.
+        let (low, high) = unsafe { (entry.read_unaligned(), entry.add(1).read_unaligned()) };
+        tss_base(low, high)
+    });
+
+    Active {
+        gdt: base,
+        tss,
+        code_segment,
+        stack_segment,
+        task_register,
+    }
+}
+
+/// Returns the two GDT entries of a descriptor for the TSS at `base`.
+const fn tss_descriptor(base: u64) -> [u64; 2] {
+    let limit = (TSS_SIZE - 1) as u64;
+    let low = (limit & 0xffff)
+        | ((base & 0xff_ffff) << 16)
+        | (TSS_ACCESS << 40)
+        | (((limit >> 16) & 0xf) << 48)
+        | (((base >> 24) & 0xff) << 56);
+    [low, base >> 32]
+}
+
+/// Returns the base address in the two GDT entries of a TSS descriptor.
+const fn tss_base(low: u64, high: u64) -> u64 {
+    ((low >> 16) & 0xff_ffff) | (((low >> 56) & 0xff) << 24) | (high << 32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tss_descriptor_has_the_base_limit_and_type() {
+        let [low, high] = tss_descriptor(0x1122_3344_5566_7788);
+        assert_eq!(low, 0x5500_8966_7788_0067);
+        assert_eq!(high, 0x1122_3344);
+    }
+
+    #[test]
+    fn tss_base_reads_back_the_descriptor_base() {
+        for base in [0, 0xffff_ffff_8001_7c20, 0x1122_3344_5566_7788, u64::MAX] {
+            let [low, high] = tss_descriptor(base);
+            assert_eq!(tss_base(low, high), base);
+        }
+    }
+
+    #[test]
+    fn code_descriptor_is_64_bit_ring_0_code() {
+        let d = KERNEL_CODE_DESCRIPTOR;
+        assert_eq!((d >> 47) & 1, 1, "present");
+        assert_eq!((d >> 45) & 0b11, 0, "ring 0");
+        assert_eq!((d >> 43) & 1, 1, "code");
+        assert_eq!((d >> 53) & 1, 1, "64-bit (L)");
+        assert_eq!((d >> 54) & 1, 0, "D must be 0 when L is 1");
+    }
+
+    #[test]
+    fn data_descriptor_is_writable_ring_0_data() {
+        let d = KERNEL_DATA_DESCRIPTOR;
+        assert_eq!((d >> 47) & 1, 1, "present");
+        assert_eq!((d >> 45) & 0b11, 0, "ring 0");
+        assert_eq!((d >> 43) & 1, 0, "data");
+        assert_eq!((d >> 41) & 1, 1, "writable");
+    }
+
+    #[test]
+    fn selectors_match_the_table_layout() {
+        assert_eq!(KERNEL_CODE, 8);
+        assert_eq!(KERNEL_DATA, 2 * 8);
+        assert_eq!(TSS, 3 * 8);
+        assert_eq!(IstStack::DoubleFault as usize, 1);
+        assert_eq!(IstStack::MachineCheck as usize, IST_STACK_COUNT);
+    }
+}

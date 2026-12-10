@@ -10,7 +10,7 @@ This chapter describes how Ferux starts and how it writes its first output.
 4. Limine finds the kernel's *requests* and fills in its *responses*, described below.
 5. Limine jumps to the kernel's entry point, `_start`. At this point, the CPU is in 64-bit mode with paging enabled, interrupts are disabled, the stack is at least 64 KiB, and the UEFI boot services have exited.
 6. `_start` checks the base revision, then calls the kernel's main function.
-7. The kernel sets up the serial port and the [screen](console.md), logs what the bootloader reported, and halts.
+7. The kernel sets up the serial port and the [screen](console.md), loads its own GDT and TSS (see [CPU setup](cpu.md)), logs what the bootloader reported, and halts.
 
 ## Limine requests
 
@@ -71,6 +71,7 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 ```text
 [INFO ] Ferux 0.1.0 booting
 [INFO ] Limine base revision 6
+[INFO ] GDT and TSS loaded
 [INFO ] Screen: 1280x800 pixels, 32 bits per pixel, 160x50 text console
 [INFO ] Bootloader: Limine 12.11.3
 [DEBUG] Memory 0x0000000000000000 - 0x0000000000001000 BootloaderReclaimable

@@ -5,6 +5,7 @@
 - [Architecture overview](architecture.md)
 - [Building and running](building.md)
 - [Boot and serial output](boot.md)
+- [CPU setup](cpu.md)
 - [Framebuffer console](console.md)
 - [Panic reports](panics.md)
 - [Testing](testing.md)

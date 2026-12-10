@@ -1,6 +1,8 @@
-//! Instructions that control the CPU.
+//! Instructions that control the CPU, and the CPU's own tables.
 
 use core::arch::asm;
+
+pub mod gdt;
 
 /// Disables interrupts on this CPU core.
 pub fn disable_interrupts() {

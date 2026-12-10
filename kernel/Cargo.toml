@@ -40,6 +40,11 @@ harness = false
 test = false
 
 [[test]]
+name = "gdt"
+harness = false
+test = false
+
+[[test]]
 name = "runner_pass"
 harness = false
 test = false

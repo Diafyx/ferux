@@ -7,7 +7,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 
 ## Chapters
 
-- [Architecture overview](architecture.md) describes the crates, the trusted core and the rules for `unsafe` code.
+- [Architecture overview](architecture.md) describes the crates, the trusted core, the rules for `unsafe` code, and the rule for locks and interrupts.
 - [Building and running](building.md) describes the toolchain, the build, the checks and how to build this book.
 - [Boot and serial output](boot.md) describes how Limine starts the kernel and how the kernel log works.
 - [CPU setup](cpu.md) describes the GDT, the TSS, the IDT, the kernel stack and its guard page, and how CPU exceptions are caught and reported.

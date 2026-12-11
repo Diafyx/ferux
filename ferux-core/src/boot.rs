@@ -181,7 +181,8 @@ struct FramebufferEntry {
 /// Defines the kernel entry point that Limine starts.
 ///
 /// The argument is the kernel's main function, `fn() -> !`. The entry point
-/// checks the base revision, then calls it.
+/// checks the base revision, switches to the kernel stack (see
+/// [`crate::stack`]), then calls it.
 ///
 /// ```ignore
 /// ferux_core::entry_point!(kernel_main);
@@ -203,8 +204,9 @@ macro_rules! entry_point {
     };
 }
 
-/// Runs the kernel's main function after checking the base revision.
-/// [`entry_point!`] calls it. Do not call it yourself.
+/// Checks the base revision, switches to the kernel stack, and runs the
+/// kernel's main function on it. [`entry_point!`] calls it. Do not call it
+/// yourself: a second call panics.
 #[doc(hidden)]
 pub fn start(main: fn() -> !) -> ! {
     if read_base_revision_tag()[2] != 0 {
@@ -218,6 +220,10 @@ pub fn start(main: fn() -> !) -> ! {
         }
         crate::cpu::halt_forever();
     }
+    // Host builds have no kernel stack. They only compile this function.
+    #[cfg(target_os = "none")]
+    crate::stack::run_on_kernel_stack(main);
+    #[cfg(not(target_os = "none"))]
     main()
 }
 

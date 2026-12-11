@@ -41,7 +41,7 @@ Devices such as the local APIC, the interrupt controller of each CPU core, have 
 
 ## Guard pages
 
-A *guard page* is a page that is never used, so that any access to it is a bug. If it is not mapped, such an access causes a page fault instead of silently changing other data. A typical place for one is right below a stack, so that a stack overflow faults.
+A *guard page* is a page that is never used, so that any access to it is a bug. If it is not mapped, such an access causes a page fault instead of silently changing other data. A typical place for one is right below a stack, so that a stack overflow faults. The kernel stack has one (see [CPU setup](cpu.md#the-kernel-stack)).
 
 A `GuardPage` is declared as a `static`. It is page-aligned and exactly one page large, so nothing else shares its page, and its contents are private, so no code reads or writes them. That is why `ferux_core::paging::unmap_guard_page(&GUARD)` can be safe. It marks the page as not present and removes it from the TLB, the CPU's cache of translations, with `invlpg`.
 

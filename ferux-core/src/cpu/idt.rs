@@ -14,7 +14,9 @@
 //! `dispatch` logs a breakpoint through the function given to [`init`], and
 //! returns to the code after it. Every other exception, and any interrupt on
 //! vectors 32 to 255, is fatal: `dispatch` panics with a report of the saved
-//! state, so the panic handler prints it and halts the CPU core.
+//! state, so the panic handler prints it and halts the CPU core. If CR2 is in
+//! the guard page below the kernel stack, the report says that the kernel
+//! stack overflowed.
 //!
 //! The stubs and the routine follow these rules:
 //!
@@ -39,6 +41,9 @@ const VECTORS: usize = 256;
 
 /// The vector of the breakpoint exception, raised by `int3`.
 const BREAKPOINT: u64 = 3;
+
+/// The vector of the double fault exception.
+const DOUBLE_FAULT: u64 = 8;
 
 /// The vector of the page fault exception.
 const PAGE_FAULT: u64 = 14;
@@ -375,8 +380,10 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     // SAFETY: The caller guarantees that `frame` points to a valid frame
     // that nothing changes while this function runs.
     let frame = unsafe { &*frame };
-    // Read CR2 first, before anything else can fault and change it.
-    let cr2 = (frame.vector == PAGE_FAULT).then(read_cr2);
+    // Read CR2 first, before anything else can fault and change it. A double
+    // fault does not set CR2, but a page fault often causes it, for example
+    // when a stack overflow leaves no room for the page fault's frame.
+    let cr2 = matches!(frame.vector, PAGE_FAULT | DOUBLE_FAULT).then(read_cr2);
     if frame.vector == BREAKPOINT {
         // SAFETY: `init` wrote the breakpoint function before it loaded the
         // IDT, and nothing writes it again (see `StateCell`). This copies the
@@ -386,7 +393,28 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
             return;
         }
     }
-    panic!("{}", Report { frame, cr2 });
+    let stack_overflow = cr2.is_some_and(in_stack_guard_page);
+    panic!(
+        "{}",
+        Report {
+            frame,
+            cr2,
+            stack_overflow
+        }
+    );
+}
+
+/// Whether `address` is in the guard page below the kernel stack. No code
+/// uses that page, so a fault there means that the kernel stack overflowed.
+fn in_stack_guard_page(address: u64) -> bool {
+    // Host builds have no kernel stack. They only compile this function.
+    #[cfg(target_os = "none")]
+    return crate::stack::guard_page().contains(&address);
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = address;
+        false
+    }
 }
 
 /// Returns CR2, which holds the address of the last page fault.
@@ -398,8 +426,9 @@ fn read_cr2() -> u64 {
     cr2
 }
 
-/// The report of a fatal exception or interrupt: what happened, CR2 for a
-/// page fault, and the saved state.
+/// The report of a fatal exception or interrupt: what happened, whether the
+/// kernel stack overflowed, CR2 for a page fault or a double fault, and the
+/// saved state.
 ///
 /// ```text
 /// CPU exception: page fault (vector 14), error code 0x0
@@ -412,6 +441,8 @@ fn read_cr2() -> u64 {
 struct Report<'a> {
     frame: &'a Frame,
     cr2: Option<u64>,
+    /// CR2 is in the guard page below the kernel stack.
+    stack_overflow: bool,
 }
 
 impl fmt::Display for Report<'_> {
@@ -423,6 +454,9 @@ impl fmt::Display for Report<'_> {
         }
         if has_error_code(frame.vector) {
             write!(f, ", error code {:#x}", frame.error_code)?;
+        }
+        if self.stack_overflow {
+            f.write_str("\n  kernel stack overflow: CR2 is in the guard page")?;
         }
         if let Some(cr2) = self.cr2 {
             write!(f, "\n  CR2={cr2:#018x}")?;
@@ -513,6 +547,7 @@ mod tests {
         let report = Report {
             frame: &frame(14, 0x2),
             cr2: Some(0xffff_ffff_ffff_f000),
+            stack_overflow: false,
         };
         let expected = format!(
             "CPU exception: page fault (vector 14), error code 0x2
@@ -524,10 +559,28 @@ mod tests {
     }
 
     #[test]
+    fn stack_overflow_report_says_so_before_cr2() {
+        let report = Report {
+            frame: &frame(8, 0),
+            cr2: Some(0xffff_ffff_8001_3ff8),
+            stack_overflow: true,
+        };
+        let expected = format!(
+            "CPU exception: double fault (vector 8), error code 0x0
+  kernel stack overflow: CR2 is in the guard page
+  CR2=0xffffffff80013ff8
+  RIP=0xffffffff8000a1b2 CS=0x0000000000000008 RFLAGS=0x0000000000000046
+  RSP=0xffff80000fe3ff28 SS=0x0000000000000010{REGISTER_LINES}"
+        );
+        assert_eq!(report.to_string(), expected);
+    }
+
+    #[test]
     fn report_without_an_error_code_leaves_it_out() {
         let report = Report {
             frame: &frame(6, 0),
             cr2: None,
+            stack_overflow: false,
         };
         let text = report.to_string();
         assert!(text.starts_with("CPU exception: invalid opcode (vector 6)\n  RIP="));
@@ -540,6 +593,7 @@ mod tests {
         let report = Report {
             frame: &frame(48, 0),
             cr2: None,
+            stack_overflow: false,
         };
         assert!(
             report

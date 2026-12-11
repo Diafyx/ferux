@@ -1,8 +1,9 @@
 //! The Ferux kernel.
 //!
 //! Limine loads the kernel and starts it at the entry point that
-//! [`ferux_core::entry_point!`] defines. The kernel then sets up the serial
-//! port and the screen, loads its own GDT, TSS and IDT, logs what the
+//! [`ferux_core::entry_point!`] defines, which switches to the kernel stack.
+//! The kernel then sets up the serial port and the screen, loads its own GDT,
+//! TSS and IDT, unmaps the guard page below the kernel stack, logs what the
 //! bootloader reports, and halts.
 
 #![no_std]
@@ -13,6 +14,7 @@ use core::panic::PanicInfo;
 
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{self, gdt, idt};
+use ferux_core::stack;
 use kernel::{debug, error, info, log, warning};
 
 ferux_core::entry_point!(kernel_main);
@@ -26,6 +28,8 @@ fn kernel_main() -> ! {
     info!("GDT and TSS loaded");
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here, after the GDT");
     info!("IDT loaded");
+    stack::protect().expect("the kernel stack guard page is unmapped only once, here");
+    info!("Kernel stack guard page unmapped");
 
     match outputs.screen {
         Some((format, columns, rows)) => info!(

@@ -24,4 +24,8 @@ mod port;
 #[cfg(feature = "qemu-exit")]
 pub mod qemu;
 pub mod serial;
+// The kernel stack needs the guard page type from `paging`, so it is built
+// in the same cases.
+#[cfg(any(target_os = "none", test))]
+pub mod stack;
 pub mod sync;

@@ -1,6 +1,6 @@
 # CPU setup
 
-This chapter describes the tables that Ferux sets up in the CPU at boot, and how it handles CPU exceptions. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that a later version of Ferux reuses, and with no Interrupt Descriptor Table (IDT). So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs` and `ferux-core/src/cpu/idt.rs`.
+This chapter describes the tables that Ferux sets up in the CPU at boot, the kernel stack, and how Ferux handles CPU exceptions. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that a later version of Ferux reuses, and with no Interrupt Descriptor Table (IDT). So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs`, `ferux-core/src/cpu/idt.rs` and `ferux-core/src/stack.rs`.
 
 ## The Global Descriptor Table
 
@@ -38,6 +38,27 @@ Ferux has three IST stacks of 16 KiB each, static in the kernel image:
 The [IDT entries](#the-interrupt-descriptor-table) for these three exceptions select these stacks. The IST stacks have no guard pages.
 
 The TSS has no I/O permission bitmap. The stack pointers for a change from user mode to the kernel are unused until Ferux has user mode.
+
+## The kernel stack
+
+Limine starts the kernel on a stack of at least 64 KiB, in bootloader-reclaimable memory. Nothing below that stack stops an overflow: a deep chain of calls, or a function with a large stack frame, would silently overwrite whatever memory is below it.
+
+So the entry point switches to Ferux's own kernel stack before it calls the kernel's main function. The kernel stack is 64 KiB, static in the kernel image, with one [guard page](memory.md#guard-pages) right below it. The switch happens only once: a second call of the entry code panics, because the kernel stack is in use by then.
+
+The kernel calls `ferux_core::stack::protect` once, right after `idt::init`, and logs `Kernel stack guard page unmapped`. It unmaps the guard page with `unmap_guard_page`, so it is refused in the same cases, and a second call is refused because the page is no longer mapped.
+
+When the stack overflows, the next access to the stack touches the guard page, and the CPU raises a page fault. To start the page fault handler, the CPU pushes the exception frame on the same stack, which faults again. A page fault while the CPU starts the handler of a page fault is a *double fault*. The double fault handler runs on its own IST stack, so it can still print a report:
+
+```text
+KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0
+  kernel stack overflow: CR2 is in the guard page
+  CR2=0xffffffff80019fe8
+  ...
+```
+
+The kernel target uses *stack probes*: a function whose stack frame is larger than a page first touches each page of its frame, from the top down. So a large frame cannot jump over the guard page into the memory below it.
+
+Only the kernel stack has a guard page. The IST stacks have none.
 
 ## Loading the tables
 
@@ -87,7 +108,7 @@ The routine does not save the SSE registers. The kernel is built for a target th
 
 ## Exception reports
 
-`dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault report also has CR2, the address that the code tried to use. A report looks like this:
+`dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault or double fault report also has CR2, the address that the code tried to use. A double fault does not set CR2 itself, so there CR2 holds the address of the last page fault, which often caused the double fault. If CR2 is in the guard page below the kernel stack, the report has the line `kernel stack overflow: CR2 is in the guard page` after the first line (see [The kernel stack](#the-kernel-stack)). A report looks like this:
 
 ```text
 KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
@@ -99,7 +120,7 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
   RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999
   R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc
   R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff
-  at ferux-core/src/cpu/idt.rs:389:5
+  at ferux-core/src/cpu/idt.rs:397:5
 ```
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
@@ -128,6 +149,11 @@ The exception test kernels use functions from `ferux_core::cpu::trigger`, which 
 | `general_protection_fault` | General protection fault, from a read at a non-canonical address | As for `divide_error`, with error code 0. |
 | `page_fault` | Page fault, from a read at the unmapped address `0xffffffffffffffff` | As for `divide_error`, with error code 0 and CR2 set to the address. |
 
-There is no double fault test yet. It comes with the handling of stack overflows, because a stack overflow is the realistic way to cause one.
+Two more test kernels overflow the kernel stack with plain Rust code, without `trigger`. Both unmap the guard page first, and both must end with a double fault report that has the `kernel stack overflow` line and CR2:
 
-Unit tests check the encoding of the descriptors and the IDT entries, which vectors have an error code and switch stacks, and the text of the reports.
+| Test kernel | How it overflows the stack |
+|---|---|
+| `stack_overflow` | A function calls itself without end. Each call has a small stack frame, so the stack reaches the guard page one call at a time. |
+| `stack_probe` | A function has a stack frame twice as large as the kernel stack. Without stack probes, the frame would reach past the guard page. |
+
+Unit tests check the encoding of the descriptors and the IDT entries, which vectors have an error code and switch stacks, the text of the reports, and that the guard page is right below the kernel stack.

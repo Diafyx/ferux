@@ -80,6 +80,16 @@ harness = false
 test = false
 
 [[test]]
+name = "stack_overflow"
+harness = false
+test = false
+
+[[test]]
+name = "stack_probe"
+harness = false
+test = false
+
+[[test]]
 name = "runner_pass"
 harness = false
 test = false

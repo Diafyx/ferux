@@ -83,6 +83,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Screen: ",
         "[INFO ] GDT and TSS loaded",
         "[INFO ] IDT loaded",
+        "[INFO ] Kernel stack guard page unmapped",
         "[INFO ] Memory map: ",
         "[INFO ] Nothing more to do yet. Halting.",
     ],
@@ -113,6 +114,21 @@ macro_rules! exception_report {
         }
     };
 }
+
+/// What a test kernel must print when it overflows the kernel stack: a double
+/// fault report that names the overflow, with CR2 in the guard page.
+const STACK_OVERFLOW: Expect = Expect::Output {
+    texts: &[
+        concat!(
+            "KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0\n",
+            "  kernel stack overflow: CR2 is in the guard page\n",
+            "  CR2=0x",
+        ),
+        "  at ",
+        "idt.rs:",
+    ],
+    forbidden: &[],
+};
 
 const CASES: &[Case] = &[
     Case {
@@ -200,6 +216,16 @@ const CASES: &[Case] = &[
         name: "guard_page",
         kernel: Kernel::Test("guard_page"),
         expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "stack_overflow",
+        kernel: Kernel::Test("stack_overflow"),
+        expect: STACK_OVERFLOW,
+    },
+    Case {
+        name: "stack_probe",
+        kernel: Kernel::Test("stack_probe"),
+        expect: STACK_OVERFLOW,
     },
     // The runner checks itself: a kernel that reports success must give the
     // success status, and one that reports failure the failure status.

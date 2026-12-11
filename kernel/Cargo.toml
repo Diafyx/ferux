@@ -70,6 +70,16 @@ harness = false
 test = false
 
 [[test]]
+name = "device_page"
+harness = false
+test = false
+
+[[test]]
+name = "guard_page"
+harness = false
+test = false
+
+[[test]]
 name = "runner_pass"
 harness = false
 test = false

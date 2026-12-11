@@ -43,6 +43,27 @@ static MEMORY_MAP_REQUEST: Request<MemoryMapResponse> =
 static FRAMEBUFFER_REQUEST: Request<FramebufferResponse> =
     Request::new([0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b]);
 
+#[used]
+static HHDM_REQUEST: Request<HhdmResponse> =
+    Request::new([0x48dc_f1cb_8ad2_b852, 0x6398_4e95_9a98_244b]);
+
+/// Asks for 4-level paging, the only mode that Ferux's page table code
+/// supports, even on a CPU that has 5-level paging. Ferux does not read the
+/// response. It checks the paging mode in the CPU instead.
+#[used]
+static PAGING_MODE_REQUEST: Request<(), PagingModeFields> = Request::with_fields(
+    [0x95c1_a0ed_ab09_44cb, 0xa4e5_cb38_42f7_488a],
+    1,
+    PagingModeFields {
+        mode: PAGING_MODE_4_LEVEL,
+        max_mode: PAGING_MODE_4_LEVEL,
+        min_mode: PAGING_MODE_4_LEVEL,
+    },
+);
+
+/// The paging mode value for 4-level paging on x86-64.
+const PAGING_MODE_4_LEVEL: u64 = 0;
+
 #[repr(C, align(8))]
 struct BaseRevisionTag(UnsafeCell<[u64; 3]>);
 
@@ -50,26 +71,36 @@ struct BaseRevisionTag(UnsafeCell<[u64; 3]>);
 // only reads it, so sharing it between threads is sound.
 unsafe impl Sync for BaseRevisionTag {}
 
-/// A request: the ID, the request revision, and the response pointer that
-/// Limine fills in. Every request here has revision 0.
+/// A request: the ID, the request revision, the response pointer that
+/// Limine fills in, and the `fields` that some requests have after it.
 #[repr(C, align(8))]
-struct Request<T> {
+struct Request<T, F = ()> {
     id: [u64; 4],
     revision: u64,
     response: UnsafeCell<*const T>,
+    fields: F,
 }
 
 // SAFETY: Limine writes the response pointer before the kernel starts.
 // Afterwards, Ferux only reads it, and the response is never written either,
-// so sharing the request between threads is sound.
-unsafe impl<T> Sync for Request<T> {}
+// so sharing the request between threads is sound. Limine only reads the
+// fields, and they are shared only if `F` allows it.
+unsafe impl<T, F: Sync> Sync for Request<T, F> {}
 
 impl<T> Request<T> {
+    /// A request of revision 0 with no fields after the response pointer.
     const fn new(id: [u64; 2]) -> Self {
+        Self::with_fields(id, 0, ())
+    }
+}
+
+impl<T, F> Request<T, F> {
+    const fn with_fields(id: [u64; 2], revision: u64, fields: F) -> Self {
         Self {
             id: [COMMON_MAGIC[0], COMMON_MAGIC[1], id[0], id[1]],
-            revision: 0,
+            revision,
             response: UnsafeCell::new(ptr::null()),
+            fields,
         }
     }
 
@@ -106,6 +137,20 @@ struct MemoryMapEntry {
     base: u64,
     length: u64,
     kind: u64,
+}
+
+#[repr(C)]
+struct HhdmResponse {
+    revision: u64,
+    offset: u64,
+}
+
+/// The fields of a paging mode request of revision 1.
+#[repr(C)]
+struct PagingModeFields {
+    mode: u64,
+    max_mode: u64,
+    min_mode: u64,
 }
 
 #[repr(C)]
@@ -212,6 +257,16 @@ pub fn kernel_image() -> core::ops::Range<u64> {
     // safe. The linker defines both symbols for every executable it writes.
     let (start, end) = (&raw const __executable_start, &raw const _end);
     start as u64..end as u64
+}
+
+/// Returns the offset of the higher-half direct map (HHDM), if Limine
+/// provided it. Limine maps physical memory at this virtual offset: physical
+/// address `p` is at virtual address `offset + p`. With base revision 6 this
+/// covers usable memory, bootloader-reclaimable memory such as the page
+/// tables, the kernel, the framebuffer, ACPI memory and reserved memory that
+/// the memory map marks as mapped. It does not cover device registers.
+pub fn hhdm_offset() -> Option<u64> {
+    HHDM_REQUEST.response().map(|response| response.offset)
 }
 
 /// The name and version of the bootloader.
@@ -380,6 +435,8 @@ pub fn memory_map() -> Option<impl Iterator<Item = MemoryRegion>> {
 
 #[cfg(test)]
 mod tests {
+    use core::mem::{offset_of, size_of};
+
     use super::*;
 
     #[test]
@@ -395,6 +452,20 @@ mod tests {
         assert_eq!(MEMORY_MAP_REQUEST.id[..2], COMMON_MAGIC);
         assert_eq!(BOOTLOADER_INFO_REQUEST.id[..2], COMMON_MAGIC);
         assert_eq!(FRAMEBUFFER_REQUEST.id[..2], COMMON_MAGIC);
+        assert_eq!(HHDM_REQUEST.id[..2], COMMON_MAGIC);
+        assert_eq!(PAGING_MODE_REQUEST.id[..2], COMMON_MAGIC);
+    }
+
+    #[test]
+    fn paging_mode_request_has_the_protocol_layout() {
+        // id[4], revision, response, mode, max_mode, min_mode.
+        assert_eq!(size_of::<Request<(), PagingModeFields>>(), 9 * 8);
+        assert_eq!(offset_of!(Request<(), PagingModeFields>, fields), 6 * 8);
+        assert_eq!(PAGING_MODE_REQUEST.revision, 1);
+        let fields = &PAGING_MODE_REQUEST.fields;
+        assert_eq!([fields.mode, fields.max_mode, fields.min_mode], [0, 0, 0]);
+        // A request without fields keeps the revision 0 layout.
+        assert_eq!(size_of::<Request<HhdmResponse>>(), 6 * 8);
     }
 
     #[test]
@@ -428,5 +499,6 @@ mod tests {
         assert!(bootloader_info().is_none());
         assert!(memory_map().is_none());
         assert!(take_framebuffer().is_none());
+        assert!(hhdm_offset().is_none());
     }
 }

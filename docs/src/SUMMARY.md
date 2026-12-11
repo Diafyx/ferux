@@ -6,6 +6,7 @@
 - [Building and running](building.md)
 - [Boot and serial output](boot.md)
 - [CPU setup](cpu.md)
+- [Memory mappings](memory.md)
 - [Framebuffer console](console.md)
 - [Panic reports](panics.md)
 - [Testing](testing.md)

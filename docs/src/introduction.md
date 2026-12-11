@@ -11,6 +11,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [Building and running](building.md) describes the toolchain, the build, the checks and how to build this book.
 - [Boot and serial output](boot.md) describes how Limine starts the kernel and how the kernel log works.
 - [CPU setup](cpu.md) describes the GDT, the TSS, the IDT and how CPU exceptions are caught and reported.
+- [Memory mappings](memory.md) describes the page tables and how Ferux maps device registers and unmaps guard pages.
 - [Framebuffer console](console.md) describes how the log is drawn on the screen.
 - [Panic reports](panics.md) describes what happens when the kernel panics.
 - [Testing](testing.md) describes the unit tests and the tests that boot Ferux in QEMU.

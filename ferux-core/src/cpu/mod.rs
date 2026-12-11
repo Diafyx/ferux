@@ -1,11 +1,121 @@
 //! Instructions that control the CPU, and the CPU's own tables.
 
 use core::arch::asm;
+use core::arch::x86_64::__cpuid;
 
 pub mod gdt;
 pub mod idt;
 #[cfg(feature = "exception-tests")]
 pub mod trigger;
+
+/// The model-specific register (MSR) with the local APIC base address.
+const IA32_APIC_BASE: u32 = 0x1b;
+
+/// The MSR with the page attribute table (PAT).
+#[cfg(target_os = "none")]
+const IA32_PAT: u32 = 0x277;
+
+/// The MSR with the extended feature enable bits, such as no-execute.
+#[cfg(target_os = "none")]
+const IA32_EFER: u32 = 0xc000_0080;
+
+/// Returns the physical address of the top-level page table, from CR3.
+#[cfg(target_os = "none")]
+pub(crate) fn page_table_root() -> u64 {
+    let cr3: u64;
+    // SAFETY: Reading CR3 only copies it into a register. It does not change
+    // the CPU state, and the kernel runs in ring 0, where it is allowed.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    // Bits 12 and up hold the address. The low bits are cache flags.
+    cr3 & 0x000f_ffff_ffff_f000
+}
+
+/// Whether 5-level paging is on (CR4.LA57).
+#[cfg(target_os = "none")]
+pub(crate) fn five_level_paging() -> bool {
+    let cr4: u64;
+    // SAFETY: Reading CR4 only copies it into a register. It does not change
+    // the CPU state, and the kernel runs in ring 0, where it is allowed.
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    cr4 & (1 << 12) != 0
+}
+
+/// Removes the translation for the page that holds `address` from the TLB,
+/// so the CPU reads the page table entry again on the next access.
+#[cfg(target_os = "none")]
+pub(crate) fn flush_page(address: u64) {
+    // SAFETY: `invlpg` only drops a cached translation. The CPU reads the
+    // page tables again when it needs it, so no access changes meaning. The
+    // kernel runs in ring 0, where it is allowed. It does not access the
+    // memory at `address`.
+    unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+}
+
+/// Reads a model-specific register.
+///
+/// # Safety
+///
+/// The CPU must have the MSR, or `rdmsr` raises a general protection fault.
+unsafe fn read_msr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: The caller guarantees that the MSR exists. `rdmsr` only copies
+    // it into EDX:EAX, and the kernel runs in ring 0, where it is allowed.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// Returns the page attribute table, or `None` if the CPU has none.
+#[cfg(target_os = "none")]
+pub(crate) fn page_attribute_table() -> Option<u64> {
+    // CPUID leaf 1, EDX bit 16: the CPU has the PAT.
+    if __cpuid(1).edx & (1 << 16) == 0 {
+        return None;
+    }
+    // SAFETY: CPUID reports that the CPU has the PAT, so it has its MSR.
+    Some(unsafe { read_msr(IA32_PAT) })
+}
+
+/// Whether no-execute page protection is on (EFER.NXE). Without it, bit 63
+/// of a page table entry is reserved and must be 0.
+#[cfg(target_os = "none")]
+pub(crate) fn no_execute_enabled() -> bool {
+    // SAFETY: Every x86-64 CPU has EFER. Long mode, which the kernel runs
+    // in, is turned on through it.
+    let efer = unsafe { read_msr(IA32_EFER) };
+    efer & (1 << 11) != 0
+}
+
+/// The number of physical address bits that the CPU supports.
+pub(crate) fn physical_address_bits() -> u32 {
+    // Leaf 0x80000008, EAX bits 0 to 7. Every x86-64 CPU has this leaf.
+    __cpuid(0x8000_0008).eax & 0xff
+}
+
+/// Returns the physical address of the local APIC registers, or `None` if
+/// the CPU has no local APIC or it is turned off.
+pub fn local_apic_base() -> Option<u64> {
+    // CPUID leaf 1, EDX bit 9: the CPU has a local APIC.
+    if __cpuid(1).edx & (1 << 9) == 0 {
+        return None;
+    }
+    // SAFETY: CPUID reports a local APIC, so the CPU has its base MSR.
+    let base = unsafe { read_msr(IA32_APIC_BASE) };
+    // Bit 11: the local APIC is turned on.
+    if base & (1 << 11) == 0 {
+        return None;
+    }
+    // Bits 12 and up hold the address, up to the physical address width.
+    let mask = (1u64 << physical_address_bits()) - 1;
+    Some(base & mask & !0xfff)
+}
 
 /// Disables interrupts on this CPU core.
 pub fn disable_interrupts() {

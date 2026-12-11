@@ -16,6 +16,10 @@ pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
 pub mod panic;
+// The page table edits need the kernel image, which only exists in kernel
+// builds. Host builds only compile it for its unit tests.
+#[cfg(any(target_os = "none", test))]
+pub mod paging;
 mod port;
 #[cfg(feature = "qemu-exit")]
 pub mod qemu;

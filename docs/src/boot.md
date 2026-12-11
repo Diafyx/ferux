@@ -22,6 +22,8 @@ The kernel asks Limine for information with requests. A request is a structure w
 | Bootloader info | The bootloader's name and version |
 | Memory map | The physical memory regions and their kinds, such as usable RAM, reserved memory and ACPI tables |
 | Framebuffer | The screen's pixel memory and its format, described in [Framebuffer console](console.md) |
+| Higher-half direct map | The virtual offset at which Limine maps physical memory, described in [Memory mappings](memory.md) |
+| Paging mode | No information. The request makes Limine start Ferux with 4-level paging, the only mode that Ferux supports. |
 
 If Limine does not support base revision 6, the responses may not have the layout that Ferux expects. The entry point then writes an error to the serial port and halts.
 

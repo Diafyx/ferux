@@ -191,6 +191,16 @@ const CASES: &[Case] = &[
             forbidden: &[]
         ),
     },
+    Case {
+        name: "device_page",
+        kernel: Kernel::Test("device_page"),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "guard_page",
+        kernel: Kernel::Test("guard_page"),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
     // The runner checks itself: a kernel that reports success must give the
     // success status, and one that reports failure the failure status.
     Case {

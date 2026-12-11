@@ -30,6 +30,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `invalid_opcode` | `kernel/tests/invalid_opcode.rs` | An invalid opcode exception prints its report with every register value. |
 | `general_protection_fault` | `kernel/tests/general_protection_fault.rs` | A general protection fault prints its report with the error code and every register value. |
 | `page_fault` | `kernel/tests/page_fault.rs` | A page fault prints its report with the error code, CR2 and every register value. |
+| `device_page` | `kernel/tests/device_page.rs` | The local APIC registers are mapped and read, and wrong addresses are refused. See [Memory mappings](memory.md#testing). |
+| `guard_page` | `kernel/tests/guard_page.rs` | An unmapped guard page gives a page fault with its address in CR2. |
 | `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
 | `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
 

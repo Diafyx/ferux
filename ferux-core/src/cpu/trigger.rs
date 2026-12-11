@@ -208,6 +208,25 @@ pub fn general_protection_fault() -> ! {
     unsafe { asm_with_patterns!([], ["cmp byte ptr [rsi], 0", "ud2"], options(noreturn)) }
 }
 
+/// Reads the byte at `address`, which must not be mapped, so the CPU raises
+/// a page fault with `address` in CR2. The registers do not get patterns.
+pub fn read_unmapped(address: u64) -> ! {
+    // SAFETY: The read only loads one byte into AL, which the block never
+    // returns from. If the page is not mapped, it faults before it reaches
+    // memory, and the handler reports the page fault and halts the CPU core.
+    // If the page is mapped after all, `ud2` stops the code instead, so the
+    // value read is never used. The block never returns, so it may change
+    // every register.
+    unsafe {
+        asm!(
+            "mov al, byte ptr [{address}]",
+            "ud2",
+            address = in(reg) address,
+            options(noreturn, nostack),
+        )
+    }
+}
+
 /// Reads the byte at [`PAGE_FAULT_ADDRESS`], which is not mapped, so the
 /// CPU raises a page fault.
 pub fn page_fault() -> ! {

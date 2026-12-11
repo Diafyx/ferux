@@ -5,15 +5,17 @@ use core::hint;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::cpu;
+use crate::cpu::{self, InterruptsOff};
 use crate::panic::{self, PanicToken};
 
 /// A spin lock: a lock that waits in a loop until it is free.
 ///
-/// It gives one user at a time access to the value inside. It does not
-/// disable interrupts. Ferux has no interrupt handlers yet; once it has them,
-/// a lock used by a handler must also disable interrupts, or the handler can
-/// wait forever for a lock that the code it interrupted holds.
+/// It gives one user at a time access to the value inside. While the lock is
+/// held, interrupts are off on this CPU core, so an interrupt handler never
+/// runs while the code it interrupted holds a lock. Otherwise a handler that
+/// takes the same lock would wait forever. When the last lock is released,
+/// and no [`cpu::without_interrupts`] call is running, interrupts come back
+/// on if they were on before.
 pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,
@@ -33,8 +35,8 @@ impl<T> SpinLock<T> {
         }
     }
 
-    /// Waits until the lock is free, then takes it. The lock is released when
-    /// the returned guard is dropped.
+    /// Turns interrupts off, waits until the lock is free, then takes it. The
+    /// lock is released when the returned guard is dropped.
     ///
     /// During a panic report, this halts the CPU core instead. The report
     /// uses [`lock_in_panic`](Self::lock_in_panic).
@@ -42,6 +44,9 @@ impl<T> SpinLock<T> {
         if panic::is_panicking() {
             cpu::halt_forever();
         }
+        // Interrupts go off before the lock is taken, so no handler can run
+        // while it is held.
+        let interrupts = InterruptsOff::new();
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -52,7 +57,10 @@ impl<T> SpinLock<T> {
                 hint::spin_loop();
             }
         }
-        SpinLockGuard { lock: self }
+        SpinLockGuard {
+            lock: self,
+            _interrupts: interrupts,
+        }
     }
 
     /// Takes the lock for a panic report, even if it is held.
@@ -62,16 +70,28 @@ impl<T> SpinLock<T> {
     /// may be in the middle of a change. The returned guard borrows the
     /// token, so there is only one such guard at a time.
     pub fn lock_in_panic<'a>(&'a self, _token: &'a mut PanicToken) -> SpinLockGuard<'a, T> {
+        // The panic handler has turned interrupts off already. The guard
+        // counts this lock like any other, so they stay off.
+        let interrupts = InterruptsOff::new();
         // `Acquire`, as in `lock`, makes the last holder's writes visible.
         self.locked.swap(true, Ordering::Acquire);
-        SpinLockGuard { lock: self }
+        SpinLockGuard {
+            lock: self,
+            _interrupts: interrupts,
+        }
     }
 }
 
 /// Access to the value of a locked [`SpinLock`]. Dropping it releases the
-/// lock.
+/// lock, then turns interrupts back on if no other lock is held and they
+/// were on before.
+///
+/// It must be dropped on the CPU core that took the lock, so it is neither
+/// `Send` nor `Sync`.
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    // Dropped after `drop` below has released the lock.
+    _interrupts: InterruptsOff,
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {

@@ -140,6 +140,12 @@ pub enum InitError {
     AlreadyLoaded,
 }
 
+/// Whether [`init`] has run.
+#[cfg(target_os = "none")]
+pub(super) fn is_loaded() -> bool {
+    LOADED.load(Ordering::Acquire)
+}
+
 /// Builds the IDT, with an entry stub for every vector, and loads it. Call it
 /// once, at boot, after [`gdt::init`], on the CPU core that boots.
 ///

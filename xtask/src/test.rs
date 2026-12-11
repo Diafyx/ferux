@@ -227,6 +227,11 @@ const CASES: &[Case] = &[
         kernel: Kernel::Test("stack_probe"),
         expect: STACK_OVERFLOW,
     },
+    Case {
+        name: "lock_interrupts",
+        kernel: Kernel::Test("lock_interrupts"),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
     // The runner checks itself: a kernel that reports success must give the
     // success status, and one that reports failure the failure status.
     Case {

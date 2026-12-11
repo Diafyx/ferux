@@ -90,6 +90,11 @@ harness = false
 test = false
 
 [[test]]
+name = "lock_interrupts"
+harness = false
+test = false
+
+[[test]]
 name = "runner_pass"
 harness = false
 test = false

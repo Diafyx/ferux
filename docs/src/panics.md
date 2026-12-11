@@ -26,7 +26,7 @@ The serial port and the console each have a lock, so lines from different caller
 
 So the panic handler takes over the locks. `ferux_core::panic::report_and_halt` runs the report and makes this sound:
 
-- It disables interrupts, so nothing else runs on this CPU core. Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
+- It disables interrupts, so nothing else runs on this CPU core. Releasing a taken-over lock does not turn them back on (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
 - It never returns. The code that panicked, and the lock it held, never runs again.
 - The report is a plain function, not a closure, so it cannot carry a lock guard in from outside.
 - While the report runs, a normal `lock()` halts instead of taking a lock. The report takes locks with `SpinLock::lock_in_panic`, which needs a `PanicToken`. Only `report_and_halt` creates one, and the guard borrows it, so there is at most one taken-over guard at a time.

@@ -5,8 +5,14 @@ use core::arch::x86_64::__cpuid;
 
 pub mod gdt;
 pub mod idt;
+mod interrupts;
 #[cfg(feature = "exception-tests")]
 pub mod trigger;
+
+pub(crate) use interrupts::InterruptsOff;
+pub use interrupts::{EnableError, disable_interrupts, without_interrupts};
+#[cfg(target_os = "none")]
+pub use interrupts::{enable_interrupts, interrupts_enabled};
 
 /// The model-specific register (MSR) with the local APIC base address.
 const IA32_APIC_BASE: u32 = 0x1b;
@@ -115,14 +121,6 @@ pub fn local_apic_base() -> Option<u64> {
     // Bits 12 and up hold the address, up to the physical address width.
     let mask = (1u64 << physical_address_bits()) - 1;
     Some(base & mask & !0xfff)
-}
-
-/// Disables interrupts on this CPU core.
-pub fn disable_interrupts() {
-    // SAFETY: `cli` only clears the interrupt flag. It does not read or write
-    // memory or the stack, and the kernel runs in ring 0, where it is
-    // allowed.
-    unsafe { asm!("cli", options(nomem, nostack)) };
 }
 
 /// Stops the CPU core for good.

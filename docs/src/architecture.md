@@ -9,7 +9,7 @@ The source is one Cargo workspace with three crates:
 | Crate | Kind | Purpose |
 |---|---|---|
 | `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, writes its log to the serial port and the screen, and halts. The library holds the console, its font and the log, so their unit tests run on the host. |
-| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the kernel stack, the Limine requests, the GDT, TSS and IDT, the CPU exception handlers, the page table edits, framebuffer access, port I/O, the serial driver, a spin lock and the support for panic reports. |
+| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the kernel stack, the Limine requests, the GDT, TSS and IDT, the CPU exception handlers, the page table edits, framebuffer access, port I/O, the serial driver, a spin lock that turns interrupts off while it is held, and the support for panic reports. |
 | `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files and the [release image](releases.md), runs Ferux in QEMU, and runs the [tests in QEMU](testing.md). |
 
 `x86_64-unknown-none` is a built-in Rust target for 64-bit x86 code that runs without an operating system underneath. Code for this target has no standard library. It uses `core`, the part of the Rust library that needs no operating system.
@@ -60,3 +60,20 @@ The compiler and Clippy check the first three rules on every build. The lints ar
 `kernel` and `xtask` also state `#![forbid(unsafe_code)]` in their source, so the rule is visible where the code is.
 
 CI also counts the `unsafe` blocks, functions, implementations, traits, `extern` blocks and attributes in `ferux-core` on every pull request. It shows the counts in the summary of the `Unsafe count` job.
+
+## Locks and interrupts
+
+An interrupt can stop the code on a CPU core at any instruction and run a handler. If that code holds a lock and the handler tries to take the same lock, the handler waits forever: the code that would release the lock cannot run until the handler returns.
+
+So every lock in Ferux follows one rule: **while a lock is held, interrupts are off on that CPU core.** `ferux_core::sync::SpinLock` does this by itself:
+
+1. `lock()` turns interrupts off, then waits for the lock and takes it.
+2. Dropping the guard releases the lock, then turns interrupts back on, but only if no other lock is held and they were on before the first lock was taken.
+
+The guards are counted, so locks can be released in any order. Interrupts stay off until the last one is released. `ferux_core::cpu::without_interrupts(f)` runs `f` with interrupts off and counts as a guard in the same way.
+
+`ferux_core::cpu::enable_interrupts` turns interrupts on. It is refused if the IDT is not loaded yet, because the first interrupt would reset the CPU core, or while a lock is held or `without_interrupts` is running, because that would break the rule above. `cpu::interrupts_enabled` reports the current state.
+
+A lock guard must be dropped on the CPU core that took it, so it is neither `Send` nor `Sync`. Ferux runs on one CPU core for now, and the count of guards is shared. Once Ferux starts other cores, each core needs its own count.
+
+A [panic report](panics.md) turns interrupts off first, and takes over held locks with `lock_in_panic`. Its guards are counted too, so interrupts stay off until the CPU core halts.

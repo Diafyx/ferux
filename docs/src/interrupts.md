@@ -1,0 +1,72 @@
+# Interrupts and timer
+
+This chapter describes how hardware interrupts reach Ferux, and the timer tick, the first hardware interrupt that Ferux handles. The code is in `ferux-core/src/pic.rs`, `ferux-core/src/apic.rs` and `ferux-core/src/timer.rs`, and the interrupt handlers are dispatched in `ferux-core/src/cpu/idt.rs` (see [CPU setup](cpu.md)). Every lock turns interrupts off while it is held, as described in [Locks and interrupts](architecture.md#locks-and-interrupts).
+
+## The path of a timer interrupt
+
+1. The PIT, the legacy programmable interval timer, raises line 0 of the first PIC.
+2. The PIC passes the interrupt on to its output, which is wired to the LINT0 pin of the CPU core's local APIC.
+3. The local APIC hands the interrupt to the core, which asks the PIC for its vector: 32.
+4. The core runs the entry stub for vector 32 from the IDT, and `dispatch` passes the interrupt to the timer.
+5. The timer counts the tick and runs the tick function, if there is one.
+6. `dispatch` sends the PIC an *end-of-interrupt*, so it can report the next interrupt, and the interrupted code continues.
+
+## The PICs
+
+The two legacy 8259 programmable interrupt controllers (PICs) collect the interrupt lines of the older devices, 16 in all: lines 0 to 7 on the first PIC and lines 8 to 15 on the second, which reports to the first PIC through its line 2.
+
+At power-on, the first PIC uses vectors 8 to 15, which are CPU exceptions in 64-bit mode. So Ferux moves the lines to vectors 32 to 47, and masks every line except line 0, the timer. Line 2 stays masked while no line of the second PIC is in use.
+
+A PIC can report a *spurious* interrupt on its lowest-priority line, 7 or 15, when a line goes away before the CPU core takes it. Its in-service register then shows no interrupt on that line. Ferux reads the register for every interrupt on line 7 or 15, and does not handle a spurious one. A spurious interrupt gets no end-of-interrupt, except that the first PIC still needs one for a spurious line 15, because it saw a real interrupt on its line 2.
+
+## The local APIC
+
+Each CPU core has a local APIC, which takes interrupts to that core. Limine turns it on and masks its local interrupt entries, so the PICs cannot reach the core at first. Ferux maps the local APIC registers with [`map_device_page`](memory.md#device-registers), and sets the entry for the LINT0 pin to *ExtINT* delivery, unmasked. The core then asks the PIC for the vector of each interrupt, as if there were no local APIC. These interrupts need an end-of-interrupt only at the PIC, not at the local APIC.
+
+The local APIC also has a *spurious* vector, for an interrupt that went away before the core took it. Limine sets it to 255, and Ferux checks this before it routes the PICs. A spurious interrupt on vector 255 needs no handling and no end-of-interrupt.
+
+Ferux does not use the I/O APIC, which routes device interrupts in newer systems, or the local APIC timer yet. Limine masks the I/O APIC entries for device interrupts.
+
+## The timer
+
+The PIT counts down from a *divisor* at a fixed input clock of 3579545 / 3 Hz, about 1.193182 MHz, and raises line 0 each time it reaches zero. Ferux uses channel 0 in mode 2, the rate generator, with the divisor 11932, the whole number nearest to 100 ticks per second. The real rate is about 99.998 Hz.
+
+`ferux_core::timer` offers:
+
+| Function | What it does |
+|---|---|
+| `timer::init(on_tick)` | Sets up the PICs, routes them through the local APIC and starts the PIT, with interrupts still off. `on_tick` is an optional function that runs on every tick. It is refused if called a second time, or if the local APIC is missing or not set up as expected. |
+| `timer::ticks()` | The number of ticks since the timer started. |
+| `timer::uptime()` | The time since the timer started, from the ticks and the real tick length, so it does not drift. |
+| `timer::frequency_millihertz()` | The real tick rate, in thousandths of a hertz: 99998. |
+
+The tick function runs in the interrupt handler, with interrupts off. If it waits for a lock that the interrupted code holds, the CPU core hangs. A lock turns interrupts off while it is held, so a tick never arrives while the interrupted code holds one. The tick function may therefore write to the log.
+
+The kernel calls `timer::init` once, after the IDT is loaded, and logs the rate. Then it turns interrupts on with `ferux_core::cpu::enable_interrupts`:
+
+```text
+[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
+[INFO ] Interrupts enabled
+[INFO ] Nothing more to do yet. Waiting for interrupts.
+```
+
+## Waiting for interrupts
+
+After boot, the kernel calls `ferux_core::cpu::idle_forever`. The CPU core sleeps with `hlt` until the next interrupt, runs its handler, and sleeps again, instead of spinning. `cpu::wait_for_interrupt` sleeps until one interrupt has been handled.
+
+## Unexpected interrupts
+
+An interrupt on a PIC line other than the timer is masked, so it should never arrive. If one does, `dispatch` treats it as fatal, like any other unexpected vector, and the report starts with `unexpected interrupt (vector N)`.
+
+## Testing
+
+| Test kernel | Checks |
+|---|---|
+| `timer_ticks` | The timer starts, a second `timer::init` is refused, the PICs report only the timer line as unmasked (read with `pic::masked_lines`), and 50 ticks arrive while the kernel sleeps with `hlt`. Their uptime is between 500 and 600 ms. The test does not compare with the host clock, because emulated time on a busy machine is not exact. If the ticks never arrive, the runner stops the test after its time limit. |
+| `timer_log` | The tick function writes 20 log lines while the main code writes log lines in a loop. Both take the serial and console locks. Without locks that turn interrupts off, the tick function would wait forever for a lock that the main code holds. |
+
+The main code in `timer_log` pauses for a few milliseconds after each line, busy-waiting without I/O. In QEMU without hardware acceleration, no ticks arrived while the code wrote log lines without a pause.
+
+The `boot` test checks the timer and interrupt lines in the boot log. The runner waits half a second after the last line before it stops QEMU, so about 50 ticks arrive while it checks that no panic report appears.
+
+Unit tests check the PIT divisor, the uptime arithmetic, the PIC masks and vectors, and which PICs get an end-of-interrupt.

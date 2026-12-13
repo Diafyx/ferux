@@ -3,7 +3,7 @@
 Ferux is a general-purpose operating system written in Rust, engineered for safety and correctness. This book is its technical documentation. It explains how Ferux is designed, how its parts work, and why.
 
 > [!NOTE]
-> Ferux is pre-alpha. It boots on x86-64 in QEMU, writes a log to the serial port and the screen, and halts. This book describes only what exists today.
+> Ferux is pre-alpha. It boots on x86-64 in QEMU, writes a log to the serial port and the screen, starts a timer, and waits for interrupts. This book describes only what exists today.
 
 ## Chapters
 
@@ -12,6 +12,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [Boot and serial output](boot.md) describes how Limine starts the kernel and how the kernel log works.
 - [CPU setup](cpu.md) describes the GDT, the TSS, the IDT, the kernel stack and its guard page, and how CPU exceptions are caught and reported.
 - [Memory mappings](memory.md) describes the page tables and how Ferux maps device registers and unmaps guard pages.
+- [Interrupts and timer](interrupts.md) describes how hardware interrupts reach Ferux through the legacy PICs and the local APIC, and the timer tick.
 - [Framebuffer console](console.md) describes how the log is drawn on the screen.
 - [Panic reports](panics.md) describes what happens when the kernel panics.
 - [Testing](testing.md) describes the unit tests and the tests that boot Ferux in QEMU.

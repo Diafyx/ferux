@@ -120,12 +120,12 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
   RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999
   R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc
   R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff
-  at ferux-core/src/cpu/idt.rs:403:5
+  at ferux-core/src/cpu/idt.rs:414:5
 ```
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
 
-An interrupt on vectors 32 to 255 is fatal as well for now, and its report starts with `unexpected interrupt (vector N)`. Drivers that handle these vectors come later.
+`dispatch` also handles the timer interrupt on vector 32 and ignores spurious interrupts, as described in [Interrupts and timer](interrupts.md). Any other interrupt on vectors 32 to 255 is fatal, and its report starts with `unexpected interrupt (vector N)`. Drivers for more of these vectors come later.
 
 ## Breakpoints
 

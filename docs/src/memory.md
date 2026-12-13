@@ -29,7 +29,7 @@ Devices such as the local APIC, the interrupt controller of each CPU core, have 
 - The page is writable, not executable, and *uncached*: every read and write goes straight to the device. The entry sets the cache-disable and write-through bits, which select entry 3 of the CPU's page attribute table (PAT). Limine sets PAT entry 3 to uncached, and Ferux checks it before it maps anything.
 - The mapping stays for the rest of the run.
 
-`DevicePage::read_u32(offset)` reads a 32-bit register. It is safe. `DevicePage::write_u32(offset, value)` is `unsafe`, because a write can make a device change memory, for example by starting a transfer into it. So drivers that write device registers belong in `ferux-core`, behind safe functions.
+`DevicePage::read_u32(offset)` reads a 32-bit register. It is safe. `DevicePage::write_u32(offset, value)` is `unsafe`, because a write can make a device change memory, for example by starting a transfer into it. So drivers that write device registers belong in `ferux-core`, behind safe functions. The timer setup maps the local APIC this way (see [Interrupts and timer](interrupts.md#the-local-apic)).
 
 `map_device_page` refuses, and writes nothing, if:
 

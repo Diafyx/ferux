@@ -7,6 +7,7 @@
 - [Boot and serial output](boot.md)
 - [CPU setup](cpu.md)
 - [Memory mappings](memory.md)
+- [Interrupts and timer](interrupts.md)
 - [Framebuffer console](console.md)
 - [Panic reports](panics.md)
 - [Testing](testing.md)

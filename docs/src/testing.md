@@ -20,7 +20,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map and halt lines, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, timer, interrupts and last lines, and no `ERROR`, `WARN` or panic line. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
@@ -35,6 +35,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `stack_overflow` | `kernel/tests/stack_overflow.rs` | A function that calls itself without end gives a double fault report that names the kernel stack overflow. See [CPU setup](cpu.md#the-kernel-stack). |
 | `stack_probe` | `kernel/tests/stack_probe.rs` | A stack frame larger than the kernel stack gives the same report, because stack probes hit the guard page. |
 | `lock_interrupts` | `kernel/tests/lock_interrupts.rs` | Interrupts are off while a lock is held, also when two locks are released in the order they were taken, and inside `without_interrupts`. They come back on only if they were on before. Enabling them is refused before the IDT and while a lock is held. See [Locks and interrupts](architecture.md#locks-and-interrupts). |
+| `timer_ticks` | `kernel/tests/timer_ticks.rs` | 50 timer ticks arrive, only the timer line is unmasked, and a second `timer::init` is refused. See [Interrupts and timer](interrupts.md#testing). |
+| `timer_log` | `kernel/tests/timer_log.rs` | The tick function and the main code both write to the log, without a deadlock. |
 | `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
 | `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
 

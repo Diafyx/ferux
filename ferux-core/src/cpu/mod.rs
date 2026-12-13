@@ -123,6 +123,27 @@ pub fn local_apic_base() -> Option<u64> {
     Some(base & mask & !0xfff)
 }
 
+/// Lets the CPU core sleep between interrupts, for good. `hlt` waits for
+/// the next interrupt, the handler runs, and the core sleeps again.
+///
+/// Turn interrupts on first with `enable_interrupts`. With interrupts
+/// off, the core sleeps until a non-maskable interrupt.
+pub fn idle_forever() -> ! {
+    loop {
+        wait_for_interrupt();
+    }
+}
+
+/// Lets the CPU core sleep until the next interrupt has been handled.
+///
+/// With interrupts off, the core sleeps until a non-maskable interrupt.
+pub fn wait_for_interrupt() {
+    // SAFETY: `hlt` only waits for the next interrupt, and the kernel runs in
+    // ring 0, where it is allowed. Interrupt handlers may change memory while
+    // it waits, so the block has no `nomem` option.
+    unsafe { asm!("hlt", options(nostack)) };
+}
+
 /// Stops the CPU core for good.
 ///
 /// Interrupts are disabled first, so nothing wakes the core up again. The

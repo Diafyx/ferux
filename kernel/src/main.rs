@@ -4,7 +4,8 @@
 //! [`ferux_core::entry_point!`] defines, which switches to the kernel stack.
 //! The kernel then sets up the serial port and the screen, loads its own GDT,
 //! TSS and IDT, unmaps the guard page below the kernel stack, logs what the
-//! bootloader reports, and halts.
+//! bootloader reports, starts the timer, turns interrupts on, and waits for
+//! interrupts.
 
 #![no_std]
 #![no_main]
@@ -14,7 +15,7 @@ use core::panic::PanicInfo;
 
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{self, gdt, idt};
-use ferux_core::stack;
+use ferux_core::{stack, timer};
 use kernel::{debug, error, info, log, warning};
 
 ferux_core::entry_point!(kernel_main);
@@ -73,8 +74,19 @@ fn kernel_main() -> ! {
         None => error!("The bootloader did not provide a memory map"),
     }
 
-    info!("Nothing more to do yet. Halting.");
-    cpu::halt_forever()
+    timer::init(None).expect("the timer is started only once, here");
+    let millihertz = timer::frequency_millihertz();
+    info!(
+        "Timer: PIT at {}.{:03} Hz ({} Hz requested)",
+        millihertz / 1000,
+        millihertz % 1000,
+        timer::REQUESTED_HZ
+    );
+    cpu::enable_interrupts().expect("the IDT is loaded and no lock is held");
+    info!("Interrupts enabled");
+
+    info!("Nothing more to do yet. Waiting for interrupts.");
+    cpu::idle_forever()
 }
 
 /// Reports a panic on the serial port and the screen, then stops the CPU

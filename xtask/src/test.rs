@@ -5,8 +5,8 @@
 //! port from QEMU's standard output. A case passes when:
 //!
 //! - [`Expect::Output`]: the serial output contains every expected text and
-//!   none of the forbidden ones. These kernels halt at the end, so the runner
-//!   stops QEMU once the expected texts are there.
+//!   none of the forbidden ones. These kernels halt or wait for interrupts at
+//!   the end, so the runner stops QEMU once the expected texts are there.
 //! - [`Expect::Exit`]: QEMU exits with the expected status. Test kernels end
 //!   QEMU through the `isa-debug-exit` device.
 //!
@@ -85,7 +85,9 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] IDT loaded",
         "[INFO ] Kernel stack guard page unmapped",
         "[INFO ] Memory map: ",
-        "[INFO ] Nothing more to do yet. Halting.",
+        "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
+        "[INFO ] Interrupts enabled",
+        "[INFO ] Nothing more to do yet. Waiting for interrupts.",
     ],
     forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
 };
@@ -230,6 +232,16 @@ const CASES: &[Case] = &[
     Case {
         name: "lock_interrupts",
         kernel: Kernel::Test("lock_interrupts"),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "timer_ticks",
+        kernel: Kernel::Test("timer_ticks"),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "timer_log",
+        kernel: Kernel::Test("timer_log"),
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     // The runner checks itself: a kernel that reports success must give the
@@ -438,8 +450,9 @@ fn run_case(layout: &Layout, expect: Expect, drive: &Drive<'_>) -> Result<Run, S
         if let Expect::Output { texts, .. } = expect {
             let text = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
             if texts.iter().all(|t| text.contains(t)) {
-                // The kernel halts after its last line. Give it a moment to
-                // write anything forbidden, then stop QEMU.
+                // The kernel halts or waits after its last line. Give it a
+                // moment to write anything forbidden, such as the report of a
+                // fatal interrupt, then stop QEMU.
                 thread::sleep(Duration::from_millis(500));
                 stop(&mut child)?;
                 break;

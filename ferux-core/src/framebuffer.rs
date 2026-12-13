@@ -55,7 +55,7 @@ impl Format {
         green: Channel,
         blue: Channel,
     ) -> Option<Self> {
-        if bits_per_pixel % 8 != 0 || !(8..=32).contains(&bits_per_pixel) {
+        if !bits_per_pixel.is_multiple_of(8) || !(8..=32).contains(&bits_per_pixel) {
             return None;
         }
         let bytes_per_pixel = usize::from(bits_per_pixel / 8);

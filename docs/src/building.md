@@ -2,7 +2,7 @@
 
 ## Toolchain
 
-Ferux is built with a pinned nightly Rust toolchain. Nightly is needed for features that are not stable yet, such as the `x86-interrupt` calling convention. The date is pinned in `rust-toolchain.toml`, so every machine and every CI run uses the same compiler.
+Ferux is built with stable Rust. It uses no unstable language or library features, so it does not need a nightly toolchain. The exact version is pinned in `rust-toolchain.toml`, so every machine and every CI run uses the same compiler. A new version is pinned in its own pull request.
 
 Install [rustup](https://rustup.rs/), then install the toolchain from the repository root:
 

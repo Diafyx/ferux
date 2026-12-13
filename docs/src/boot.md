@@ -11,7 +11,7 @@ This chapter describes how Ferux starts and how it writes its first output.
 5. Limine jumps to the kernel's entry point, `_start`. At this point, the CPU is in 64-bit mode with paging enabled, interrupts are disabled, the stack is at least 64 KiB, and the UEFI boot services have exited.
 6. `_start` checks the base revision, switches to the [kernel stack](cpu.md#the-kernel-stack), then calls the kernel's main function.
 7. The kernel sets up the serial port and the [screen](console.md), loads its own GDT, TSS and IDT, unmaps the guard page below the kernel stack (see [CPU setup](cpu.md)), and logs what the bootloader reported.
-8. The kernel starts the [timer](interrupts.md), turns interrupts on, and waits for interrupts.
+8. The kernel starts the [timer](interrupts.md), turns interrupts on, and sets up the [keyboard](keyboard.md). Then it waits for interrupts, and logs each key press.
 
 ## Limine requests
 
@@ -85,5 +85,6 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 [INFO ] Memory map: 33 regions, 203 MiB usable
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
+[INFO ] Keyboard: PS/2, US layout
 [INFO ] Nothing more to do yet. Waiting for interrupts.
 ```

@@ -125,7 +125,7 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
 
-`dispatch` also handles the timer interrupt on vector 32 and ignores spurious interrupts, as described in [Interrupts and timer](interrupts.md). Any other interrupt on vectors 32 to 255 is fatal, and its report starts with `unexpected interrupt (vector N)`. Drivers for more of these vectors come later.
+`dispatch` also handles the timer interrupt on vector 32 and the [keyboard](keyboard.md) interrupt on vector 33, and ignores spurious interrupts, as described in [Interrupts and timer](interrupts.md). Any other interrupt on vectors 32 to 255 is fatal, and its report starts with `unexpected interrupt (vector N)`. Drivers for more of these vectors come later.
 
 ## Breakpoints
 

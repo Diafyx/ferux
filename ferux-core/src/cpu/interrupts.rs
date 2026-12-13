@@ -83,6 +83,32 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Lets the CPU core sleep until `ready` returns a value, and returns it.
+///
+/// `ready` runs once at the start and again after every interrupt, with
+/// interrupts off. No interrupt can arrive between the check and the sleep,
+/// so the core never sleeps through the one that it waits for.
+///
+/// # Panics
+///
+/// Panics if interrupts are off, because then the core would never wake up.
+#[cfg(target_os = "none")]
+pub fn wait_for<R>(mut ready: impl FnMut() -> Option<R>) -> R {
+    assert!(interrupts_enabled(), "waiting with interrupts off");
+    loop {
+        disable_interrupts();
+        if let Some(value) = ready() {
+            set_interrupt_flag();
+            return value;
+        }
+        // SAFETY: As in `set_interrupt_flag`. Interrupts were on when this
+        // function started, so the IDT is loaded. The CPU takes no interrupt
+        // between `sti` and the next instruction, so one that is already
+        // pending ends the `hlt`.
+        unsafe { asm!("sti", "hlt", options(nostack)) };
+    }
+}
+
 /// Executes `sti`. Callers check that it is allowed.
 #[cfg(target_os = "none")]
 fn set_interrupt_flag() {

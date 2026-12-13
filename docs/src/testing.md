@@ -20,7 +20,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, timer, interrupts and last lines, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, timer, interrupts, keyboard and last lines, and no `ERROR`, `WARN` or panic line. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
@@ -37,12 +37,19 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `lock_interrupts` | `kernel/tests/lock_interrupts.rs` | Interrupts are off while a lock is held, also when two locks are released in the order they were taken, and inside `without_interrupts`. They come back on only if they were on before. Enabling them is refused before the IDT and while a lock is held. See [Locks and interrupts](architecture.md#locks-and-interrupts). |
 | `timer_ticks` | `kernel/tests/timer_ticks.rs` | 50 timer ticks arrive, only the timer line is unmasked, and a second `timer::init` is refused. See [Interrupts and timer](interrupts.md#testing). |
 | `timer_log` | `kernel/tests/timer_log.rs` | The tick function and the main code both write to the log, without a deadlock. |
+| `keyboard` | `kernel/tests/keyboard.rs` | The keys that the runner presses arrive as the expected keys and characters. See [Keyboard](keyboard.md#testing). |
+| `keyboard_log` | The Ferux kernel | The kernel logs the keys that the runner presses. |
+| `keyboard_missing` | The Ferux kernel, in a machine without a PS/2 controller | The kernel logs a warning that it found no controller, and finishes the boot. |
 | `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
 | `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
 
 The `boot` case boots the debug build of the kernel. The release image is checked the same way, see below.
 
 Each test case may run for 120 seconds. When it fails, the runner prints the reason and the last lines of the serial output, and `cargo xtask test` exits with an error.
+
+### Pressing keys
+
+A test case can have a `Setup` that differs from a plain boot: extra QEMU options, or keys to press. To press keys, the runner listens on a free TCP port on `127.0.0.1` and starts QEMU with its monitor connected to that port. Once the serial output contains a given text, the runner sends one `sendkey` command for each key. This works the same on Linux and Windows.
 
 ## Testing the release image
 
@@ -74,4 +81,4 @@ The `runner_pass` and `runner_fail` cases check the runner itself: a test kernel
 
 1. Add `kernel/tests/<name>.rs`, based on an existing test kernel.
 2. List it in `kernel/Cargo.toml` as a `[[test]]` with `harness = false` and `test = false`.
-3. Add a case to `CASES` in `xtask/src/test.rs` that says what the kernel must print, or how it must exit.
+3. Add a case to `CASES` in `xtask/src/test.rs` that says how to boot the kernel, and what it must print or how it must exit.

@@ -52,6 +52,10 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "none")]
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the PIT runs.
+#[cfg(target_os = "none")]
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
 /// The function that runs on every tick.
 static ON_TICK: SpinLock<Option<fn()>> = SpinLock::new(None);
 
@@ -93,8 +97,15 @@ pub fn init(on_tick: Option<fn()>) -> Result<(), Error> {
             port::write_u8(CHANNEL_0, low);
             port::write_u8(CHANNEL_0, high);
         }
+        RUNNING.store(true, Ordering::Release);
         Ok(())
     })
+}
+
+/// Whether [`init`] has started the timer.
+#[cfg(target_os = "none")]
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::Acquire)
 }
 
 /// Counts a tick and runs the tick function. Only the interrupt handler for

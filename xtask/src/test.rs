@@ -12,11 +12,14 @@
 //!
 //! The test kernels are the files in `kernel/tests/`.
 //!
+//! A case can also press keys, through QEMU's monitor (see [`Setup::Keys`]).
+//!
 //! `cargo xtask check-image` uses the same runner to boot an ISO image and
 //! check it like the `boot` case.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -69,10 +72,27 @@ enum Expect {
     Exit(i32),
 }
 
+/// How a test case differs from a plain boot.
+#[derive(Clone, Copy, Debug)]
+enum Setup {
+    /// Nothing is different.
+    Plain,
+    /// More options for QEMU.
+    QemuArgs(&'static [&'static str]),
+    /// Once the serial output contains `after`, the runner presses `keys`
+    /// one after the other. Each is an argument for the `sendkey` command of
+    /// the QEMU monitor: key names joined by `-`.
+    Keys {
+        after: &'static str,
+        keys: &'static [&'static str],
+    },
+}
+
 /// One test case.
 struct Case {
     name: &'static str,
     kernel: Kernel,
+    setup: Setup,
     expect: Expect,
 }
 
@@ -87,6 +107,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Memory map: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
         "[INFO ] Interrupts enabled",
+        "[INFO ] Keyboard: PS/2, US layout",
         "[INFO ] Nothing more to do yet. Waiting for interrupts.",
     ],
     forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
@@ -136,11 +157,13 @@ const CASES: &[Case] = &[
     Case {
         name: "boot",
         kernel: Kernel::Main,
+        setup: Setup::Plain,
         expect: BOOT,
     },
     Case {
         name: "panic",
         kernel: Kernel::Test("panic"),
+        setup: Setup::Plain,
         expect: Expect::Output {
             texts: &["KERNEL PANIC: test panic 42\n", "  at ", "panic.rs:"],
             forbidden: &[],
@@ -149,6 +172,7 @@ const CASES: &[Case] = &[
     Case {
         name: "panic_serial_lock",
         kernel: Kernel::Test("panic_serial_lock"),
+        setup: Setup::Plain,
         expect: Expect::Output {
             texts: &[
                 "KERNEL PANIC: panic while the serial lock is held\n",
@@ -161,6 +185,7 @@ const CASES: &[Case] = &[
     Case {
         name: "panic_console_lock",
         kernel: Kernel::Test("panic_console_lock"),
+        setup: Setup::Plain,
         expect: Expect::Output {
             texts: &[
                 "[INFO ] shown on serial\n",
@@ -174,26 +199,31 @@ const CASES: &[Case] = &[
     Case {
         name: "gdt",
         kernel: Kernel::Test("gdt"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "breakpoint",
         kernel: Kernel::Test("breakpoint"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "divide_error",
         kernel: Kernel::Test("divide_error"),
+        setup: Setup::Plain,
         expect: exception_report!("divide error (vector 0)", [], forbidden: &["CR2="]),
     },
     Case {
         name: "invalid_opcode",
         kernel: Kernel::Test("invalid_opcode"),
+        setup: Setup::Plain,
         expect: exception_report!("invalid opcode (vector 6)", [], forbidden: &["CR2="]),
     },
     Case {
         name: "general_protection_fault",
         kernel: Kernel::Test("general_protection_fault"),
+        setup: Setup::Plain,
         expect: exception_report!(
             "general protection fault (vector 13), error code 0x0",
             [],
@@ -203,6 +233,7 @@ const CASES: &[Case] = &[
     Case {
         name: "page_fault",
         kernel: Kernel::Test("page_fault"),
+        setup: Setup::Plain,
         expect: exception_report!(
             "page fault (vector 14), error code 0x0",
             ["  CR2=0xffffffffffffffff\n"],
@@ -212,48 +243,113 @@ const CASES: &[Case] = &[
     Case {
         name: "device_page",
         kernel: Kernel::Test("device_page"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "guard_page",
         kernel: Kernel::Test("guard_page"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "stack_overflow",
         kernel: Kernel::Test("stack_overflow"),
+        setup: Setup::Plain,
         expect: STACK_OVERFLOW,
     },
     Case {
         name: "stack_probe",
         kernel: Kernel::Test("stack_probe"),
+        setup: Setup::Plain,
         expect: STACK_OVERFLOW,
     },
     Case {
         name: "lock_interrupts",
         kernel: Kernel::Test("lock_interrupts"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "timer_ticks",
         kernel: Kernel::Test("timer_ticks"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "timer_log",
         kernel: Kernel::Test("timer_log"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "keyboard",
+        kernel: Kernel::Test("keyboard"),
+        // The kernel compares the keys with its own list, in the same order.
+        setup: Setup::Keys {
+            after: "READY\n",
+            keys: &[
+                "a",
+                "shift-a",
+                "caps_lock",
+                "b",
+                "shift-b",
+                "1",
+                "caps_lock",
+                "c",
+                "shift-1",
+                "spc",
+                "ret",
+                "up",
+                "f12",
+                "ctrl-c",
+                "kp_7",
+                "num_lock",
+                "kp_7",
+            ],
+        },
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "keyboard_log",
+        kernel: Kernel::Main,
+        setup: Setup::Keys {
+            after: "Waiting for interrupts.\n",
+            keys: &["h", "shift-i", "f1"],
+        },
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] Key: 'h'\n",
+                "[INFO ] Key: LeftShift\n[INFO ] Key: 'I'\n",
+                "[INFO ] Key: F1\n",
+            ],
+            forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
+        },
+    },
+    Case {
+        name: "keyboard_missing",
+        kernel: Kernel::Main,
+        setup: Setup::QemuArgs(&["-machine", "i8042=off"]),
+        expect: Expect::Output {
+            texts: &[
+                "[WARN ] No PS/2 keyboard: NoController\n",
+                "[INFO ] Nothing more to do yet. Waiting for interrupts.",
+            ],
+            forbidden: &["[ERROR]", "KERNEL PANIC"],
+        },
     },
     // The runner checks itself: a kernel that reports success must give the
     // success status, and one that reports failure the failure status.
     Case {
         name: "runner_pass",
         kernel: Kernel::Test("runner_pass"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "runner_fail",
         kernel: Kernel::Test("runner_fail"),
+        setup: Setup::Plain,
         expect: Expect::Exit(EXIT_FAILURE),
     },
 ];
@@ -275,7 +371,7 @@ pub fn run(layout: &Layout) -> Result<ExitCode, String> {
         let boot_dir = format!("test-boot/{}", case.name);
         make_boot_dir(layout, &layout.target.join(&boot_dir), &kernel)?;
         let started = Instant::now();
-        let run = run_case(layout, case.expect, &Drive::BootDir(&boot_dir))?;
+        let run = run_case(layout, case.setup, case.expect, &Drive::BootDir(&boot_dir))?;
         if !report(case.name, case.expect, &run, started) {
             failed.push(case.name);
         }
@@ -303,7 +399,7 @@ pub fn check_image(layout: &Layout, image: &Path) -> Result<ExitCode, String> {
     }
     println!("Booting {} in QEMU", image.display());
     let started = Instant::now();
-    let run = run_case(layout, BOOT, &Drive::Cdrom(image))?;
+    let run = run_case(layout, Setup::Plain, BOOT, &Drive::Cdrom(image))?;
     Ok(if report("image", BOOT, &run, started) {
         ExitCode::SUCCESS
     } else {
@@ -411,13 +507,30 @@ struct Run {
 
 /// Boots `drive` in QEMU and collects what happened. Stops QEMU early once
 /// the output that `expect` asks for is there.
-fn run_case(layout: &Layout, expect: Expect, drive: &Drive<'_>) -> Result<Run, String> {
+fn run_case(
+    layout: &Layout,
+    setup: Setup,
+    expect: Expect,
+    drive: &Drive<'_>,
+) -> Result<Run, String> {
     let (mut command, _) = qemu::command(layout, drive)?;
     command
         .args(QEMU_TEST_ARGS)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let mut keyboard = None;
+    match setup {
+        Setup::Plain => {}
+        Setup::QemuArgs(args) => {
+            command.args(args);
+        }
+        Setup::Keys { after, keys } => {
+            let monitor = Monitor::listen()?;
+            command.args(["-monitor", &monitor.qemu_address()?]);
+            keyboard = Some((monitor, after, keys));
+        }
+    }
     let mut child = command
         .spawn()
         .map_err(|e| qemu::start_error(&command, &e))?;
@@ -447,16 +560,23 @@ fn run_case(layout: &Layout, expect: Expect, drive: &Drive<'_>) -> Result<Run, S
             Ok(chunk) => serial.extend(chunk),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
-        if let Expect::Output { texts, .. } = expect {
-            let text = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
-            if texts.iter().all(|t| text.contains(t)) {
-                // The kernel halts or waits after its last line. Give it a
-                // moment to write anything forbidden, such as the report of a
-                // fatal interrupt, then stop QEMU.
-                thread::sleep(Duration::from_millis(500));
-                stop(&mut child)?;
-                break;
-            }
+        let text = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
+        if let Some((monitor, after, keys)) = &mut keyboard
+            && text.contains(*after)
+            && let Err(error) = monitor.press(std::mem::take(keys))
+        {
+            stop(&mut child)?;
+            return Err(error);
+        }
+        if let Expect::Output { texts, .. } = expect
+            && texts.iter().all(|t| text.contains(t))
+        {
+            // The kernel halts or waits after its last line. Give it a moment
+            // to write anything forbidden, such as the report of a fatal
+            // interrupt, then stop QEMU.
+            thread::sleep(Duration::from_millis(500));
+            stop(&mut child)?;
+            break;
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             run.status = status.code();
@@ -473,6 +593,56 @@ fn run_case(layout: &Layout, expect: Expect, drive: &Drive<'_>) -> Result<Run, S
     run.serial = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
     run.stderr = String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).into_owned();
     Ok(run)
+}
+
+/// The connection to the QEMU monitor, which takes commands as lines of text.
+///
+/// The runner listens on a free local TCP port and QEMU connects to it when
+/// it starts, so no other program can take the port in between. This works
+/// the same on Linux and Windows.
+struct Monitor {
+    listener: TcpListener,
+    connection: Option<TcpStream>,
+}
+
+impl Monitor {
+    fn listen() -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("could not open a port for the QEMU monitor: {e}"))?;
+        // QEMU connects before the kernel starts, so `press` never has to
+        // wait for it. If QEMU did not connect, `accept` fails at once.
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(Self {
+            listener,
+            connection: None,
+        })
+    }
+
+    /// The value of QEMU's `-monitor` option.
+    fn qemu_address(&self) -> Result<String, String> {
+        let address = self.listener.local_addr().map_err(|e| e.to_string())?;
+        Ok(format!("tcp:{address}"))
+    }
+
+    /// Presses and releases `keys` one after the other.
+    fn press(&mut self, keys: &[&str]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let commands: String = keys.iter().map(|key| format!("sendkey {key}\n")).collect();
+        let (mut connection, _) = self
+            .listener
+            .accept()
+            .map_err(|e| format!("QEMU did not connect its monitor: {e}"))?;
+        // On Windows, the connection is non-blocking like the listener.
+        connection
+            .set_nonblocking(false)
+            .and_then(|()| connection.write_all(commands.as_bytes()))
+            .map_err(|e| format!("could not send keys to QEMU: {e}"))?;
+        // Stays open until the case ends.
+        self.connection = Some(connection);
+        Ok(())
+    }
 }
 
 /// Stops QEMU and waits until it has exited.

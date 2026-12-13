@@ -16,6 +16,7 @@ pub mod apic;
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
+pub mod keyboard;
 pub mod panic;
 // The page table edits need the kernel image, which only exists in kernel
 // builds. Host builds only compile it for its unit tests.

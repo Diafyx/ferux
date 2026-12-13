@@ -2,11 +2,13 @@
 //!
 //! The PICs collect the interrupt lines of the older devices, 16 in all:
 //! lines 0 to 7 on the first PIC and lines 8 to 15 on the second, which
-//! reports to the first PIC through its line 2. Line 0 is the PIT timer.
+//! reports to the first PIC through its line 2. Line 0 is the PIT timer, and
+//! line 1 the keyboard.
 //!
 //! At power-on the first PIC uses vectors 8 to 15, which are CPU exceptions
 //! in 64-bit mode. [`init`] moves the lines to vectors 32 to 47 and masks
-//! every line except those that Ferux handles.
+//! every line except the timer. A driver turns its own line on with `unmask`
+//! once its device is set up.
 //!
 //! A PIC can report a *spurious* interrupt on its lowest-priority line, 7 or
 //! 15, when a line goes away before the CPU takes it. Its in-service register
@@ -16,6 +18,8 @@
 
 use crate::port;
 use crate::sync::SpinLock;
+#[cfg(target_os = "none")]
+use crate::sync::SpinLockGuard;
 
 /// The vector of line 0. Lines 0 to 15 use vectors 32 to 47.
 pub const FIRST_VECTOR: u8 = 32;
@@ -47,6 +51,9 @@ const END_OF_INTERRUPT: u8 = 0x20;
 
 /// The line of the PIT timer.
 pub const TIMER_LINE: u8 = 0;
+
+/// The line of the PS/2 keyboard.
+pub const KEYBOARD_LINE: u8 = 1;
 
 /// The lines that stay unmasked after [`init`]: only the timer.
 #[cfg(any(target_os = "none", test))]
@@ -85,11 +92,30 @@ pub(crate) fn init() {
     }
 }
 
+/// Lets interrupts on `line` through, and leaves the other lines as they are.
+#[cfg(target_os = "none")]
+pub(crate) fn unmask(line: u8) {
+    let pics = PICS.lock();
+    let [first_mask, second_mask] = masks(!read_masks(&pics) | 1 << line);
+    // SAFETY: The lock is held, so this is the only code that uses the PIC
+    // ports. After the initialization, a write to a data port only sets the
+    // PIC's mask register.
+    unsafe {
+        port::write_u8(FIRST_DATA, first_mask);
+        port::write_u8(SECOND_DATA, second_mask);
+    }
+}
+
 /// Returns the lines that are masked now, one bit per line, as the PICs
 /// report them.
 #[cfg(target_os = "none")]
 pub fn masked_lines() -> u16 {
-    let _pics = PICS.lock();
+    read_masks(&PICS.lock())
+}
+
+/// Reads the mask registers of both PICs.
+#[cfg(target_os = "none")]
+fn read_masks(_pics: &SpinLockGuard<'_, ()>) -> u16 {
     // SAFETY: The lock is held, so this is the only code that uses the PIC
     // ports. A read of a data port returns the PIC's mask register and
     // changes nothing.

@@ -105,6 +105,11 @@ harness = false
 test = false
 
 [[test]]
+name = "keyboard"
+harness = false
+test = false
+
+[[test]]
 name = "runner_pass"
 harness = false
 test = false

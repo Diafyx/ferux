@@ -4,8 +4,8 @@
 //! [`ferux_core::entry_point!`] defines, which switches to the kernel stack.
 //! The kernel then sets up the serial port and the screen, loads its own GDT,
 //! TSS and IDT, unmaps the guard page below the kernel stack, logs what the
-//! bootloader reports, starts the timer, turns interrupts on, and waits for
-//! interrupts.
+//! bootloader reports, starts the timer, turns interrupts on, sets up the
+//! keyboard, and logs each key press.
 
 #![no_std]
 #![no_main]
@@ -15,7 +15,9 @@ use core::panic::PanicInfo;
 
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{self, gdt, idt};
+use ferux_core::keyboard::{self, Input};
 use ferux_core::{stack, timer};
+use kernel::keyboard::{Action, Decoder};
 use kernel::{debug, error, info, log, warning};
 
 ferux_core::entry_point!(kernel_main);
@@ -85,8 +87,39 @@ fn kernel_main() -> ! {
     cpu::enable_interrupts().expect("the IDT is loaded and no lock is held");
     info!("Interrupts enabled");
 
+    let keyboard = keyboard::init();
+    match keyboard {
+        Ok(()) => info!("Keyboard: PS/2, US layout"),
+        Err(error) => warning!("No PS/2 keyboard: {error:?}"),
+    }
+
     info!("Nothing more to do yet. Waiting for interrupts.");
-    cpu::idle_forever()
+    if keyboard.is_ok() {
+        log_keys()
+    } else {
+        cpu::idle_forever()
+    }
+}
+
+/// Logs one line for each key press, for good. The CPU core sleeps between
+/// key presses.
+fn log_keys() -> ! {
+    let mut decoder = Decoder::new();
+    loop {
+        match keyboard::read() {
+            Input::Byte(byte) => {
+                if let Some(event) = decoder.decode(byte)
+                    && event.action == Action::Pressed
+                {
+                    info!("Key: {event}");
+                }
+            }
+            Input::Dropped(count) => {
+                warning!("{count} bytes from the keyboard were dropped");
+                decoder.release_all();
+            }
+        }
+    }
 }
 
 /// Reports a panic on the serial port and the screen, then stops the CPU

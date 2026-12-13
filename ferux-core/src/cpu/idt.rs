@@ -13,12 +13,12 @@
 //!
 //! `dispatch` logs a breakpoint through the function given to [`init`], and
 //! returns to the code after it. It passes the timer line of the legacy PICs
-//! (vector 32) to the timer, and ignores spurious interrupts from the PICs
-//! and the local APIC (vector 255). Every other exception or interrupt is
-//! fatal: `dispatch` panics with a report of the saved state, so the panic
-//! handler prints it and halts the CPU core. If CR2 is in
-//! the guard page below the kernel stack, the report says that the kernel
-//! stack overflowed.
+//! (vector 32) to the timer and the keyboard line (vector 33) to the
+//! keyboard driver, and ignores spurious interrupts from the PICs and the
+//! local APIC (vector 255). Every other exception or interrupt is fatal:
+//! `dispatch` panics with a report of the saved state, so the panic handler
+//! prints it and halts the CPU core. If CR2 is in the guard page below the
+//! kernel stack, the report says that the kernel stack overflowed.
 //!
 //! The stubs and the routine follow these rules:
 //!
@@ -37,7 +37,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
-use crate::{apic, pic, timer};
+use crate::{apic, keyboard, pic, timer};
 
 /// The number of vectors, and so of IDT entries.
 const VECTORS: usize = 256;
@@ -428,10 +428,11 @@ fn handle_pic_line(line: u8) -> bool {
     if pic::classify(line) == pic::Kind::Spurious {
         return true;
     }
-    if line != pic::TIMER_LINE {
-        return false;
+    match line {
+        pic::TIMER_LINE => timer::tick(),
+        pic::KEYBOARD_LINE => keyboard::on_interrupt(),
+        _ => return false,
     }
-    timer::tick();
     pic::end_of_interrupt(line);
     true
 }

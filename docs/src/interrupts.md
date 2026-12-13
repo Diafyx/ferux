@@ -15,7 +15,7 @@ This chapter describes how hardware interrupts reach Ferux, and the timer tick, 
 
 The two legacy 8259 programmable interrupt controllers (PICs) collect the interrupt lines of the older devices, 16 in all: lines 0 to 7 on the first PIC and lines 8 to 15 on the second, which reports to the first PIC through its line 2.
 
-At power-on, the first PIC uses vectors 8 to 15, which are CPU exceptions in 64-bit mode. So Ferux moves the lines to vectors 32 to 47, and masks every line except line 0, the timer. Line 2 stays masked while no line of the second PIC is in use.
+At power-on, the first PIC uses vectors 8 to 15, which are CPU exceptions in 64-bit mode. So Ferux moves the lines to vectors 32 to 47, and masks every line except line 0, the timer. A driver unmasks its own line once its device is set up, as the [keyboard](keyboard.md) driver does with line 1. Line 2 stays masked while no line of the second PIC is in use.
 
 A PIC can report a *spurious* interrupt on its lowest-priority line, 7 or 15, when a line goes away before the CPU core takes it. Its in-service register then shows no interrupt on that line. Ferux reads the register for every interrupt on line 7 or 15, and does not handle a spurious one. A spurious interrupt gets no end-of-interrupt, except that the first PIC still needs one for a spurious line 15, because it saw a real interrupt on its line 2.
 
@@ -36,6 +36,7 @@ The PIT counts down from a *divisor* at a fixed input clock of 3579545 / 3 Hz, a
 | Function | What it does |
 |---|---|
 | `timer::init(on_tick)` | Sets up the PICs, routes them through the local APIC and starts the PIT, with interrupts still off. `on_tick` is an optional function that runs on every tick. It is refused if called a second time, or if the local APIC is missing or not set up as expected. |
+| `timer::is_running()` | Whether the timer has been started. |
 | `timer::ticks()` | The number of ticks since the timer started. |
 | `timer::uptime()` | The time since the timer started, from the ticks and the real tick length, so it does not drift. |
 | `timer::frequency_millihertz()` | The real tick rate, in thousandths of a hertz: 99998. |
@@ -47,16 +48,23 @@ The kernel calls `timer::init` once, after the IDT is loaded, and logs the rate.
 ```text
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
-[INFO ] Nothing more to do yet. Waiting for interrupts.
 ```
 
 ## Waiting for interrupts
 
-After boot, the kernel calls `ferux_core::cpu::idle_forever`. The CPU core sleeps with `hlt` until the next interrupt, runs its handler, and sleeps again, instead of spinning. `cpu::wait_for_interrupt` sleeps until one interrupt has been handled.
+The CPU core sleeps with `hlt` while it has nothing to do, instead of spinning. `ferux_core::cpu` offers three functions for this:
+
+| Function | What it does |
+|---|---|
+| `cpu::wait_for_interrupt()` | Sleeps until one interrupt has been handled. |
+| `cpu::wait_for(ready)` | Sleeps until `ready` returns a value. It calls `ready` at the start and after every interrupt, and never sleeps through the interrupt it waits for. |
+| `cpu::idle_forever()` | Sleeps between interrupts, for good. |
+
+After boot, the kernel waits for key presses with `wait_for`. Without a keyboard, it calls `idle_forever`.
 
 ## Unexpected interrupts
 
-An interrupt on a PIC line other than the timer is masked, so it should never arrive. If one does, `dispatch` treats it as fatal, like any other unexpected vector, and the report starts with `unexpected interrupt (vector N)`.
+A PIC line without a driver is masked, so an interrupt on it should never arrive. If one does, `dispatch` treats it as fatal, like any other unexpected vector, and the report starts with `unexpected interrupt (vector N)`.
 
 ## Testing
 

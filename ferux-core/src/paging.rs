@@ -331,7 +331,7 @@ impl DevicePage {
     /// inside the page.
     pub fn read_u32(&self, offset: usize) -> u32 {
         assert!(
-            offset % 4 == 0 && offset <= PAGE_SIZE as usize - 4,
+            offset.is_multiple_of(4) && offset <= PAGE_SIZE as usize - 4,
             "register offset {offset:#x} is not an aligned offset inside the page"
         );
         // SAFETY: `map_device_page` mapped this page, readable and uncached,
@@ -358,7 +358,7 @@ impl DevicePage {
     /// for example by starting a transfer into it.
     pub unsafe fn write_u32(&self, offset: usize, value: u32) {
         assert!(
-            offset % 4 == 0 && offset <= PAGE_SIZE as usize - 4,
+            offset.is_multiple_of(4) && offset <= PAGE_SIZE as usize - 4,
             "register offset {offset:#x} is not an aligned offset inside the page"
         );
         // SAFETY: As for `read_u32`, the page is mapped writable and the

@@ -107,7 +107,7 @@ pub struct Frame {
 /// The frame is a whole number of 16-byte units. The CPU aligns the stack to
 /// 16 bytes before it pushes its part of the frame, so after the entry
 /// routine has pushed the rest, the stack is still aligned.
-const _: () = assert!(size_of::<Frame>() == 22 * 8 && size_of::<Frame>() % 16 == 0);
+const _: () = assert!(size_of::<Frame>() == 22 * 8 && size_of::<Frame>().is_multiple_of(16));
 
 /// The IDT and the breakpoint function.
 #[repr(C, align(16))]

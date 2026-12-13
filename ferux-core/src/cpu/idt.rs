@@ -12,9 +12,11 @@
 //! makes the stack a [`Frame`], and calls `dispatch` in Rust.
 //!
 //! `dispatch` logs a breakpoint through the function given to [`init`], and
-//! returns to the code after it. Every other exception, and any interrupt on
-//! vectors 32 to 255, is fatal: `dispatch` panics with a report of the saved
-//! state, so the panic handler prints it and halts the CPU core. If CR2 is in
+//! returns to the code after it. It passes the timer line of the legacy PICs
+//! (vector 32) to the timer, and ignores spurious interrupts from the PICs
+//! and the local APIC (vector 255). Every other exception or interrupt is
+//! fatal: `dispatch` panics with a report of the saved state, so the panic
+//! handler prints it and halts the CPU core. If CR2 is in
 //! the guard page below the kernel stack, the report says that the kernel
 //! stack overflowed.
 //!
@@ -35,6 +37,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
+use crate::{apic, pic, timer};
 
 /// The number of vectors, and so of IDT entries.
 const VECTORS: usize = 256;
@@ -399,6 +402,14 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
             return;
         }
     }
+    if frame.vector == u64::from(apic::SPURIOUS_VECTOR) {
+        // A spurious interrupt from the local APIC needs no handling and no
+        // end-of-interrupt.
+        return;
+    }
+    if pic::line(frame.vector).is_some_and(handle_pic_line) {
+        return;
+    }
     let stack_overflow = cr2.is_some_and(in_stack_guard_page);
     panic!(
         "{}",
@@ -408,6 +419,21 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
             stack_overflow
         }
     );
+}
+
+/// Handles an interrupt on PIC line `line`. Returns `false` for a real
+/// interrupt on a line that Ferux does not handle, which is fatal. Such a
+/// line is masked, so this only happens if a device or the PIC misbehaves.
+fn handle_pic_line(line: u8) -> bool {
+    if pic::classify(line) == pic::Kind::Spurious {
+        return true;
+    }
+    if line != pic::TIMER_LINE {
+        return false;
+    }
+    timer::tick();
+    pic::end_of_interrupt(line);
+    true
 }
 
 /// Whether `address` is in the guard page below the kernel stack. No code

@@ -12,6 +12,7 @@
 // Host tests use the standard library. Every other build is `no_std`.
 #![cfg_attr(not(test), no_std)]
 
+pub mod apic;
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
@@ -20,6 +21,7 @@ pub mod panic;
 // builds. Host builds only compile it for its unit tests.
 #[cfg(any(target_os = "none", test))]
 pub mod paging;
+pub mod pic;
 mod port;
 #[cfg(feature = "qemu-exit")]
 pub mod qemu;
@@ -29,3 +31,4 @@ pub mod serial;
 #[cfg(any(target_os = "none", test))]
 pub mod stack;
 pub mod sync;
+pub mod timer;

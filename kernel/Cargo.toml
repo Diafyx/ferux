@@ -95,6 +95,16 @@ harness = false
 test = false
 
 [[test]]
+name = "timer_ticks"
+harness = false
+test = false
+
+[[test]]
+name = "timer_log"
+harness = false
+test = false
+
+[[test]]
 name = "runner_pass"
 harness = false
 test = false

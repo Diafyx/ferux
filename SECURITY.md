@@ -6,7 +6,8 @@ Ferux is in pre-alpha. Only the latest release receives security fixes. Fixes ar
 
 | Version | Supported |
 |---|---|
-| 0.1.x | Yes |
+| 0.2.x | Yes |
+| 0.1.x | No |
 
 ## Reporting a vulnerability
 

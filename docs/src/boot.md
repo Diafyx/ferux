@@ -72,7 +72,7 @@ The kernel writes its log to the serial port and to the [screen](console.md). Ea
 All levels are written for now. A boot in QEMU looks like this, with the memory map shortened:
 
 ```text
-[INFO ] Ferux 0.1.0 booting
+[INFO ] Ferux 0.2.0 booting
 [INFO ] Limine base revision 6
 [INFO ] GDT and TSS loaded
 [INFO ] IDT loaded
@@ -82,7 +82,7 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 [DEBUG] Memory 0x0000000000000000 - 0x0000000000001000 BootloaderReclaimable
 [DEBUG] Memory 0x0000000000001000 - 0x00000000000a0000 Usable
 ...
-[INFO ] Memory map: 33 regions, 203 MiB usable
+[INFO ] Memory map: 33 regions, 202 MiB usable
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
 [INFO ] Keyboard: PS/2, US layout

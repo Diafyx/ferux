@@ -6,8 +6,8 @@
 //! understood. The layouts and IDs follow the Limine protocol specification:
 //! <https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md>
 //!
-//! The kernel defines its entry point with [`entry_point!`]. Ferux reads the
-//! responses only after entry and never writes to them.
+//! The kernel defines its entry point with [`entry_point!`](crate::entry_point).
+//! Ferux reads the responses only after entry and never writes to them.
 
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
@@ -235,7 +235,8 @@ fn read_base_revision_tag() -> [u64; 3] {
 }
 
 /// The base revision that Limine used to load Ferux. Limine sets it in the
-/// second value of the tag, and Ferux only runs if it is [`BASE_REVISION`].
+/// second value of the tag, and Ferux only runs if it is the revision that
+/// Ferux asks for.
 pub fn base_revision() -> u64 {
     let tag = read_base_revision_tag();
     // A bootloader that does not report the revision leaves the magic value.

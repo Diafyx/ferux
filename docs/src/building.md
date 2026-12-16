@@ -110,6 +110,8 @@ cargo clippy -p kernel --target x86_64-unknown-none --lib --bins --test '*' -- -
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo clippy -p kernel --lib --tests -- -D warnings
 cargo test --workspace
+cargo doc --no-deps -p ferux-core -p kernel --lib --all-features --document-private-items --target x86_64-unknown-none
+cargo doc --no-deps -p xtask --document-private-items
 cargo xtask build
 cargo xtask test
 cargo xtask image
@@ -117,6 +119,8 @@ cargo xtask check-image target/image/ferux-x86_64.iso
 ```
 
 `cargo xtask test` and `cargo xtask check-image` need QEMU and OVMF, and `cargo xtask image` needs xorriso. The chapter [Testing](testing.md) describes what they check.
+
+The two `cargo doc` commands build the code documentation, which is written in the comments of the source. They must give no warnings: CI treats each one as an error, such as a link to something that does not exist. The result is in `target/x86_64-unknown-none/doc` for the kernel crates and in `target/doc` for `xtask`.
 
 CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds this book and checks its links as described below.
 

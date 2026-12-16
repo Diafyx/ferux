@@ -259,6 +259,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      # Any warning is an error here, such as a broken link in a doc comment.
+      # Private items are included, so their comments are checked too.
+      - name: Build the code documentation (ferux-core and the kernel library)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps -p ferux-core -p kernel --lib --all-features --document-private-items --target x86_64-unknown-none
+      - name: Build the code documentation (xtask)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps -p xtask --document-private-items
       - name: Install mdBook and lychee
         run: |
           set -euo pipefail

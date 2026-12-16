@@ -84,7 +84,7 @@ The build checks the first three rules. The compiler rejects `unsafe` code outsi
 
 ## Code style and tests
 
-- Format with `rustfmt`, and keep Clippy free of warnings.
+- Format with `rustfmt`, and keep Clippy and `cargo doc` free of warnings.
 - Every change ships with tests at the right level: host tests for logic that does not need hardware, and kernel tests in QEMU for everything else.
 - Tests must be deterministic and must not use the network.
 

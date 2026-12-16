@@ -70,6 +70,8 @@ cargo clippy -p kernel --target x86_64-unknown-none --lib --bins --test '*' -- -
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo clippy -p kernel --lib --tests -- -D warnings
 cargo test --workspace
+cargo doc --no-deps -p ferux-core -p kernel --lib --all-features --document-private-items --target x86_64-unknown-none
+cargo doc --no-deps -p xtask --document-private-items
 cargo xtask build
 cargo xtask test
 cargo xtask image

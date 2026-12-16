@@ -1,10 +1,9 @@
 //! A text console on the framebuffer.
 //!
 //! The console splits the screen into a grid of character cells, one glyph
-//! of the [font](crate::font) each, and writes text into it from left to
-//! right and top to bottom. A line that is too long continues on the next
-//! row. When the cursor passes the last row, all rows move up by one and the
-//! last row starts empty.
+//! of the font each, and writes text into it from left to right and top to
+//! bottom. A line that is too long continues on the next row. When the cursor
+//! passes the last row, all rows move up by one and the last row starts empty.
 
 use core::fmt;
 

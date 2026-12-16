@@ -6,7 +6,7 @@
 //! line 1 the keyboard.
 //!
 //! At power-on the first PIC uses vectors 8 to 15, which are CPU exceptions
-//! in 64-bit mode. [`init`] moves the lines to vectors 32 to 47 and masks
+//! in 64-bit mode. `init` moves the lines to vectors 32 to 47 and masks
 //! every line except the timer. A driver turns its own line on with `unmask`
 //! once its device is set up.
 //!

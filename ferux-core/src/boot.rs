@@ -421,7 +421,7 @@ pub struct MemoryRegion {
 
 /// Returns the physical memory map, sorted by start address, if Limine
 /// provided it.
-pub fn memory_map() -> Option<impl Iterator<Item = MemoryRegion>> {
+pub fn memory_map() -> Option<impl Iterator<Item = MemoryRegion> + Clone> {
     let response = MEMORY_MAP_REQUEST.response()?;
     let count = usize::try_from(response.entry_count).ok()?;
     // SAFETY: The protocol specifies `entries` as a pointer to an array of

@@ -23,7 +23,7 @@ The kernel asks Limine for information with requests. A request is a structure w
 | Bootloader info | The bootloader's name and version |
 | Memory map | The physical memory regions and their kinds, such as usable RAM, reserved memory and ACPI tables |
 | Framebuffer | The screen's pixel memory and its format, described in [Framebuffer console](console.md) |
-| Higher-half direct map | The virtual offset at which Limine maps physical memory, described in [Memory mappings](memory.md) |
+| Higher-half direct map | The virtual offset at which Limine maps physical memory, described in [Memory](memory.md#page-tables) |
 | Paging mode | No information. The request makes Limine start Ferux with 4-level paging, the only mode that Ferux supports. |
 
 If Limine does not support base revision 6, the responses may not have the layout that Ferux expects. The entry point then writes an error to the serial port and halts.
@@ -83,6 +83,7 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 [DEBUG] Memory 0x0000000000001000 - 0x00000000000a0000 Usable
 ...
 [INFO ] Memory map: 33 regions, 202 MiB usable
+[INFO ] Frame allocator: 201 MiB free (51652 frames of 4 KiB)
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
 [INFO ] Keyboard: PS/2, US layout

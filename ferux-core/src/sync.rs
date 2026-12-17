@@ -146,12 +146,14 @@ mod tests {
 
     #[test]
     fn threads_do_not_lose_updates() {
+        // Miri runs code much more slowly, so it gets fewer rounds.
+        const ROUNDS: u32 = if cfg!(miri) { 1_000 } else { 10_000 };
         let lock = Arc::new(SpinLock::new(0u32));
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let lock = Arc::clone(&lock);
                 thread::spawn(move || {
-                    for _ in 0..10_000 {
+                    for _ in 0..ROUNDS {
                         *lock.lock() += 1;
                     }
                 })
@@ -160,7 +162,7 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        assert_eq!(*lock.lock(), 40_000);
+        assert_eq!(*lock.lock(), 4 * ROUNDS);
     }
 
     #[test]

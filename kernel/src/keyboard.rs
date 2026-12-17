@@ -518,7 +518,10 @@ mod tests {
         );
     }
 
+    // This runs the decoder 262,144 times, which takes far too long under Miri.
+    // The decoder is safe code, and the other tests run it under Miri.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn no_bytes_panic_after_any_prefix() {
         for prefix in [&[][..], &[EXTENDED], &[PAUSE_PREFIX], &[PAUSE_PREFIX, 0x1d]] {
             for first in 0..=u8::MAX {

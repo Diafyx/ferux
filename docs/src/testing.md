@@ -1,6 +1,6 @@
 # Testing
 
-Ferux has two kinds of tests: unit tests that run on the host, and tests that boot kernels in QEMU. CI runs both on every pull request, on Linux and on Windows.
+Ferux has two kinds of tests: unit tests that run on the host, and tests that boot kernels in QEMU. CI runs both on every pull request, on Linux and on Windows. It also runs the unit tests under Miri, which looks for mistakes in `unsafe` code.
 
 ## Unit tests
 
@@ -9,6 +9,34 @@ cargo test --workspace
 ```
 
 These are ordinary Rust tests. They run on the host, with the standard library, so they can only test code that does not need the machine: for example the spin lock, the framebuffer format checks, the console and the build tool. `ferux-core` and the kernel library are `no_std` except in these tests.
+
+## Unit tests under Miri
+
+```sh
+rustup toolchain install nightly-2026-12-16 --profile minimal --component miri,rust-src
+cargo +nightly-2026-12-16 miri test -p ferux-core -p kernel --lib
+```
+
+A test can pass even when `unsafe` code breaks a rule of the Rust language. [Miri](https://github.com/rust-lang/miri) runs the unit tests in an interpreter and stops with an error when it sees undefined behavior, such as:
+
+- reading or writing outside an allocation, or after it was freed;
+- using memory that was never initialized;
+- reading or writing through a pointer that is not aligned;
+- a data race between threads.
+
+It also reports memory that is never freed.
+
+Miri needs a nightly version of Rust. CI uses the version above, only for this check. Ferux itself is built with the stable version in `rust-toolchain.toml`.
+
+CI also sets `MIRIFLAGS` to `-Zmiri-strict-provenance`. With it, turning an integer into a pointer is an error, because Miri cannot fully check such a pointer. Without it, Miri only prints a warning.
+
+Miri has limits:
+
+- It checks only the code that the unit tests run, so a pass does not prove that there are no mistakes.
+- It cannot run inline assembly, and it does not run the kernel itself. Code that needs the machine is tested in QEMU.
+- For threads, it tries one of many possible orders.
+
+Miri is much slower than a normal test run. A test that takes too long does less work under Miri, with `cfg!(miri)`, or is skipped with `#[cfg_attr(miri, ignore = "the reason")]`. A test that reaches inline assembly is skipped the same way.
 
 ## Tests in QEMU
 

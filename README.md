@@ -70,6 +70,7 @@ cargo clippy -p kernel --target x86_64-unknown-none --lib --bins --test '*' -- -
 cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo clippy -p kernel --lib --tests -- -D warnings
 cargo test --workspace
+cargo +nightly-2026-12-16 miri test -p ferux-core -p kernel --lib
 cargo doc --no-deps -p ferux-core -p kernel --lib --all-features --document-private-items --target x86_64-unknown-none
 cargo doc --no-deps -p xtask --document-private-items
 cargo xtask build
@@ -77,6 +78,8 @@ cargo xtask test
 cargo xtask image
 cargo xtask check-image target/image/ferux-x86_64.iso
 ```
+
+`cargo miri` needs a nightly version of Rust. See [Unit tests under Miri](docs/src/testing.md#unit-tests-under-miri).
 
 CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check`), and builds the documentation and checks its links. See [Building the documentation](docs/src/building.md#building-the-documentation).
 

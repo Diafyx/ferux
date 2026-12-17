@@ -67,6 +67,29 @@ jobs:
       - name: Run the unit tests
         run: cargo test --locked --workspace
 
+  miri:
+    name: Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # Miri exists only for nightly Rust. Only this job uses nightly; Ferux is
+      # built with the toolchain from rust-toolchain.toml. When the version
+      # changes, update it in README.md, building.md and testing.md too.
+      MIRI_TOOLCHAIN: nightly-2026-12-16
+      # Turning an integer into a pointer is an error, not a warning, because
+      # Miri cannot fully check such a pointer.
+      MIRIFLAGS: -Zmiri-strict-provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly Rust with Miri
+        run: rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
+      - name: Run the unit tests of ferux-core and the kernel library under Miri
+        run: cargo "+$MIRI_TOOLCHAIN" miri test --locked -p ferux-core -p kernel --lib
+
   boot-files:
     name: Boot files (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -294,7 +317,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [fmt, check, boot-files, qemu-tests, unsafe-count, deny, docs]
+    needs: [fmt, check, miri, boot-files, qemu-tests, unsafe-count, deny, docs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

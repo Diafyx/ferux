@@ -4,8 +4,8 @@
 //! [`ferux_core::entry_point!`] defines, which switches to the kernel stack.
 //! The kernel then sets up the serial port and the screen, loads its own GDT,
 //! TSS and IDT, unmaps the guard page below the kernel stack, logs what the
-//! bootloader reports, starts the timer, turns interrupts on, sets up the
-//! keyboard, and logs each key press.
+//! bootloader reports, sets up the frame allocator, starts the timer, turns
+//! interrupts on, sets up the keyboard, and logs each key press.
 
 #![no_std]
 #![no_main]
@@ -16,7 +16,7 @@ use core::panic::PanicInfo;
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{self, gdt, idt};
 use ferux_core::keyboard::{self, Input};
-use ferux_core::{stack, timer};
+use ferux_core::{frames, stack, timer};
 use kernel::keyboard::{Action, Decoder};
 use kernel::{debug, error, info, log, warning};
 
@@ -75,6 +75,16 @@ fn kernel_main() -> ! {
         }
         None => error!("The bootloader did not provide a memory map"),
     }
+
+    // Nothing more can start without memory, so a failure stops the boot.
+    frames::init().expect("could not set up the frame allocator");
+    let counts = frames::counts();
+    info!(
+        "Frame allocator: {} MiB free ({} frames of {} KiB)",
+        counts.free * frames::FRAME_SIZE / (1024 * 1024),
+        counts.free,
+        frames::FRAME_SIZE / 1024
+    );
 
     timer::init(None).expect("the timer is started only once, here");
     let millihertz = timer::frequency_millihertz();

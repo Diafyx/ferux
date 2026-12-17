@@ -80,6 +80,11 @@ harness = false
 test = false
 
 [[test]]
+name = "frames"
+harness = false
+test = false
+
+[[test]]
 name = "stack_overflow"
 harness = false
 test = false

@@ -48,7 +48,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, timer, interrupts, keyboard and last lines, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, frame allocator, timer, interrupts, keyboard and last lines, and no `ERROR`, `WARN` or panic line. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
@@ -58,8 +58,9 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `invalid_opcode` | `kernel/tests/invalid_opcode.rs` | An invalid opcode exception prints its report with every register value. |
 | `general_protection_fault` | `kernel/tests/general_protection_fault.rs` | A general protection fault prints its report with the error code and every register value. |
 | `page_fault` | `kernel/tests/page_fault.rs` | A page fault prints its report with the error code, CR2 and every register value. |
-| `device_page` | `kernel/tests/device_page.rs` | The local APIC registers are mapped and read, and wrong addresses are refused. See [Memory mappings](memory.md#testing). |
+| `device_page` | `kernel/tests/device_page.rs` | The local APIC registers are mapped and read, and wrong addresses are refused. See [Memory](memory.md#testing). |
 | `guard_page` | `kernel/tests/guard_page.rs` | An unmapped guard page gives a page fault with its address in CR2. |
+| `frames` | `kernel/tests/frames.rs` | Every frame of physical memory is allocated, written to, checked and freed, twice. See [Memory](memory.md#testing). |
 | `stack_overflow` | `kernel/tests/stack_overflow.rs` | A function that calls itself without end gives a double fault report that names the kernel stack overflow. See [CPU setup](cpu.md#the-kernel-stack). |
 | `stack_probe` | `kernel/tests/stack_probe.rs` | A stack frame larger than the kernel stack gives the same report, because stack probes hit the guard page. |
 | `lock_interrupts` | `kernel/tests/lock_interrupts.rs` | Interrupts are off while a lock is held, also when two locks are released in the order they were taken, and inside `without_interrupts`. They come back on only if they were on before. Enabling them is refused before the IDT and while a lock is held. See [Locks and interrupts](architecture.md#locks-and-interrupts). |

@@ -105,6 +105,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] IDT loaded",
         "[INFO ] Kernel stack guard page unmapped",
         "[INFO ] Memory map: ",
+        "[INFO ] Frame allocator: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
         "[INFO ] Interrupts enabled",
         "[INFO ] Keyboard: PS/2, US layout",
@@ -249,6 +250,12 @@ const CASES: &[Case] = &[
     Case {
         name: "guard_page",
         kernel: Kernel::Test("guard_page"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "frames",
+        kernel: Kernel::Test("frames"),
         setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
     },

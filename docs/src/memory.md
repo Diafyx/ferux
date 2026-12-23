@@ -1,8 +1,54 @@
-# Memory mappings
+# Memory
 
-Ferux runs on the page tables that Limine built. Full memory management, with its own page tables and a memory allocator, comes later. Until then, Ferux can make two small, checked edits to Limine's tables: map one page of device registers, and unmap a guard page. The code is in `ferux-core/src/paging.rs`.
+This chapter describes how Ferux hands out physical memory, and how it uses the page tables that decide which virtual addresses lead to it.
+
+## The frame allocator
+
+Physical memory is managed in *frames* of 4 KiB, the page size of the CPU. The frame allocator keeps track of which frames are free, and hands them out. The code is in `ferux-core/src/frames/`.
+
+The kernel calls `ferux_core::frames::init()` once at boot, which reads the memory map from Limine. Nothing that needs memory can start without it, so if it fails, the boot stops with a [panic report](panics.md) that says why, such as `NoUsableMemory`.
+
+These frames can be handed out:
+
+- Only frames in *usable* regions of the memory map. A frame that is only partly in a usable region is left out.
+- Only frames at or above 1 MiB. Other CPU cores start in 16-bit mode and need memory below that, so Ferux keeps it for them.
+
+Limine guarantees that a usable region overlaps no other region. Ferux checks this anyway and refuses the memory map otherwise, because a mistake there would hand out memory that is in use.
+
+### Allocating and freeing
+
+| Function | Result |
+|---|---|
+| `frames::allocate()` | One frame |
+| `frames::allocate_contiguous(count, align)` | `count` frames in a row. The number of the first frame is a multiple of `align`, so 512 gives an address that is a multiple of 2 MiB. |
+| `frames::counts()` | How many frames are free and used |
+
+Both allocation functions return a `Frames` value, or the error `OutOfFrames` if there are not enough free frames. Running out of memory is not a panic: the caller decides what to do. A `count` or an `align` of 0 is a mistake in the caller, so it panics.
+
+A `Frames` value is the only way to reach its memory. `bytes()` and `bytes_mut()` give access to it, and `physical_address()` returns where it is. It has these rules:
+
+- **It has one owner.** Dropping the value gives the frames back. So safe code cannot use frames after it gave them back, and cannot give them back twice. Both mistakes fail to compile.
+- **It starts as zeros.** The allocator fills the frames every time it hands them out, so a new owner never sees old data. It does this after it released its lock, so interrupts are not off during the writes.
+- **It can be kept for good.** `core::mem::forget` gives up the value without freeing the frames.
+
+### The bitmap
+
+The allocator has one bit for each frame, from physical address 0 to the end of the last usable frame. A set bit means free. Memory that is not usable has clear bits, the same as frames in use.
+
+The bitmap needs 32 KiB for each GiB of physical addresses. Its size depends on the machine, so it cannot be part of the kernel image. `init` puts it at the start of the first usable region that is large enough, and never hands out its frames.
+
+A search takes the first free frames that fit. It looks at 64 frames at a time, and starts at the first word of the bitmap that may have a free frame.
+
+Only the code that touches memory needs `unsafe`: placing the bitmap, filling frames with zeros, and giving access to their contents. The bookkeeping in `bitmap.rs` has none.
+
+### Not supported yet
+
+- Memory that the bootloader used stays reserved, although most of it could be reused after the boot.
+- All CPU cores will share one lock and one bitmap. Ferux runs on one core for now.
 
 ## Page tables
+
+Ferux runs on the page tables that Limine built. Its own page tables come later. Until then, Ferux can make two small, checked edits to Limine's tables: map one page of device registers, and unmap a guard page. The code is in `ferux-core/src/paging.rs`.
 
 The CPU translates every virtual address to a physical address through *page tables*. Ferux uses 4-level paging. Each table is 4 KiB and holds 512 entries:
 
@@ -15,7 +61,7 @@ The CPU translates every virtual address to a physical address through *page tab
 
 An entry at level 3 or 2 either points to the next table or maps a *large page* of 1 GiB or 2 MiB itself. An entry has a *present* bit: if it is clear, the CPU raises a page fault on any access through it. Other bits control writing, running code and caching.
 
-Limine maps the kernel image at `0xffffffff80000000` with 4 KiB pages. It also maps physical memory at a fixed offset, the *higher-half direct map* (HHDM): physical address `p` is at virtual address `HHDM offset + p`. The page tables themselves are in bootloader-reclaimable memory, which the HHDM covers, so Ferux reads and writes them there.
+Limine maps the kernel image at `0xffffffff80000000` with 4 KiB pages. It also maps physical memory at a fixed offset, the *higher-half direct map* (HHDM): physical address `p` is at virtual address `HHDM offset + p`. The page tables themselves are in bootloader-reclaimable memory, which the HHDM covers, so Ferux reads and writes them there. It reaches frames from the allocator the same way.
 
 Ferux asks Limine for 4-level paging with the paging mode request, even on a CPU that supports 5-level paging. Each edit still checks CR4 and refuses if 5-level paging is on.
 
@@ -53,9 +99,12 @@ Both edits walk the tables from the top-level table down. Every entry on the way
 
 ## Testing
 
-Unit tests run the walk on fake page tables in a map, so they also cover cases that QEMU cannot show, such as a large page on the way. They check the entry encoding, the PAT check, the memory map check, and that every refused edit writes nothing.
+The unit tests of the frame allocator use ordinary memory in place of physical memory. They cover memory maps that QEMU does not have: gaps, regions that are not aligned, very small regions, overlaps, and no usable memory. One test compares the bitmap with a simple list over 20,000 requests, and another allocates and frees from four threads. They also run [under Miri](testing.md#unit-tests-under-miri).
+
+For the page tables, unit tests run the walk on fake page tables in a map, so they also cover cases that QEMU cannot show, such as a large page on the way. They check the entry encoding, the PAT check, the memory map check, and that every refused edit writes nothing.
 
 | Test kernel | Checks |
 |---|---|
+| `frames` | Every frame is allocated and written to, keeps its own contents, and is freed, twice. Each one is usable memory filled with zeros, and the counts match the memory map. 512 frames in a row are aligned to 2 MiB. Allocating before `init`, a second `init` and a request that is too large are refused. |
 | `device_page` | An address that is not page-aligned and a usable memory page are refused. The local APIC page is mapped after the kernel image, the next one in the next slot, and the version register reads as an integrated local APIC. |
 | `guard_page` | A guard page is unmapped once, and a second unmap is refused. A read of the page then gives a page fault report with the page's address in CR2. |

@@ -60,7 +60,7 @@ qemu-system-x86_64 -machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,
 
 On other systems, change the `file=` path to the OVMF firmware code file of your QEMU install. The kernel log appears in the QEMU window and on the terminal.
 
-From a checkout of the repository, `cargo xtask check-image <path>` boots an image and checks that Ferux starts.
+From a checkout of the same version, `cargo xtask check-image <path>` boots an image and checks that Ferux starts. For version 0.2.0, `git switch --detach v0.2.0` gives that checkout. Other versions print other lines, so the check can fail for a good image.
 
 ## How a release is made
 

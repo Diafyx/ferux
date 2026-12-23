@@ -6,7 +6,7 @@
 - [Building and running](building.md)
 - [Boot and serial output](boot.md)
 - [CPU setup](cpu.md)
-- [Memory mappings](memory.md)
+- [Memory](memory.md)
 - [Interrupts and timer](interrupts.md)
 - [Keyboard](keyboard.md)
 - [Framebuffer console](console.md)

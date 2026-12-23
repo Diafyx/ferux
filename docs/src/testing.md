@@ -72,7 +72,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
 | `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
 
-The `boot` case boots the debug build of the kernel. The release image is checked the same way, see below.
+The cases for the Ferux kernel boot the debug build from the boot directory, the same file that `cargo xtask run` boots. Cargo builds the kernel a second time together with the test kernels, with the features that only they need. The runner does not boot that file. The release image is checked like the `boot` case, see below.
 
 A case that checks the serial output also fails if QEMU exits by itself. These kernels halt or wait at the end, so QEMU keeps running until the runner stops it. If the CPU resets, for example because of a triple fault, QEMU exits without any message on the serial port. The runner waits half a second after the last expected line, so it also notices a reset shortly after it.
 

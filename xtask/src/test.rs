@@ -368,14 +368,18 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Runs every test case. The kernel itself must already be built.
+/// Runs every test case. The kernel itself and the boot directory must already
+/// be built.
 pub fn run(layout: &Layout) -> Result<ExitCode, String> {
     let tests = build_test_kernels(layout)?;
     println!();
     println!("Running {} test cases in QEMU", CASES.len());
     run_cases(CASES, |case| {
         let kernel = match case.kernel {
-            Kernel::Main => layout.kernel(),
+            // Cargo builds the kernel again together with the test kernels,
+            // with their features, and replaces `layout.kernel()`. The boot
+            // directory still has the kernel without these features.
+            Kernel::Main => layout.boot().join("boot").join("ferux"),
             Kernel::Test(name) => tests
                 .get(name)
                 .cloned()

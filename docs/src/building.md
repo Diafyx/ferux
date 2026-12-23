@@ -100,6 +100,8 @@ QEMU stops before the first instruction and waits for GDB on `localhost:1234`. T
 | `FERUX_QEMU` | The QEMU program to run. The default is `qemu-system-x86_64` from the `PATH`. |
 | `FERUX_OVMF` | The OVMF firmware code file. By default, `xtask` searches the usual install locations on Linux, macOS and Windows. |
 
+A relative path in these variables starts at the current folder. A plain program name in `FERUX_QEMU` is searched in the `PATH`, so write `./` in front of a program in the current folder.
+
 ## Checks
 
 CI runs these checks on every pull request. Run them before you push:

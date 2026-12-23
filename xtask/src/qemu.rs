@@ -100,7 +100,10 @@ pub enum Drive<'a> {
 /// uses. The serial port is on QEMU's standard output.
 pub fn command(layout: &Layout, drive: &Drive<'_>) -> Result<(Command, PathBuf), String> {
     let firmware = find_firmware()?;
-    let qemu = env::var_os("FERUX_QEMU").unwrap_or_else(|| "qemu-system-x86_64".into());
+    let qemu = match env::var_os("FERUX_QEMU") {
+        Some(program) => qemu_program(PathBuf::from(program))?,
+        None => PathBuf::from("qemu-system-x86_64"),
+    };
 
     let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
     pflash.push(escape_option(&firmware)?);
@@ -117,14 +120,10 @@ pub fn command(layout: &Layout, drive: &Drive<'_>) -> Result<(Command, PathBuf),
         Drive::BootDir(dir) => format!("format=raw,file=fat:rw:{}", dir.replace(',', ",,")),
         // The same drive that `-cdrom` adds, with the format given so QEMU
         // does not have to guess it.
-        Drive::Cdrom(image) => {
-            let image = path::absolute(image)
-                .map_err(|e| format!("could not find {}: {e}", image.display()))?;
-            format!(
-                "format=raw,media=cdrom,index=2,file={}",
-                escape_option(&image)?
-            )
-        }
+        Drive::Cdrom(image) => format!(
+            "format=raw,media=cdrom,index=2,file={}",
+            escape_option(&absolute(image)?)?
+        ),
     };
 
     let mut command = Command::new(&qemu);
@@ -151,14 +150,7 @@ pub fn start_error(command: &Command, error: &std::io::Error) -> String {
 /// `FIRMWARE_PATHS` that exists.
 fn find_firmware() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("FERUX_OVMF") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "FERUX_OVMF is set to {}, but that file does not exist",
-            path.display()
-        ));
+        return chosen_firmware(Path::new(&path));
     }
     FIRMWARE_PATHS
         .iter()
@@ -169,6 +161,34 @@ fn find_firmware() -> Result<PathBuf, String> {
              `sudo apt install ovmf`), or set FERUX_OVMF to the firmware code file."
                 .to_string()
         })
+}
+
+/// Checks the firmware file that `FERUX_OVMF` names and returns its absolute
+/// path.
+fn chosen_firmware(path: &Path) -> Result<PathBuf, String> {
+    if path.is_file() {
+        return absolute(path);
+    }
+    Err(format!(
+        "FERUX_OVMF is set to {}, but that file does not exist",
+        path.display()
+    ))
+}
+
+/// Returns the program to start for the value of `FERUX_QEMU`. A path becomes
+/// absolute. A plain name stays as it is, so the system searches the `PATH`.
+fn qemu_program(program: PathBuf) -> Result<PathBuf, String> {
+    if program.components().count() > 1 {
+        absolute(&program)
+    } else {
+        Ok(program)
+    }
+}
+
+/// Makes a path that the user gave absolute. It is relative to the current
+/// folder, but QEMU runs in the target directory.
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    path::absolute(path).map_err(|e| format!("could not find {}: {e}", path.display()))
 }
 
 /// Escapes a path for a QEMU `-drive` option value, where a comma separates
@@ -214,6 +234,26 @@ mod tests {
             "gdb -ex \"target remote localhost:1234\" -ex \"symbol-file \
              target/x86_64-unknown-none/debug/kernel -o 0xffffffff80000000\""
         );
+    }
+
+    #[test]
+    fn a_relative_firmware_path_becomes_absolute() {
+        // Cargo runs the tests in the folder of the package.
+        let path = chosen_firmware(Path::new("Cargo.toml")).unwrap();
+        assert!(path.is_absolute());
+        assert!(path.is_file());
+        assert!(chosen_firmware(Path::new("no-such-file.fd")).is_err());
+    }
+
+    #[test]
+    fn a_relative_qemu_path_becomes_absolute() {
+        for relative in ["tools/qemu-system-x86_64", "./qemu-system-x86_64"] {
+            let program = qemu_program(PathBuf::from(relative)).unwrap();
+            assert!(program.is_absolute());
+            assert!(program.ends_with("qemu-system-x86_64"));
+        }
+        let name = PathBuf::from("qemu-system-x86_64");
+        assert_eq!(qemu_program(name.clone()).unwrap(), name);
     }
 
     #[test]

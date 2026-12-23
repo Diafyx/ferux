@@ -22,7 +22,7 @@ cargo xtask build
 
 It does three things:
 
-1. It builds the kernel for `x86_64-unknown-none`. The kernel is written to `target/x86_64-unknown-none/debug/kernel`.
+1. It builds the kernel for `x86_64-unknown-none`. The kernel is written to `target/x86_64-unknown-none/debug/kernel`. The build stops with an error if the file has a [boot request](boot.md#limine-requests) that is not from `ferux-core`.
 2. It downloads the [Limine](https://github.com/limine-bootloader/limine) bootloader, an exact release set in `xtask/src/limine.rs`, and checks the SHA-256 checksum of the download and of each file it takes from it. A file with a wrong checksum is deleted, and the build stops with an error. The checked files are cached in `target/limine/`, so later builds need no network.
 3. It lays out the boot directory, which QEMU uses as a FAT drive:
 

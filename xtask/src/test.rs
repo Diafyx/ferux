@@ -111,7 +111,13 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Keyboard: PS/2, US layout",
         "[INFO ] Nothing more to do yet. Waiting for interrupts.",
     ],
-    forbidden: &["[ERROR]", "[WARN ]", "KERNEL PANIC"],
+    // Without its setup, the frame allocator has no free memory.
+    forbidden: &[
+        "[ERROR]",
+        "[WARN ]",
+        "KERNEL PANIC",
+        "Frame allocator: 0 MiB",
+    ],
 };
 
 /// What a test kernel must print when a CPU exception stops it: the first

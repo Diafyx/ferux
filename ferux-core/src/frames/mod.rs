@@ -26,7 +26,7 @@ use bitmap::Bitmap;
 pub const FRAME_SIZE: usize = 4096;
 
 /// Frames below this physical address, 1 MiB, are never handed out. Other
-/// CPU cores start in 16-bit mode, which can only reach memory down there.
+/// CPU cores start in 16-bit mode, at an address below 1 MiB.
 const LOWEST_ADDRESS: u64 = 1024 * 1024;
 
 /// Why the frame allocator could not be set up.
@@ -69,8 +69,9 @@ pub fn init() -> Result<(), InitError> {
     let direct_map = ptr::with_exposed_provenance_mut(hhdm as usize);
     // SAFETY: Limine maps all usable memory in its direct map, readable and
     // writable, from a page-aligned offset on, and Ferux never removes that
-    // mapping. Usable memory holds no data, and Ferux uses it only through
-    // this allocator.
+    // mapping. Usable memory holds no data that is still needed, and Ferux
+    // uses it only through this allocator. It is RAM that existed before the
+    // kernel started, so every byte has a value.
     unsafe { ALLOCATOR.init(regions, direct_map) }
 }
 
@@ -211,6 +212,31 @@ impl FrameAllocator {
 ///
 /// Dropping the value gives the frames back to the allocator. Passing it to
 /// [`core::mem::forget`] keeps them in use for the rest of the run.
+///
+/// The contents can be used only while the value exists:
+///
+/// ```no_run
+/// let frame = ferux_core::frames::allocate().unwrap();
+/// let bytes = frame.bytes();
+/// assert_eq!(bytes[0], 0);
+/// drop(frame);
+/// ```
+///
+/// Using them after the frames were given back does not compile:
+///
+/// ```compile_fail
+/// let frame = ferux_core::frames::allocate().unwrap();
+/// let bytes = frame.bytes();
+/// drop(frame);
+/// assert_eq!(bytes[0], 0);
+/// ```
+///
+/// A second owner of the same frames does not compile either:
+///
+/// ```compile_fail
+/// let frame = ferux_core::frames::allocate().unwrap();
+/// let second = frame.clone();
+/// ```
 #[must_use = "dropping the frames gives them back at once"]
 pub struct Frames<'a> {
     allocator: &'a FrameAllocator,
@@ -399,7 +425,12 @@ mod tests {
     fn overlaps_with_usable_memory_are_refused() {
         let reserved = |base, length| region(base, length, MemoryKind::Reserved);
         let free = usable(MIB, MIB);
-        let check = |other| layout(&[free, other]).map(|_| ());
+        // Limine sorts the map by address, so the other region can come first.
+        let check = |other| {
+            let result = layout(&[free, other]).map(|_| ());
+            assert_eq!(layout(&[other, free]).map(|_| ()), result);
+            result
+        };
         let refused = Err(InitError::OverlappingRegions);
         assert_eq!(check(reserved(2 * MIB - 1, 1)), refused);
         assert_eq!(check(reserved(0, MIB + 1)), refused);
@@ -407,6 +438,9 @@ mod tests {
         assert_eq!(check(usable(MIB, MIB)), refused);
         assert_eq!(check(reserved(2 * MIB, MIB)), Ok(()), "right after");
         assert_eq!(check(reserved(0, MIB)), Ok(()), "right before");
+        assert_eq!(check(reserved(MIB + SIZE, 0)), Ok(()), "empty");
+        let last_frame = u64::MAX - SIZE + 1;
+        assert_eq!(check(reserved(last_frame, SIZE)), Ok(()), "ends at 2^64");
         // Regions that are not usable may overlap each other.
         let map = [free, reserved(4 * MIB, MIB), reserved(4 * MIB, 2 * MIB)];
         assert!(layout(&map).is_ok());
@@ -581,6 +615,12 @@ mod tests {
     #[should_panic(expected = "at least one frame")]
     fn a_request_for_no_frames_panics() {
         let _ = FrameAllocator::new().allocate(0, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "the alignment must be at least one frame")]
+    fn an_alignment_of_no_frames_panics() {
+        let _ = FrameAllocator::new().allocate(1, 0);
     }
 
     #[test]

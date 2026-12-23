@@ -23,7 +23,7 @@ Limine guarantees that a usable region overlaps no other region. Ferux checks th
 | `frames::allocate_contiguous(count, align)` | `count` frames in a row. The number of the first frame is a multiple of `align`, so 512 gives an address that is a multiple of 2 MiB. |
 | `frames::counts()` | How many frames are free and used |
 
-Both allocation functions return a `Frames` value, or the error `OutOfFrames` if there are not enough free frames. Running out of memory is not a panic: the caller decides what to do.
+Both allocation functions return a `Frames` value, or the error `OutOfFrames` if there are not enough free frames. Running out of memory is not a panic: the caller decides what to do. A `count` or an `align` of 0 is a mistake in the caller, so it panics.
 
 A `Frames` value is the only way to reach its memory. `bytes()` and `bytes_mut()` give access to it, and `physical_address()` returns where it is. It has these rules:
 

@@ -88,6 +88,14 @@ Ferux's IDT has an entry for each of the 256 vectors. Every entry is an *interru
 
 `ferux_core::cpu::idt::init` builds the IDT and loads it with `lidt`. The kernel calls it once, right after `gdt::init`, and logs `IDT loaded`. It returns an error if the GDT is not loaded yet, because the entries use its code segment and IST stacks, or if the IDT is loaded already.
 
+## Machine checks
+
+A *machine check* means that the CPU found a hardware error, for example in memory or on a bus. The CPU raises the exception only if the MCE bit in its control register CR4 is set. With the bit clear, it enters its *shutdown state* instead: it stops running instructions, and many computers then reset. Nothing is reported. The Limine boot protocol starts the kernel with the bit clear. So `idt::init` sets it right after `lidt`, if the CPU has the exception. From then on, a machine check on this CPU core normally ends in a report like any other fatal exception. If one arrives while another panic report is running, the CPU core halts at once, and the first report may be cut off. If the firmware left the CPU's flag for a machine check in progress set, the CPU still shuts down. RIP in this report is not always the instruction that caused the error.
+
+The bit exists once for each core. Many CPUs send a machine check to several cores at once. Ferux runs on one core and does not set the bit on the others. If it is clear on one of them, the computer can still reset, also before the report is complete.
+
+The CPU keeps the details of a hardware error in *machine check banks*. Each bank also has bits that choose which errors raise the exception. AMD CPUs turn these bits off at a reset, and on Intel CPUs their value after a reset is undefined, so software must set them. Ferux does not read or set up the banks yet. So the report does not say which hardware failed, and which errors raise the exception depends on how the firmware left the banks.
+
 ## Entry stubs
 
 For some exceptions the CPU pushes an *error code* on the stack, with details about the fault. For others it pushes nothing. So each vector has a small entry stub, written as a naked function, which is a function without any code added by the compiler:
@@ -120,7 +128,7 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
   RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999
   R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc
   R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff
-  at ferux-core/src/cpu/idt.rs:414:5
+  at ferux-core/src/cpu/idt.rs:416:5
 ```
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
@@ -148,6 +156,8 @@ The exception test kernels use functions from `ferux_core::cpu::trigger`, which 
 | `invalid_opcode` | Invalid opcode, from `ud2` | As for `divide_error`. |
 | `general_protection_fault` | General protection fault, from a read at a non-canonical address | As for `divide_error`, with error code 0. |
 | `page_fault` | Page fault, from a read at the unmapped address `0xffffffffffffffff` | As for `divide_error`, with error code 0 and CR2 set to the address. |
+
+The `machine_check` test kernel loads the registers in the same way, sets the stack pointer to an address without memory, and sleeps. The test runner then raises a machine check with the `mce` command of the QEMU monitor. The report must show the values of RAX, RBX and RCX and the broken stack pointer. This proves that the exception is turned on, and that its handler runs on its own IST stack: on the broken stack, the CPU could not even save its state.
 
 Two more test kernels overflow the kernel stack with plain Rust code, without `trigger`. Both unmap the guard page first, and both must end with a double fault report that has the `kernel stack overflow` line and CR2:
 

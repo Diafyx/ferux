@@ -208,6 +208,21 @@ pub fn general_protection_fault() -> ! {
     unsafe { asm_with_patterns!([], ["cmp byte ptr [rsi], 0", "ud2"], options(noreturn)) }
 }
 
+/// Sleeps for good with a stack pointer that points to no memory: RSP holds
+/// the pattern of RBP. An exception that arrives from outside, such as a
+/// machine check, can only be reported if its handler runs on its own stack.
+///
+/// Call it with interrupts off. Normal interrupts have no stack of their own.
+pub fn sleep_without_a_stack() -> ! {
+    // SAFETY: The block never uses the stack, never returns, and accesses no
+    // memory, so it may change every register, also RSP. If an exception
+    // arrives, its handler either has its own stack, or the CPU cannot save
+    // the state at the address in RSP, which is not canonical, and raises a
+    // double fault, whose handler has its own stack. Both report the
+    // exception and halt the CPU core.
+    unsafe { asm_with_patterns!([], ["mov rsp, rbp", "2: hlt", "jmp 2b"], options(noreturn)) }
+}
+
 /// Reads the byte at `address`, which must not be mapped, so the CPU raises
 /// a page fault with `address` in CR2. The registers do not get patterns.
 pub fn read_unmapped(address: u64) -> ! {

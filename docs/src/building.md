@@ -91,7 +91,7 @@ cargo xtask run -- -display none
 cargo xtask run --gdb
 ```
 
-QEMU stops before the first instruction and waits for GDB on `localhost:1234`. The command prints how to connect GDB with the kernel's symbols.
+QEMU stops before the first instruction and waits for GDB on `localhost:1234`. The command prints how to connect GDB with the kernel's symbols. The addresses in the kernel file start at 0, but Limine loads the kernel at `0xffffffff80000000`. The printed command gives GDB this offset. Without it, breakpoints are set at the wrong addresses.
 
 ### Settings
 

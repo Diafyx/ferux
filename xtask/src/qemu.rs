@@ -24,6 +24,10 @@ const FIRMWARE_PATHS: &[&str] = &[
     r"C:\Program Files\qemu\share\edk2-x86_64-code.fd",
 ];
 
+/// The address where Limine loads the kernel. The addresses in the kernel file
+/// start at 0, so GDB needs this as the offset of the symbols.
+const KERNEL_BASE: u64 = 0xffff_ffff_8000_0000;
+
 /// The options of `cargo xtask run`.
 pub struct RunOptions {
     /// Wait for GDB before the CPU starts.
@@ -60,14 +64,7 @@ pub fn run(layout: &Layout, options: &RunOptions) -> Result<ExitCode, String> {
     if options.gdb {
         command.args(["-s", "-S"]);
         println!("QEMU waits for GDB on localhost:1234. Connect from the repository root with:");
-        println!(
-            "  gdb {} -ex \"target remote localhost:1234\"",
-            Path::new("target")
-                .join(crate::KERNEL_TARGET)
-                .join("debug")
-                .join("kernel")
-                .display()
-        );
+        println!("  {}", gdb_command());
     }
     command.args(&options.qemu_args);
 
@@ -78,6 +75,17 @@ pub fn run(layout: &Layout, options: &RunOptions) -> Result<ExitCode, String> {
         Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         None => ExitCode::FAILURE,
     })
+}
+
+/// The command that connects GDB to QEMU and loads the kernel's symbols. The
+/// path has forward slashes on every system, because GDB can read a
+/// backslash as an escape character.
+fn gdb_command() -> String {
+    format!(
+        "gdb -ex \"target remote localhost:1234\" \
+         -ex \"symbol-file target/{}/debug/kernel -o {KERNEL_BASE:#x}\"",
+        crate::KERNEL_TARGET
+    )
 }
 
 /// What QEMU boots from.
@@ -197,6 +205,15 @@ mod tests {
     #[test]
     fn parse_rejects_unknown_options() {
         assert!(RunOptions::parse(&args(&["--fast"])).is_err());
+    }
+
+    #[test]
+    fn gdb_gets_the_load_address() {
+        assert_eq!(
+            gdb_command(),
+            "gdb -ex \"target remote localhost:1234\" -ex \"symbol-file \
+             target/x86_64-unknown-none/debug/kernel -o 0xffffffff80000000\""
+        );
     }
 
     #[test]

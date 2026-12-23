@@ -5,6 +5,7 @@
 mod image;
 mod limine;
 mod qemu;
+mod requests;
 mod test;
 
 use std::env;
@@ -160,6 +161,7 @@ fn build(layout: &Layout) -> Result<(), String> {
     println!("Building the kernel");
     let mut command = cargo(layout, &["build", "--package", "kernel"]);
     run(&mut command, "cargo build")?;
+    requests::check(&layout.kernel())?;
 
     let boot = layout.boot();
     make_boot_dir(layout, &boot, &layout.kernel())?;

@@ -70,6 +70,11 @@ harness = false
 test = false
 
 [[test]]
+name = "foreign_request"
+harness = false
+test = false
+
+[[test]]
 name = "device_page"
 harness = false
 test = false

@@ -27,6 +27,13 @@ The kernel asks Limine for information with requests. A request is a structure w
 | Higher-half direct map | The virtual offset at which Limine maps physical memory, described in [Memory](memory.md#page-tables) |
 | Paging mode | No information. The request makes Limine start Ferux with 4-level paging, the only mode that Ferux supports. |
 
+Limine looks for the IDs in the whole kernel image and does not know which crate a request comes from. A `static` with the right numbers needs no `unsafe` code, but Limine writes a pointer into it, or even starts other CPU cores. Two things prevent this:
+
+- The requests of `ferux-core` are in one `static`, between the start and the end marker of the protocol. Limine ignores requests outside the markers.
+- Every `cargo xtask` command that builds the kernel also checks the kernel file. It fails if the file has another marker, or a request outside the markers. Limine stops at the first end marker, so a second set of markers in front of the right one would replace it. The check also fails if a relocation gives anything but an address in the kernel, because Limine relocates the kernel before it looks for the markers.
+
+A plain `cargo build` does not check the kernel file.
+
 If Limine does not support base revision 6, the responses may not have the layout that Ferux expects. The entry point then writes an error to the serial port and halts.
 
 The responses are in memory of the kind *bootloader reclaimable*. `ferux-core` gives safe access to them for the whole run, which is sound only as long as Ferux never reuses that memory. The [frame allocator](memory.md#the-frame-allocator) therefore never hands it out.

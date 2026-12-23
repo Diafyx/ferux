@@ -29,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::qemu::{self, Drive};
-use crate::{Layout, cargo, make_boot_dir};
+use crate::{Layout, cargo, make_boot_dir, requests};
 
 /// How long one test case may run. The boot takes a few seconds, so this
 /// leaves room for slow machines without hardware acceleration.
@@ -251,6 +251,12 @@ const CASES: &[Case] = &[
         ),
     },
     Case {
+        name: "foreign_request",
+        kernel: Kernel::Test("foreign_request"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
         name: "device_page",
         kernel: Kernel::Test("device_page"),
         setup: Setup::Plain,
@@ -387,6 +393,15 @@ pub fn run(layout: &Layout) -> Result<ExitCode, String> {
                 .cloned()
                 .ok_or_else(|| format!("Cargo did not report the test kernel `{name}`"))?,
         };
+        // Only `foreign_request` has a request of its own, so the check of the
+        // kernel file must refuse this kernel, and no other.
+        match requests::check(&kernel) {
+            Ok(()) if case.name == "foreign_request" => {
+                return Err("the check of the kernel file missed a foreign request".to_string());
+            }
+            Err(error) if case.name != "foreign_request" => return Err(error),
+            _ => {}
+        }
         let boot_dir = format!("test-boot/{}", case.name);
         make_boot_dir(layout, &layout.target.join(&boot_dir), &kernel)?;
         run_case(layout, case.setup, case.expect, &Drive::BootDir(&boot_dir))

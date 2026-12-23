@@ -22,48 +22,71 @@ const BASE_REVISION: u64 = 6;
 /// The first two values of every request ID.
 const COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
 
-/// The base revision tag. Limine sets the third value to 0 if it supports the
-/// requested revision, and the second value to the revision it used.
-#[used]
-static BASE_REVISION_TAG: BaseRevisionTag = BaseRevisionTag(UnsafeCell::new([
-    0xf956_2b2d_5c95_a6c8,
-    0x6a7b_3849_4453_6bdc,
-    BASE_REVISION,
-]));
+/// Limine ignores every request before this value in the kernel image.
+const START_MARKER: [u64; 4] = [
+    0xf6b8_f4b3_9de7_d1ae,
+    0xfab9_1a69_40fc_b9cf,
+    0x785c_6ed0_15d3_e316,
+    0x181e_920a_7852_b9d9,
+];
+
+/// Limine ignores every request after this value in the kernel image.
+const END_MARKER: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
+
+/// All requests to Limine, between the two markers.
+///
+/// Limine finds requests by their IDs, so without the markers, a `static` with
+/// the right numbers in any crate would be a request, and Limine would write a
+/// pointer into it. That needs no `unsafe` code. A second set of markers in
+/// front of this one would replace it, so the build tool also checks that the
+/// kernel file has no other markers (see `xtask/src/requests.rs`).
+///
+/// This is one `static`, because the linker may place separate ones in any
+/// order, with other data between them.
+#[repr(C, align(8))]
+struct Requests {
+    start: [u64; 4],
+    base_revision: BaseRevisionTag,
+    bootloader_info: Request<BootloaderInfoResponse>,
+    memory_map: Request<MemoryMapResponse>,
+    framebuffer: Request<FramebufferResponse>,
+    hhdm: Request<HhdmResponse>,
+    /// Asks for 4-level paging, the only mode that Ferux's page table code
+    /// supports, even on a CPU that has 5-level paging. Ferux does not read
+    /// the response. It checks the paging mode in the CPU instead.
+    paging_mode: Request<(), PagingModeFields>,
+    end: [u64; 2],
+}
 
 #[used]
-static BOOTLOADER_INFO_REQUEST: Request<BootloaderInfoResponse> =
-    Request::new([0xf550_38d8_e2a1_202f, 0x2794_26fc_f5f5_9740]);
-
-#[used]
-static MEMORY_MAP_REQUEST: Request<MemoryMapResponse> =
-    Request::new([0x67cf_3d9d_378a_806f, 0xe304_acdf_c50c_3c62]);
-
-#[used]
-static FRAMEBUFFER_REQUEST: Request<FramebufferResponse> =
-    Request::new([0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b]);
-
-#[used]
-static HHDM_REQUEST: Request<HhdmResponse> =
-    Request::new([0x48dc_f1cb_8ad2_b852, 0x6398_4e95_9a98_244b]);
-
-/// Asks for 4-level paging, the only mode that Ferux's page table code
-/// supports, even on a CPU that has 5-level paging. Ferux does not read the
-/// response. It checks the paging mode in the CPU instead.
-#[used]
-static PAGING_MODE_REQUEST: Request<(), PagingModeFields> = Request::with_fields(
-    [0x95c1_a0ed_ab09_44cb, 0xa4e5_cb38_42f7_488a],
-    1,
-    PagingModeFields {
-        mode: PAGING_MODE_4_LEVEL,
-        max_mode: PAGING_MODE_4_LEVEL,
-        min_mode: PAGING_MODE_4_LEVEL,
-    },
-);
+static REQUESTS: Requests = Requests {
+    start: START_MARKER,
+    base_revision: BaseRevisionTag(UnsafeCell::new([
+        0xf956_2b2d_5c95_a6c8,
+        0x6a7b_3849_4453_6bdc,
+        BASE_REVISION,
+    ])),
+    bootloader_info: Request::new([0xf550_38d8_e2a1_202f, 0x2794_26fc_f5f5_9740]),
+    memory_map: Request::new([0x67cf_3d9d_378a_806f, 0xe304_acdf_c50c_3c62]),
+    framebuffer: Request::new([0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b]),
+    hhdm: Request::new([0x48dc_f1cb_8ad2_b852, 0x6398_4e95_9a98_244b]),
+    paging_mode: Request::with_fields(
+        [0x95c1_a0ed_ab09_44cb, 0xa4e5_cb38_42f7_488a],
+        1,
+        PagingModeFields {
+            mode: PAGING_MODE_4_LEVEL,
+            max_mode: PAGING_MODE_4_LEVEL,
+            min_mode: PAGING_MODE_4_LEVEL,
+        },
+    ),
+    end: END_MARKER,
+};
 
 /// The paging mode value for 4-level paging on x86-64.
 const PAGING_MODE_4_LEVEL: u64 = 0;
 
+/// The base revision tag. Limine sets the third value to 0 if it supports the
+/// requested revision, and the second value to the revision it used.
 #[repr(C, align(8))]
 struct BaseRevisionTag(UnsafeCell<[u64; 3]>);
 
@@ -231,7 +254,7 @@ fn read_base_revision_tag() -> [u64; 3] {
     // SAFETY: The tag is a static, so the pointer is valid to read. Limine
     // wrote the tag before the kernel started, which the compiler cannot see,
     // so the read is volatile.
-    unsafe { ptr::read_volatile(BASE_REVISION_TAG.0.get()) }
+    unsafe { ptr::read_volatile(REQUESTS.base_revision.0.get()) }
 }
 
 /// The base revision that Limine used to load Ferux. Limine sets it in the
@@ -273,7 +296,7 @@ pub fn kernel_image() -> core::ops::Range<u64> {
 /// tables, the kernel, the framebuffer, ACPI memory and reserved memory that
 /// the memory map marks as mapped. It does not cover device registers.
 pub fn hhdm_offset() -> Option<u64> {
-    HHDM_REQUEST.response().map(|response| response.offset)
+    REQUESTS.hhdm.response().map(|response| response.offset)
 }
 
 /// The name and version of the bootloader.
@@ -284,7 +307,7 @@ pub struct BootloaderInfo {
 
 /// Returns the bootloader's name and version, if Limine provided them.
 pub fn bootloader_info() -> Option<BootloaderInfo> {
-    let response = BOOTLOADER_INFO_REQUEST.response()?;
+    let response = REQUESTS.bootloader_info.response()?;
     // SAFETY: The protocol specifies both pointers as non-null pointers to
     // 0-terminated strings in bootloader-reclaimable memory, which stays
     // valid and unchanged for the rest of the run (see `Request::response`).
@@ -312,7 +335,7 @@ pub fn take_framebuffer() -> Option<Framebuffer> {
     if FRAMEBUFFER_TAKEN.swap(true, Ordering::AcqRel) {
         return None;
     }
-    let response = FRAMEBUFFER_REQUEST.response()?;
+    let response = REQUESTS.framebuffer.response()?;
     if response.framebuffer_count == 0 {
         return None;
     }
@@ -422,7 +445,7 @@ pub struct MemoryRegion {
 /// Returns the physical memory map, sorted by start address, if Limine
 /// provided it.
 pub fn memory_map() -> Option<impl Iterator<Item = MemoryRegion> + Clone> {
-    let response = MEMORY_MAP_REQUEST.response()?;
+    let response = REQUESTS.memory_map.response()?;
     let count = usize::try_from(response.entry_count).ok()?;
     // SAFETY: The protocol specifies `entries` as a pointer to an array of
     // `entry_count` pointers, in bootloader-reclaimable memory that stays
@@ -456,11 +479,24 @@ mod tests {
 
     #[test]
     fn request_ids_start_with_the_common_magic() {
-        assert_eq!(MEMORY_MAP_REQUEST.id[..2], COMMON_MAGIC);
-        assert_eq!(BOOTLOADER_INFO_REQUEST.id[..2], COMMON_MAGIC);
-        assert_eq!(FRAMEBUFFER_REQUEST.id[..2], COMMON_MAGIC);
-        assert_eq!(HHDM_REQUEST.id[..2], COMMON_MAGIC);
-        assert_eq!(PAGING_MODE_REQUEST.id[..2], COMMON_MAGIC);
+        assert_eq!(REQUESTS.memory_map.id[..2], COMMON_MAGIC);
+        assert_eq!(REQUESTS.bootloader_info.id[..2], COMMON_MAGIC);
+        assert_eq!(REQUESTS.framebuffer.id[..2], COMMON_MAGIC);
+        assert_eq!(REQUESTS.hhdm.id[..2], COMMON_MAGIC);
+        assert_eq!(REQUESTS.paging_mode.id[..2], COMMON_MAGIC);
+    }
+
+    #[test]
+    fn requests_are_between_the_markers() {
+        assert_eq!(offset_of!(Requests, start), 0);
+        assert_eq!(
+            offset_of!(Requests, base_revision),
+            size_of_val(&START_MARKER)
+        );
+        assert_eq!(
+            offset_of!(Requests, end),
+            size_of::<Requests>() - size_of_val(&END_MARKER)
+        );
     }
 
     #[test]
@@ -468,8 +504,8 @@ mod tests {
         // id[4], revision, response, mode, max_mode, min_mode.
         assert_eq!(size_of::<Request<(), PagingModeFields>>(), 9 * 8);
         assert_eq!(offset_of!(Request<(), PagingModeFields>, fields), 6 * 8);
-        assert_eq!(PAGING_MODE_REQUEST.revision, 1);
-        let fields = &PAGING_MODE_REQUEST.fields;
+        assert_eq!(REQUESTS.paging_mode.revision, 1);
+        let fields = &REQUESTS.paging_mode.fields;
         assert_eq!([fields.mode, fields.max_mode, fields.min_mode], [0, 0, 0]);
         // A request without fields keeps the revision 0 layout.
         assert_eq!(size_of::<Request<HhdmResponse>>(), 6 * 8);

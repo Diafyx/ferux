@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{LIMINE_CONF, Layout, cargo, copy, io_error, limine, run};
+use crate::{LIMINE_CONF, Layout, cargo, copy, io_error, limine, requests, run};
 
 /// The image file, relative to the target directory.
 pub const IMAGE: &str = "image/ferux-x86_64.iso";
@@ -39,6 +39,7 @@ pub fn build(layout: &Layout) -> Result<PathBuf, String> {
     println!("Building the kernel (release)");
     let mut command = cargo(layout, &["build", "--package", "kernel", "--release"]);
     run(&mut command, "cargo build")?;
+    requests::check(&layout.release_kernel())?;
 
     let limine = limine::fetch(&layout.target)?;
     let root = layout.target.join(ROOT);

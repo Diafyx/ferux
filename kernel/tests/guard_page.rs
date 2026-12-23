@@ -1,8 +1,9 @@
 //! Test kernel: an unmapped guard page causes a page fault.
 //!
-//! Unmaps a guard page, checks that a second unmap is refused, then reads
-//! the page. The panic handler checks that the report is a page fault with
-//! the page's address in CR2, then reports the result to QEMU.
+//! Checks that the guard page is not among the constants, unmaps it, checks
+//! that a second unmap is refused, then reads the page. The panic handler
+//! checks that the report is a page fault with the page's address in CR2,
+//! then reports the result to QEMU.
 
 #![no_std]
 #![no_main]
@@ -31,9 +32,20 @@ fn main() -> ! {
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
 
     let address = GUARD.address();
+    // The linker puts constants below the code and variables above it. The
+    // compiler may put two constants in the same memory, but never a constant
+    // and a variable.
+    let code = main as *const () as u64;
+    info!("guard page: {address:#x}, code: {code:#x}");
+    if address < code {
+        error!("failed: the guard page is a variable");
+        qemu::exit(Outcome::Failure);
+    }
+    info!("ok: the guard page is a variable");
+
     let first = paging::unmap_guard_page(&GUARD);
     let second = paging::unmap_guard_page(&GUARD);
-    info!("guard page: {address:#x}, first: {first:?}, second: {second:?}");
+    info!("first: {first:?}, second: {second:?}");
 
     if first != Ok(()) || second != Err(Error::NotMapped) {
         error!("failed: unmap once, then refused");

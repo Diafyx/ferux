@@ -18,7 +18,6 @@
 //! Each edit walks the tables first and checks every entry on the way. If a
 //! check fails, it returns an [`Error`] and writes nothing.
 
-#[cfg(target_os = "none")]
 use core::cell::UnsafeCell;
 #[cfg(target_os = "none")]
 use core::ptr;
@@ -451,8 +450,37 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
 ///
 /// Declare it as a `static`. It is page-aligned and exactly one page large,
 /// so nothing else shares its page.
+///
+/// ```
+/// use ferux_core::paging::{GuardPage, PAGE_SIZE};
+///
+/// static GUARD: GuardPage = GuardPage::new();
+/// assert_eq!(GUARD.address() % PAGE_SIZE, 0);
+/// ```
+///
+/// The `UnsafeCell` makes it a variable. Without it, the compiler may give the
+/// page the same address as a constant with the same bytes, which other code
+/// may read. With it, a `'static` reference to a constant guard page, which
+/// [`GuardPage::address`] and `unmap_guard_page` need, does not compile:
+///
+/// ```compile_fail
+/// use ferux_core::paging::GuardPage;
+///
+/// const GUARD: &GuardPage = &GuardPage::new();
+/// ```
+///
+/// ```compile_fail
+/// use ferux_core::paging::GuardPage;
+///
+/// const GUARD: GuardPage = GuardPage::new();
+/// let page: &'static GuardPage = &GUARD;
+/// ```
 #[repr(C, align(4096))]
-pub struct GuardPage([u8; PAGE_SIZE as usize]);
+pub struct GuardPage(UnsafeCell<[u8; PAGE_SIZE as usize]>);
+
+// SAFETY: The contents are private, and no code reads or writes them. So
+// sharing a guard page between threads is sound.
+unsafe impl Sync for GuardPage {}
 
 const _: () = assert!(size_of::<GuardPage>() == PAGE_SIZE as usize);
 
@@ -460,7 +488,7 @@ impl GuardPage {
     /// A guard page, for a `static`.
     #[expect(clippy::new_without_default, reason = "only for statics")]
     pub const fn new() -> Self {
-        Self([0; PAGE_SIZE as usize])
+        Self(UnsafeCell::new([0; PAGE_SIZE as usize]))
     }
 
     /// The virtual address of the page.
@@ -483,8 +511,9 @@ pub fn unmap_guard_page(page: &'static GuardPage) -> Result<(), Error> {
     let (mut tables, root) = ActiveTables::get()?;
     let _edits = EDITS.lock();
     // SAFETY: The contents of a `GuardPage` are private, and no code reads
-    // or writes them. The page holds nothing else, because a `GuardPage` is
-    // page-aligned and one page large.
+    // or writes them. The page holds nothing else: a `GuardPage` is
+    // page-aligned and one page large, and its `UnsafeCell` keeps the
+    // compiler from placing it in the same memory as a constant.
     unsafe { unmap(&mut tables, root, address)? };
     cpu::flush_page(address);
     Ok(())

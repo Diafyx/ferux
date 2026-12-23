@@ -89,7 +89,7 @@ Devices such as the local APIC, the interrupt controller of each CPU core, have 
 
 A *guard page* is a page that is never used, so that any access to it is a bug. If it is not mapped, such an access causes a page fault instead of silently changing other data. A typical place for one is right below a stack, so that a stack overflow faults. The kernel stack has one (see [CPU setup](cpu.md#the-kernel-stack)).
 
-A `GuardPage` is declared as a `static`. It is page-aligned and exactly one page large, so nothing else shares its page, and its contents are private, so no code reads or writes them. That is why `ferux_core::paging::unmap_guard_page(&GUARD)` can be safe. It marks the page as not present and removes it from the TLB, the CPU's cache of translations, with `invlpg`.
+A `GuardPage` is declared as a `static`. It is page-aligned and exactly one page large, so nothing else shares its page, and its contents are private, so no code reads or writes them. It is a variable, not a constant, because its bytes are in an `UnsafeCell`. The compiler may give two constants with the same bytes the same address, but never a constant and a variable. A `'static` reference to a constant `GuardPage` does not compile, and the function takes only such a reference. That is why `ferux_core::paging::unmap_guard_page(&GUARD)` can be safe. It marks the page as not present and removes it from the TLB, the CPU's cache of translations, with `invlpg`.
 
 `unmap_guard_page` refuses, and writes nothing, if the page is not in the kernel image, is already unmapped, or is mapped as part of a larger page, or if 5-level paging is on or Limine gave no direct map.
 
@@ -101,10 +101,10 @@ Both edits walk the tables from the top-level table down. Every entry on the way
 
 The unit tests of the frame allocator use ordinary memory in place of physical memory. They cover memory maps that QEMU does not have: gaps, regions that are not aligned, very small regions, overlaps, and no usable memory. One test compares the bitmap with a simple list over 20,000 requests, and another allocates and frees from four threads. They also run [under Miri](testing.md#unit-tests-under-miri).
 
-For the page tables, unit tests run the walk on fake page tables in a map, so they also cover cases that QEMU cannot show, such as a large page on the way. They check the entry encoding, the PAT check, the memory map check, and that every refused edit writes nothing.
+For the page tables, unit tests run the walk on fake page tables in a map, so they also cover cases that QEMU cannot show, such as a large page on the way. They check the entry encoding, the PAT check, the memory map check, and that every refused edit writes nothing. Doc tests check that a `static` guard page compiles and that a `'static` reference to a constant one does not.
 
 | Test kernel | Checks |
 |---|---|
 | `frames` | Every frame is allocated and written to, keeps its own contents, and is freed, twice. Each one is usable memory filled with zeros, and the counts match the memory map. 512 frames in a row are aligned to 2 MiB. Allocating before `init`, a second `init` and a request that is too large are refused. |
 | `device_page` | An address that is not page-aligned and a usable memory page are refused. The local APIC page is mapped after the kernel image, the next one in the next slot, and the version register reads as an integrated local APIC. |
-| `guard_page` | A guard page is unmapped once, and a second unmap is refused. A read of the page then gives a page fault report with the page's address in CR2. |
+| `guard_page` | The guard page is not among the constants. It is unmapped once, and a second unmap is refused. A read of the page then gives a page fault report with the page's address in CR2. |

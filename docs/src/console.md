@@ -16,7 +16,7 @@ The kernel asks for it with the framebuffer request in `ferux-core/src/boot.rs`.
 | Bits per pixel | The size of one pixel |
 | Memory model and masks | Where the red, green and blue bits are in a pixel |
 
-`boot::take_framebuffer` checks these values and hands out the first framebuffer as a byte slice and its format. It hands it out only once, so its owner is the only code that can reach the pixel memory. This makes it sound to give out a mutable slice, and all drawing after that is safe code.
+`boot::take_framebuffer` checks these values and hands out the first framebuffer as a byte slice and its format. It hands it out only once, so its owner is the only code that can reach the pixel memory. This makes it sound to give out a mutable slice. The console turns the slice into a `framebuffer::Pixels`, which changes the pixels through shared references, with atomic access to each byte. All of the console is safe code. A [panic report](panics.md#exceptions-in-the-middle-of-a-change) needs that.
 
 Ferux draws on framebuffers with the RGB memory model, 8 to 32 bits per pixel in whole bytes, and channels of 1 to 8 bits. If the framebuffer has another format, or there is none, the log goes to the serial port only.
 

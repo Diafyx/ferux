@@ -202,6 +202,23 @@ const CASES: &[Case] = &[
                 "KERNEL PANIC: panic while the console lock is held\n",
                 "  at ",
                 "panic_console_lock.rs:",
+                // Sent after the report on the screen.
+                "the report is finished\n",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "panic_message_guard",
+        kernel: Kernel::Test("panic_message_guard"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "KERNEL PANIC: value 2, interrupts on: false\n",
+                "  at ",
+                "panic_message_guard.rs:",
+                // On the serial port and on the screen.
+                "the message was shown 2 times\n",
             ],
             forbidden: &[],
         },

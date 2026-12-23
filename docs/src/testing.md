@@ -48,7 +48,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, frame allocator, timer, interrupts, keyboard and last lines, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, frame allocator, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
@@ -74,7 +74,9 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 The cases for the Ferux kernel boot the debug build from the boot directory, the same file that `cargo xtask run` boots. Cargo builds the kernel a second time together with the test kernels, with the features that only they need. The runner does not boot that file. The release image is checked like the `boot` case, see below.
 
-A case that checks the serial output also fails if QEMU exits by itself. These kernels halt or wait at the end, so QEMU keeps running until the runner stops it. If the CPU resets, for example because of a triple fault, QEMU exits without any message on the serial port. The runner waits half a second after the last expected line, so it also notices a reset shortly after it.
+A case that checks the serial output looks for its expected texts in a fixed order: each one must come after the end of the one before it.
+
+Such a case also fails if QEMU exits by itself. These kernels halt or wait at the end, so QEMU keeps running until the runner stops it. If the CPU resets, for example because of a triple fault, QEMU exits without any message on the serial port. The runner waits half a second after the last expected line, so it also notices a reset shortly after it.
 
 Each test case may run for 120 seconds. When it fails, the runner prints the reason and the last lines of the serial output, and `cargo xtask test` exits with an error.
 

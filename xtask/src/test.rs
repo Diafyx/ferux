@@ -6,7 +6,8 @@
 //!
 //! - [`Expect::Output`]: the serial output contains every expected text and
 //!   none of the forbidden ones. These kernels halt or wait for interrupts at
-//!   the end, so the runner stops QEMU once the expected texts are there.
+//!   the end, so the runner stops QEMU once the expected texts are there. If
+//!   QEMU exits by itself, for example because the CPU reset, the case fails.
 //! - [`Expect::Exit`]: QEMU exits with the expected status. Test kernels end
 //!   QEMU through the `isa-debug-exit` device.
 //!
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,7 +64,7 @@ enum Kernel {
 #[derive(Clone, Copy, Debug)]
 enum Expect {
     /// The serial output contains every text of `texts` and none of
-    /// `forbidden`.
+    /// `forbidden`, and QEMU does not exit by itself.
     Output {
         texts: &'static [&'static str],
         forbidden: &'static [&'static str],
@@ -372,8 +373,7 @@ pub fn run(layout: &Layout) -> Result<ExitCode, String> {
     let tests = build_test_kernels(layout)?;
     println!();
     println!("Running {} test cases in QEMU", CASES.len());
-    let mut failed = Vec::new();
-    for case in CASES {
+    run_cases(CASES, |case| {
         let kernel = match case.kernel {
             Kernel::Main => layout.kernel(),
             Kernel::Test(name) => tests
@@ -383,21 +383,33 @@ pub fn run(layout: &Layout) -> Result<ExitCode, String> {
         };
         let boot_dir = format!("test-boot/{}", case.name);
         make_boot_dir(layout, &layout.target.join(&boot_dir), &kernel)?;
+        run_case(layout, case.setup, case.expect, &Drive::BootDir(&boot_dir))
+    })
+}
+
+/// Runs each case of `cases` with `run_one` and prints the results. Returns a
+/// failure if at least one case failed.
+fn run_cases(
+    cases: &[Case],
+    run_one: impl Fn(&Case) -> Result<Run, String>,
+) -> Result<ExitCode, String> {
+    let mut failed = Vec::new();
+    for case in cases {
         let started = Instant::now();
-        let run = run_case(layout, case.setup, case.expect, &Drive::BootDir(&boot_dir))?;
+        let run = run_one(case)?;
         if !report(case.name, case.expect, &run, started) {
             failed.push(case.name);
         }
     }
     println!();
     if failed.is_empty() {
-        println!("All {} test cases passed.", CASES.len());
+        println!("All {} test cases passed.", cases.len());
         Ok(ExitCode::SUCCESS)
     } else {
         println!(
             "{} of {} test cases failed: {}",
             failed.len(),
-            CASES.len(),
+            cases.len(),
             failed.join(", ")
         );
         Ok(ExitCode::FAILURE)
@@ -512,14 +524,16 @@ struct Run {
     serial: String,
     /// QEMU's own messages.
     stderr: String,
-    /// QEMU's exit status, if QEMU exited by itself.
+    /// Whether QEMU exited by itself.
+    exited: bool,
+    /// QEMU's exit status, if QEMU exited by itself. On Unix, there is none
+    /// if a signal ended QEMU.
     status: Option<i32>,
     /// Whether the runner stopped QEMU because the time ran out.
     timed_out: bool,
 }
 
-/// Boots `drive` in QEMU and collects what happened. Stops QEMU early once
-/// the output that `expect` asks for is there.
+/// Boots `drive` in QEMU and collects what happened.
 fn run_case(
     layout: &Layout,
     setup: Setup,
@@ -527,11 +541,7 @@ fn run_case(
     drive: &Drive<'_>,
 ) -> Result<Run, String> {
     let (mut command, _) = qemu::command(layout, drive)?;
-    command
-        .args(QEMU_TEST_ARGS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(QEMU_TEST_ARGS);
     let mut keyboard = None;
     match setup {
         Setup::Plain => {}
@@ -544,9 +554,23 @@ fn run_case(
             keyboard = Some((monitor, after, keys));
         }
     }
+    watch(&mut command, keyboard, expect)
+}
+
+/// Starts QEMU with `command` and collects what happens. Presses the keys of
+/// `keyboard` once its text is there. Stops QEMU early once the output that
+/// `expect` asks for is there.
+fn watch(
+    command: &mut Command,
+    mut keyboard: Option<(Monitor, &'static str, &'static [&'static str])>,
+    expect: Expect,
+) -> Result<Run, String> {
     let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| qemu::start_error(&command, &e))?;
+        .map_err(|e| qemu::start_error(command, &e))?;
 
     let (sender, receiver) = mpsc::channel();
     let mut stdout = child.stdout.take().expect("stdout is piped");
@@ -586,12 +610,16 @@ fn run_case(
         {
             // The kernel halts or waits after its last line. Give it a moment
             // to write anything forbidden, such as the report of a fatal
-            // interrupt, then stop QEMU.
+            // interrupt, then stop QEMU. If the CPU reset instead, QEMU has
+            // exited by itself, which the check below records.
             thread::sleep(Duration::from_millis(500));
-            stop(&mut child)?;
-            break;
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                stop(&mut child)?;
+                break;
+            }
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            run.exited = true;
             run.status = status.code();
             break;
         }
@@ -671,11 +699,13 @@ fn stop(child: &mut Child) -> Result<(), String> {
 fn judge(expect: Expect, run: &Run) -> Result<(), String> {
     let ending = if run.timed_out {
         format!("stopped after {} s", TIMEOUT.as_secs())
-    } else {
+    } else if run.exited {
         match run.status {
             Some(status) => format!("QEMU exited with status {status}"),
-            None => "QEMU was stopped".to_string(),
+            None => "QEMU exited without a status".to_string(),
         }
+    } else {
+        "QEMU was stopped".to_string()
     };
     match expect {
         Expect::Output { texts, forbidden } => {
@@ -684,6 +714,9 @@ fn judge(expect: Expect, run: &Run) -> Result<(), String> {
             }
             if let Some(text) = forbidden.iter().find(|t| run.serial.contains(*t)) {
                 return Err(format!("unexpected `{text}` on serial"));
+            }
+            if run.exited {
+                return Err(format!("{ending}, but the kernel must keep running"));
             }
             Ok(())
         }
@@ -738,6 +771,7 @@ mod tests {
     fn run(serial: &str, status: Option<i32>) -> Run {
         Run {
             serial: serial.to_string(),
+            exited: status.is_some(),
             status,
             ..Run::default()
         }
@@ -767,11 +801,60 @@ mod tests {
     }
 
     #[test]
+    fn output_fails_when_qemu_exited() {
+        let expect = output(&["Halting"], &[]);
+        let error = judge(expect, &run("Halting\n", Some(0))).unwrap_err();
+        assert!(error.contains("exited with status 0"));
+        let signal = Run {
+            exited: true,
+            ..run("Halting\n", None)
+        };
+        assert!(judge(expect, &signal).is_err());
+    }
+
+    /// Runs this test program with `--list` in place of QEMU. It prints the
+    /// name of every test and exits, like QEMU when the CPU resets after the
+    /// last expected line.
+    #[test]
+    fn watch_sees_that_the_program_exited() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.arg("--list");
+        let expect = output(&["watch_sees_that_the_program_exited"], &[]);
+        let run = watch(&mut command, None, expect).unwrap();
+        assert!(run.exited && !run.timed_out);
+        assert_eq!(run.status, Some(0));
+        // The summary comes after the expected text and is not lost.
+        assert!(run.serial.contains(" benchmarks"), "{}", run.serial);
+        assert!(judge(expect, &run).is_err());
+    }
+
+    #[test]
     fn exit_must_match_the_expected_status() {
         assert!(judge(Expect::Exit(EXIT_SUCCESS), &run("", Some(33))).is_ok());
         assert!(judge(Expect::Exit(EXIT_SUCCESS), &run("", Some(35))).is_err());
         assert!(judge(Expect::Exit(EXIT_FAILURE), &run("", Some(35))).is_ok());
         assert!(judge(Expect::Exit(EXIT_SUCCESS), &run("", None)).is_err());
+    }
+
+    #[test]
+    fn one_failed_case_fails_the_whole_run() {
+        let cases = ["first", "second", "third"].map(|name| Case {
+            name,
+            kernel: Kernel::Main,
+            setup: Setup::Plain,
+            expect: Expect::Exit(EXIT_SUCCESS),
+        });
+        let run_with = |failing: &str| {
+            run_cases(&cases, |case| {
+                let fails = case.name == failing;
+                let status = if fails { EXIT_FAILURE } else { EXIT_SUCCESS };
+                Ok(run("", Some(status)))
+            })
+        };
+        assert_eq!(run_with("none"), Ok(ExitCode::SUCCESS));
+        for case in &cases {
+            assert_eq!(run_with(case.name), Ok(ExitCode::FAILURE));
+        }
     }
 
     #[test]

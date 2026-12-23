@@ -74,6 +74,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 The `boot` case boots the debug build of the kernel. The release image is checked the same way, see below.
 
+A case that checks the serial output also fails if QEMU exits by itself. These kernels halt or wait at the end, so QEMU keeps running until the runner stops it. If the CPU resets, for example because of a triple fault, QEMU exits without any message on the serial port. The runner waits half a second after the last expected line, so it also notices a reset shortly after it.
+
 Each test case may run for 120 seconds. When it fails, the runner prints the reason and the last lines of the serial output, and `cargo xtask test` exits with an error.
 
 ### Pressing keys

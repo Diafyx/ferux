@@ -24,11 +24,39 @@ A fatal CPU exception, such as a page fault, also ends in a panic. Its message h
 
 The serial port and the console each have a lock, so lines from different callers do not mix. A panic can happen while one of these locks is held, for example inside the log code. Waiting for that lock would hang forever, and no report would appear.
 
-So the panic handler takes over the locks. `ferux_core::panic::report_and_halt` runs the report and makes this sound:
+So the report uses the serial port and the console without taking their locks. The code that holds a lock never runs again, but it still has references to the locked value. The panic message can have one too, because it is formatted only while the report runs: `panic!("{x}")` keeps a reference to `x`, and `x` can even own a lock guard. In Rust, a value that is reached through one `&mut` reference must not be used through any other. If the report made its own `&mut` reference, that would be undefined behavior.
 
-- It disables interrupts, so nothing else runs on this CPU core. Releasing a taken-over lock does not turn them back on (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
-- It never returns. The code that panicked, and the lock it held, never runs again.
-- The report is a plain function, not a closure, so it cannot carry a lock guard in from outside.
-- While the report runs, a normal `lock()` halts instead of taking a lock. The report takes locks with `SpinLock::lock_in_panic`, which needs a `PanicToken`. Only `report_and_halt` creates one, and the guard borrows it, so there is at most one taken-over guard at a time.
+The two locks are therefore of the type `ferux_core::sync::PanicLock`, which never gives out a `&mut` reference:
 
-The value behind a taken-over lock may be in the middle of a change. If the report itself panics, for example because the console was left in a bad state, the second panic halts at once without a report. The report is written to the serial port first, so it most likely gets out there even if the screen fails.
+- `lock()` works like the lock of a `SpinLock`, but the guard gives only a shared `&` reference. Any number of those may exist at the same time.
+- `get_in_panic()` returns a shared reference whether the lock is held or not. It needs a `PanicToken`, which only `ferux_core::panic::report_and_halt` creates.
+
+A `SpinLock` does give out `&mut` references, so a report cannot use its value. While the report runs, taking any lock halts the CPU core.
+
+`report_and_halt` disables interrupts for good, so nothing else runs on this CPU core and no other output gets into the report. Even if the message drops a lock guard, interrupts stay off (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
+
+## Exceptions in the middle of a change
+
+A CPU exception can stop the code between any two instructions, also in the middle of a change to a locked value. Turning interrupts off does not prevent that. The report then uses the value while the change is half done. If the value were a string reference that is stored as an address and a length, the report could find the new address with the old length and read memory outside the string.
+
+Rust treats the report in this case like a second thread: if it uses memory that the stopped code was changing, and one of the two accesses is not atomic, that is a data race, which is undefined behavior. This is true even for a single number.
+
+So the value of a `PanicLock` must be `Sync`, the Rust trait for values that several threads can use at the same time. The compiler checks this. A `Cell` is not `Sync`, so it does not compile in a `PanicLock`. The outputs of the report use these types instead:
+
+| Value | Type |
+|---|---|
+| The cursor and the text color of the console, and whether the serial port works | Atomic numbers and an atomic flag |
+| The pixels | `framebuffer::Pixels`. Every access is atomic for each byte. |
+| The console, which only exists once the screen is set up | `sync::SetOnce`. It has no value until it is completely written. |
+
+Values that belong together may still not match, for example the row and the column of the cursor. That is safe, and the report can deal with it: a wrong cursor only puts the text in the wrong place. If the report itself panics, the second panic halts at once without a report. The report is written to the serial port first, so it most likely gets out there even if the screen fails.
+
+## Testing
+
+| Test kernel | Checks |
+|---|---|
+| `panic` | A panic prints its message and location. |
+| `panic_serial_lock`, `panic_console_lock` | A panic while the serial or the console lock is held still prints the report. The second one also checks that the report on the screen finishes. |
+| `panic_message_guard` | The panic message owns the guard of a lock whose value the report changes. The message shows the new value, and interrupts stay off when it drops the guard. |
+
+Unit tests use the value of a `PanicLock` during a report while the code that panicked still has a reference to it, write to the console while another write is not finished, and change the pixels from two threads at once. They also run [under Miri](testing.md#unit-tests-under-miri), which stops with an error if two references or two threads break the rules above. The examples in the code documentation of `PanicLock` check that a `Cell` and a change through a `&mut` reference do not compile.

@@ -9,7 +9,7 @@ The source is one Cargo workspace with three crates:
 | Crate | Kind | Purpose |
 |---|---|---|
 | `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, writes its log to the serial port and the screen, starts the timer, and logs key presses. The library holds the console, its font, the log and the keyboard layout, so their unit tests run on the host. |
-| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the kernel stack, the Limine requests, the GDT, TSS and IDT, the CPU exception handlers, the PIC, local APIC and timer setup, the PS/2 keyboard driver, the frame allocator, the page table edits, framebuffer access, port I/O, the serial driver, a spin lock that turns interrupts off while it is held, and the support for panic reports. |
+| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the kernel stack, the Limine requests, the GDT, TSS and IDT, the CPU exception handlers, the PIC, local APIC and timer setup, the PS/2 keyboard driver, the frame allocator, the page table edits, framebuffer access, port I/O, the serial driver, the spin locks, which turn interrupts off while they are held, and the support for panic reports. |
 | `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files and the [release image](releases.md), runs Ferux in QEMU, and runs the [tests in QEMU](testing.md). |
 
 `x86_64-unknown-none` is a built-in Rust target for 64-bit x86 code that runs without an operating system underneath. Code for this target has no standard library. It uses `core`, the part of the Rust library that needs no operating system.
@@ -76,4 +76,4 @@ The guards are counted, so locks can be released in any order. Interrupts stay o
 
 A lock guard must be dropped on the CPU core that took it, so it is neither `Send` nor `Sync`. Ferux runs on one CPU core for now, and the count of guards is shared. Once Ferux starts other cores, each core needs its own count.
 
-A [panic report](panics.md) turns interrupts off first, and takes over held locks with `lock_in_panic`. Its guards are counted too, so interrupts stay off until the CPU core halts.
+A [panic report](panics.md) turns interrupts off first and creates one guard that it never drops, so interrupts stay off until the CPU core halts. The serial port and the console have a `PanicLock`, a spin lock that follows the same rule. A panic report can use its value even while the lock is held, also after a CPU exception, which can happen while interrupts are off. So the value must be `Sync`, see [Exceptions in the middle of a change](panics.md#exceptions-in-the-middle-of-a-change).

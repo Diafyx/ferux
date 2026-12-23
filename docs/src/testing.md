@@ -36,7 +36,7 @@ Miri has limits:
 - It cannot run inline assembly, and it does not run the kernel itself. Code that needs the machine is tested in QEMU.
 - For threads, it tries one of many possible orders.
 
-Miri is much slower than a normal test run. A test that takes too long does less work under Miri, with `cfg!(miri)`, or is skipped with `#[cfg_attr(miri, ignore = "the reason")]`. A test that reaches inline assembly is skipped the same way.
+Miri is much slower than a normal test run. A test that takes too long does less work under Miri, with `cfg!(miri)`, or is skipped with `#[cfg_attr(miri, ignore = "the reason")]`. A test that reaches inline assembly is skipped the same way. The copy inside the pixel memory of the screen has a plain loop for Miri instead, so Miri does not check the assembly there.
 
 ## Tests in QEMU
 
@@ -52,6 +52,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
+| `panic_message_guard` | `kernel/tests/panic_message_guard.rs` | A panic whose message owns a lock guard prints the report, and interrupts stay off. |
 | `gdt` | `kernel/tests/gdt.rs` | Ferux's GDT and TSS are loaded, in the kernel image, with the right selectors, and only once. See [CPU setup](cpu.md#testing). |
 | `breakpoint` | `kernel/tests/breakpoint.rs` | A breakpoint runs the breakpoint function with every register saved, and the code continues with every register restored. QEMU exits with the success status. |
 | `divide_error` | `kernel/tests/divide_error.rs` | A divide error prints its exception report with every register value. |

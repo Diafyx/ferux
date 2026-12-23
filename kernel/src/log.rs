@@ -13,12 +13,12 @@ use ferux_core::cpu::idt::Frame;
 use ferux_core::framebuffer::Format;
 use ferux_core::panic::PanicToken;
 use ferux_core::serial::COM1;
-use ferux_core::sync::SpinLock;
+use ferux_core::sync::{PanicLock, SetOnce};
 
 use crate::console::{self, Console};
 
 /// The console on the screen, once [`init`] has set it up.
-static CONSOLE: SpinLock<Option<Console<'static>>> = SpinLock::new(None);
+static CONSOLE: PanicLock<SetOnce<Console<'static>>> = PanicLock::new(SetOnce::new());
 
 /// How important a message is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,7 +64,8 @@ pub fn init() -> Outputs {
     let screen = boot::take_framebuffer().map(|framebuffer| {
         let console = Console::new(framebuffer.buffer, framebuffer.format);
         let size = (framebuffer.format, console.columns(), console.rows());
-        *CONSOLE.lock() = Some(console);
+        // The framebuffer is handed out only once, so `CONSOLE` is empty.
+        let _ = CONSOLE.lock().set(console);
         size
     });
     Outputs { serial, screen }
@@ -73,10 +74,13 @@ pub fn init() -> Outputs {
 /// Writes one message. Use the macros [`error!`](crate::error),
 /// [`warning!`](crate::warning), [`info!`](crate::info) and
 /// [`debug!`](crate::debug) instead of calling this directly.
+///
+/// The `Display` code of a value in the message must not log. The output is
+/// locked while it runs, so the CPU core would wait forever.
 pub fn write(level: Level, args: fmt::Arguments<'_>) {
     let label = level.label();
     COM1.write_fmt(format_args!("[{label}] {args}\n"));
-    if let Some(console) = CONSOLE.lock().as_mut() {
+    if let Some(mut console) = CONSOLE.lock().get() {
         // Writing to the console cannot fail.
         let _ = console.write_fmt(format_args!("[{label}] {args}\n"));
     }
@@ -101,7 +105,7 @@ pub fn report_panic(token: &mut PanicToken, info: &PanicInfo<'_>) {
     // Serial first: it is the simpler output, so the report most likely gets
     // out there even if drawing on the screen fails.
     COM1.write_fmt_in_panic(token, format_args!("\n{report}"));
-    if let Some(console) = CONSOLE.lock_in_panic(token).as_mut() {
+    if let Some(mut console) = CONSOLE.get_in_panic(token).get() {
         console.set_color(console::RED);
         let _ = write!(console, "\n{report}");
     }

@@ -4,10 +4,11 @@
 //! terminal, and CI can read it.
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::panic::PanicToken;
 use crate::port;
-use crate::sync::SpinLock;
+use crate::sync::PanicLock;
 
 /// The first serial port, COM1, at I/O port `0x3F8`.
 pub static COM1: Serial = Serial::new(0x3F8);
@@ -30,16 +31,17 @@ const LINE_STATUS: u16 = 5;
 /// next byte.
 const TRANSMIT_EMPTY: u8 = 1 << 5;
 
-/// A serial port. All access to its registers goes through its lock.
+/// A serial port. All access to its registers goes through its lock, except
+/// during a panic report, when no other code runs any more.
 pub struct Serial {
-    state: SpinLock<State>,
+    state: PanicLock<State>,
 }
 
 struct State {
     /// The first of the port's eight I/O ports.
     base: u16,
     /// Whether `init` found a working UART.
-    ready: bool,
+    ready: AtomicBool,
 }
 
 /// The UART did not pass its self-test, so there is probably no serial port.
@@ -51,19 +53,24 @@ impl Serial {
     /// instances are the statics in this module, and each owns its ports.
     const fn new(base: u16) -> Self {
         Self {
-            state: SpinLock::new(State { base, ready: false }),
+            state: PanicLock::new(State {
+                base,
+                ready: AtomicBool::new(false),
+            }),
         }
     }
 
     /// Sets up the UART for 115200 baud, 8 data bits, no parity and 1 stop
     /// bit, and checks that it works. Until this succeeds, output is dropped.
     pub fn init(&self) -> Result<(), NotFound> {
-        let mut state = self.state.lock();
+        let state = self.state.lock();
         let base = state.base;
         // SAFETY: The ports `base..base + 8` belong to this UART, and only this
-        // driver uses them, always while holding the lock. The writes follow
-        // the 16550 programming sequence and only change the UART's settings.
-        // The UART has no direct memory access, so they cannot touch memory.
+        // driver uses them, while it holds the lock or for a panic report,
+        // which only starts once this code has stopped for good. The writes
+        // follow the 16550 programming sequence and only change the UART's
+        // settings. The UART has no direct memory access, so they cannot touch
+        // memory.
         let found = unsafe {
             // No interrupts from the UART.
             port::write_u8(base + INTERRUPT_ENABLE, 0x00);
@@ -84,7 +91,7 @@ impl Serial {
             port::write_u8(base + MODEM_CONTROL, 0x0F);
             found
         };
-        state.ready = found;
+        state.ready.store(found, Ordering::Relaxed);
         if found { Ok(()) } else { Err(NotFound) }
     }
 
@@ -97,9 +104,13 @@ impl Serial {
     /// Writes formatted text, as made by `format_args!`. Like
     /// [`write_str`](Self::write_str), but holds the lock for the whole text,
     /// so lines from different callers do not mix.
+    ///
+    /// The lock is also held while the values in `args` are formatted. If the
+    /// `Display` code of a value writes to this port, the CPU core waits
+    /// forever.
     pub fn write_fmt(&self, args: fmt::Arguments<'_>) {
         let state = self.state.lock();
-        if !state.ready {
+        if !state.ready.load(Ordering::Relaxed) {
             return;
         }
         let mut writer = Writer { base: state.base };
@@ -109,11 +120,11 @@ impl Serial {
     }
 
     /// Writes formatted text for a panic report. Like
-    /// [`write_fmt`](Self::write_fmt), but takes the lock even if the code
-    /// that panicked holds it (see [`crate::panic`]).
+    /// [`write_fmt`](Self::write_fmt), but works even if the code that
+    /// panicked holds the lock (see [`crate::panic`]).
     pub fn write_fmt_in_panic(&self, token: &mut PanicToken, args: fmt::Arguments<'_>) {
-        let state = self.state.lock_in_panic(token);
-        if !state.ready {
+        let state = self.state.get_in_panic(token);
+        if !state.ready.load(Ordering::Relaxed) {
             return;
         }
         let mut writer = Writer { base: state.base };
@@ -121,7 +132,7 @@ impl Serial {
     }
 }
 
-/// Writes to a UART whose lock the caller holds.
+/// Writes to a UART whose lock the caller holds, or for a panic report.
 struct Writer {
     base: u16,
 }
@@ -138,12 +149,13 @@ impl fmt::Write for Writer {
     }
 }
 
-/// Sends one byte. The caller must hold the lock of the UART at `base`, and
-/// `init` must have succeeded for it.
+/// Sends one byte. The caller must hold the lock of the UART at `base`, or
+/// write a panic report, and `init` must have succeeded for the UART.
 fn send(base: u16, byte: u8) {
-    // SAFETY: As in `Serial::init`, the ports belong to this UART and the
-    // caller holds its lock. Reading the line status and writing the data
-    // register only send the byte. They do not touch memory.
+    // SAFETY: As in `Serial::init`, the ports belong to this UART. The caller
+    // holds its lock, or writes a panic report while no other code runs.
+    // Reading the line status and writing the data register only send the
+    // byte. They do not touch memory.
     unsafe {
         while port::read_u8(base + LINE_STATUS) & TRANSMIT_EMPTY == 0 {
             core::hint::spin_loop();

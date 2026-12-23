@@ -4,10 +4,17 @@
 //! of the font each, and writes text into it from left to right and top to
 //! bottom. A line that is too long continues on the next row. When the cursor
 //! passes the last row, all rows move up by one and the last row starts empty.
+//!
+//! All methods take a shared reference, so a panic report can write to the
+//! console while the code that panicked still has references to it. A CPU
+//! exception can even stop that code in the middle of a method, so everything
+//! that changes is atomic (see [`PanicLock`](ferux_core::sync::PanicLock)).
+//! The report may then start in the wrong cell, but it is still written.
 
 use core::fmt;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use ferux_core::framebuffer::Format;
+use ferux_core::framebuffer::{Format, Pixels};
 
 use crate::font;
 
@@ -25,16 +32,17 @@ const BACKGROUND: Color = (0x00, 0x00, 0x00);
 
 /// A text console that draws into a framebuffer.
 pub struct Console<'a> {
-    buffer: &'a mut [u8],
+    pixels: Pixels<'a>,
     format: Format,
     columns: usize,
     rows: usize,
     /// The cell where the next character goes. `column` is equal to
     /// `columns` after a full line, until the next character wraps it.
-    column: usize,
-    row: usize,
-    foreground: [u8; 4],
-    background: [u8; 4],
+    column: AtomicUsize,
+    row: AtomicUsize,
+    /// The pixel values of the text and of the background.
+    foreground: AtomicU32,
+    background: u32,
 }
 
 impl<'a> Console<'a> {
@@ -47,14 +55,14 @@ impl<'a> Console<'a> {
     /// Panics if `buffer` is too short for `format`.
     pub fn new(buffer: &'a mut [u8], format: Format) -> Self {
         assert!(buffer.len() >= format.buffer_len());
-        let mut console = Self {
-            buffer,
+        let console = Self {
+            pixels: Pixels::new(buffer),
             format,
             columns: format.width() / font::WIDTH,
             rows: format.height() / font::HEIGHT,
-            column: 0,
-            row: 0,
-            foreground: pixel(&format, GRAY),
+            column: AtomicUsize::new(0),
+            row: AtomicUsize::new(0),
+            foreground: AtomicU32::new(pixel(&format, GRAY)),
             background: pixel(&format, BACKGROUND),
         };
         console.clear_pixel_rows(0, format.height());
@@ -73,60 +81,60 @@ impl<'a> Console<'a> {
 
     /// Sets the color of the text written from now on. The default is
     /// [`GRAY`].
-    pub fn set_color(&mut self, color: Color) {
-        self.foreground = pixel(&self.format, color);
+    pub fn set_color(&self, color: Color) {
+        let foreground = pixel(&self.format, color);
+        self.foreground.store(foreground, Ordering::Relaxed);
     }
 
     /// Writes one character. `'\n'` starts a new line and `'\r'` returns to
     /// the start of the line. Characters that the font does not have show as
     /// `?`.
-    pub fn write_char(&mut self, c: char) {
+    pub fn write_char(&self, c: char) {
         if self.columns == 0 || self.rows == 0 {
             // The screen is smaller than one character.
             return;
         }
         match c {
             '\n' => self.new_line(),
-            '\r' => self.column = 0,
+            '\r' => self.column.store(0, Ordering::Relaxed),
             _ => {
-                if self.column == self.columns {
+                if self.column.load(Ordering::Relaxed) == self.columns {
                     self.new_line();
                 }
+                let column = self.column.load(Ordering::Relaxed);
                 self.draw_glyph(font::glyph(c));
-                self.column += 1;
+                self.column.store(column + 1, Ordering::Relaxed);
             }
         }
     }
 
-    fn new_line(&mut self) {
-        self.column = 0;
-        if self.row + 1 < self.rows {
-            self.row += 1;
+    fn new_line(&self) {
+        self.column.store(0, Ordering::Relaxed);
+        let next = self.row.load(Ordering::Relaxed) + 1;
+        if next < self.rows {
+            self.row.store(next, Ordering::Relaxed);
         } else {
             self.scroll();
         }
     }
 
     /// Moves every row of text up by one and clears the last row.
-    fn scroll(&mut self) {
+    fn scroll(&self) {
         let row_bytes = self.format.pitch() * font::HEIGHT;
         let text_bytes = row_bytes * self.rows;
-        self.buffer.copy_within(row_bytes..text_bytes, 0);
+        self.pixels.copy_down(row_bytes..text_bytes, 0);
         let last_row = (self.rows - 1) * font::HEIGHT;
         self.clear_pixel_rows(last_row, last_row + font::HEIGHT);
     }
 
-    fn draw_glyph(&mut self, glyph: &[u8; font::HEIGHT]) {
-        let x = self.column * font::WIDTH;
-        let y = self.row * font::HEIGHT;
+    fn draw_glyph(&self, glyph: &[u8; font::HEIGHT]) {
+        let x = self.column.load(Ordering::Relaxed) * font::WIDTH;
+        let y = self.row.load(Ordering::Relaxed) * font::HEIGHT;
+        let foreground = self.foreground.load(Ordering::Relaxed);
         for (dy, bits) in glyph.iter().enumerate() {
             for dx in 0..font::WIDTH {
                 let set = bits & (0x80 >> dx) != 0;
-                let color = if set {
-                    self.foreground
-                } else {
-                    self.background
-                };
+                let color = if set { foreground } else { self.background };
                 self.put_pixel(x + dx, y + dy, color);
             }
         }
@@ -134,7 +142,7 @@ impl<'a> Console<'a> {
 
     /// Fills the pixel rows from `start` up to, but not including, `end` with
     /// the background color.
-    fn clear_pixel_rows(&mut self, start: usize, end: usize) {
+    fn clear_pixel_rows(&self, start: usize, end: usize) {
         for y in start..end {
             for x in 0..self.format.width() {
                 self.put_pixel(x, y, self.background);
@@ -142,22 +150,25 @@ impl<'a> Console<'a> {
         }
     }
 
-    fn put_pixel(&mut self, x: usize, y: usize, color: [u8; 4]) {
+    fn put_pixel(&self, x: usize, y: usize, value: u32) {
         let size = self.format.bytes_per_pixel();
         let start = y * self.format.pitch() + x * size;
-        self.buffer[start..start + size].copy_from_slice(&color[..size]);
+        // The lowest byte of a pixel value comes first in memory.
+        self.pixels.write(start, &value.to_le_bytes()[..size]);
     }
 }
 
-/// Returns the bytes of the pixel for `color`, in the order they are stored.
-fn pixel(format: &Format, (red, green, blue): Color) -> [u8; 4] {
-    format.color(red, green, blue).to_le_bytes()
+/// Returns the pixel value for `color`.
+fn pixel(format: &Format, (red, green, blue): Color) -> u32 {
+    format.color(red, green, blue)
 }
 
-impl fmt::Write for Console<'_> {
+impl fmt::Write for &Console<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for c in text.chars() {
-            self.write_char(c);
+            // Not `self.write_char(c)`. Inside this `impl`, that would call
+            // the `write_char` of `fmt::Write`, which calls this function.
+            Console::write_char(self, c);
         }
         Ok(())
     }
@@ -217,8 +228,8 @@ mod tests {
     fn write(columns: usize, rows: usize, text: &str) -> Vec<String> {
         let format = format(columns, rows);
         let mut buffer = buffer(format);
-        let mut console = Console::new(&mut buffer, format);
-        fmt::Write::write_str(&mut console, text).unwrap();
+        let console = Console::new(&mut buffer, format);
+        fmt::Write::write_str(&mut &console, text).unwrap();
         screen_text(&buffer, format)
     }
 
@@ -261,11 +272,51 @@ mod tests {
         assert_eq!(write(2, 2, "a\nb\nc\nd"), ["c ", "d "]);
     }
 
+    /// Writes a line of its own to the console when it is formatted. A panic
+    /// report does the same if the panic happens while a log line is
+    /// formatted.
+    struct WritesInside<'a>(&'a Console<'a>);
+
+    impl fmt::Display for WritesInside<'_> {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut console = self.0;
+            fmt::Write::write_str(&mut console, "\ncd")
+        }
+    }
+
+    #[test]
+    fn can_be_written_while_another_write_is_not_finished() {
+        let format = format(3, 2);
+        let mut buffer = buffer(format);
+        let console = Console::new(&mut buffer, format);
+        let inner = WritesInside(&console);
+        fmt::Write::write_fmt(&mut &console, format_args!("ab{inner}e")).unwrap();
+        assert_eq!(screen_text(&buffer, format), ["ab ", "cde"]);
+    }
+
+    #[test]
+    fn can_be_written_after_a_change_that_stopped_in_the_middle() {
+        // The row and the column are stored one after the other, so a panic
+        // report can find any pair of them.
+        let format = format(3, 2);
+        for row in 0..2 {
+            for column in 0..=3 {
+                let mut buffer = buffer(format);
+                let console = Console::new(&mut buffer, format);
+                console.row.store(row, Ordering::Relaxed);
+                console.column.store(column, Ordering::Relaxed);
+                fmt::Write::write_str(&mut &console, "\nab").unwrap();
+                let text = screen_text(&buffer, format);
+                assert_eq!(text[1], "ab ", "from row {row}, column {column}");
+            }
+        }
+    }
+
     #[test]
     fn set_color_changes_the_color_of_new_text() {
         let format = format(2, 1);
         let mut buffer = buffer(format);
-        let mut console = Console::new(&mut buffer, format);
+        let console = Console::new(&mut buffer, format);
         console.write_char('#');
         console.set_color(RED);
         console.write_char('#');
@@ -291,9 +342,9 @@ mod tests {
         // 2.5 characters wide and 1.5 rows high.
         let format = pixels(20, 24, 80);
         let mut buffer = buffer(format);
-        let mut console = Console::new(&mut buffer, format);
+        let console = Console::new(&mut buffer, format);
         assert_eq!((console.columns(), console.rows()), (2, 1));
-        fmt::Write::write_str(&mut console, "abc").unwrap();
+        fmt::Write::write_str(&mut &console, "abc").unwrap();
         assert_eq!(screen_text(&buffer, format), ["c "]);
     }
 
@@ -301,8 +352,8 @@ mod tests {
     fn a_screen_smaller_than_one_character_ignores_text() {
         let format = pixels(4, 4, 16);
         let mut buffer = buffer(format);
-        let mut console = Console::new(&mut buffer, format);
-        fmt::Write::write_str(&mut console, "a\nb").unwrap();
+        let console = Console::new(&mut buffer, format);
+        fmt::Write::write_str(&mut &console, "a\nb").unwrap();
         assert!(buffer.iter().all(|&b| b == 0));
     }
 }

@@ -149,11 +149,19 @@ pub fn wait_for_interrupt() {
 /// Interrupts are disabled first, so nothing wakes the core up again. The
 /// loop only matters for a non-maskable interrupt, after which the core
 /// stops again.
+///
+/// The CPU can hold back writes to the framebuffer in a buffer of its own.
+/// They are sent to the screen first, so the end of a panic report is not
+/// missing there.
 pub fn halt_forever() -> ! {
     loop {
-        // SAFETY: `cli` clears the interrupt flag and `hlt` waits for the next
-        // interrupt. Neither instruction reads or writes memory or the stack,
-        // and the kernel runs in ring 0, where both are allowed.
-        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+        // SAFETY: `cli` clears the interrupt flag, `sfence` finishes earlier
+        // writes to memory, and `hlt` waits for the next interrupt. None of
+        // them uses the stack or changes the contents of memory. Every x86-64
+        // CPU has `sfence`, and the kernel runs in ring 0, where all three
+        // are allowed. The screen shows memory that the kernel wrote before,
+        // so the block has no `nomem` option, and the compiler finishes those
+        // writes before it.
+        unsafe { asm!("cli", "sfence", "hlt", options(nostack)) };
     }
 }

@@ -16,6 +16,8 @@ KERNEL PANIC: index out of bounds: the len is 3 but the index is 5
 
 The report starts on a new line, because the panic may have stopped a log line in the middle. After the report, the CPU core halts for good. QEMU keeps running, so the report stays visible.
 
+Before the CPU core halts, `cpu::halt_forever` runs the `sfence` instruction. The CPU may collect writes to the framebuffer in a buffer of its own and send them later, and `sfence` makes it send them. Without it, the end of the report could be missing from the screen.
+
 A panic report has no stack trace yet.
 
 A fatal CPU exception, such as a page fault, also ends in a panic. Its message has the exception and the saved CPU registers, see [Exception reports](cpu.md#exception-reports).

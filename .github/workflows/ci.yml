@@ -188,6 +188,10 @@ jobs:
         run: qemu-system-x86_64 --version
       - name: Boot the kernel and the test kernels in QEMU
         run: cargo --locked xtask test
+      # The case must not boot the kernel that Cargo builds with the features of
+      # the test kernels.
+      - name: Check that the boot case used the plain kernel
+        run: cmp target/boot/boot/ferux target/test-boot/boot/boot/ferux
       # On Windows, the release image is built in WSL, as the documentation
       # describes, so these steps run on Linux only.
       - name: Build the release image

@@ -4,10 +4,11 @@
 //! Each test case boots one kernel without a display and reads the serial
 //! port from QEMU's standard output. A case passes when:
 //!
-//! - [`Expect::Output`]: the serial output contains every expected text and
-//!   none of the forbidden ones. These kernels halt or wait for interrupts at
-//!   the end, so the runner stops QEMU once the expected texts are there. If
-//!   QEMU exits by itself, for example because the CPU reset, the case fails.
+//! - [`Expect::Output`]: the serial output contains every expected text, in
+//!   the given order, and none of the forbidden ones. These kernels halt or
+//!   wait for interrupts at the end, so the runner stops QEMU once the
+//!   expected texts are there. If QEMU exits by itself, for example because
+//!   the CPU reset, the case fails.
 //! - [`Expect::Exit`]: QEMU exits with the expected status. Test kernels end
 //!   QEMU through the `isa-debug-exit` device.
 //!
@@ -63,8 +64,9 @@ enum Kernel {
 /// What a test case expects.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
-    /// The serial output contains every text of `texts` and none of
-    /// `forbidden`, and QEMU does not exit by itself.
+    /// The serial output contains every text of `texts`, each one after the
+    /// end of the one before it, and none of `forbidden`. QEMU does not exit
+    /// by itself.
     Output {
         texts: &'static [&'static str],
         forbidden: &'static [&'static str],
@@ -101,10 +103,10 @@ struct Case {
 const BOOT: Expect = Expect::Output {
     texts: &[
         "[INFO ] Ferux ",
-        "[INFO ] Screen: ",
         "[INFO ] GDT and TSS loaded",
         "[INFO ] IDT loaded",
         "[INFO ] Kernel stack guard page unmapped",
+        "[INFO ] Screen: ",
         "[INFO ] Memory map: ",
         "[INFO ] Frame allocator: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
@@ -610,7 +612,7 @@ fn watch(
             return Err(error);
         }
         if let Expect::Output { texts, .. } = expect
-            && texts.iter().all(|t| text.contains(t))
+            && first_missing(texts, &text).is_none()
         {
             // The kernel halts or waits after its last line. Give it a moment
             // to write anything forbidden, such as the report of a fatal
@@ -699,6 +701,19 @@ fn stop(child: &mut Child) -> Result<(), String> {
         .map_err(|e| format!("could not stop QEMU: {e}"))
 }
 
+/// Returns the first of `texts` that `serial` does not contain after the end
+/// of the text before it.
+fn first_missing(texts: &[&'static str], serial: &str) -> Option<&'static str> {
+    let mut rest = serial;
+    for &text in texts {
+        match rest.split_once(text) {
+            Some((_, after)) => rest = after,
+            None => return Some(text),
+        }
+    }
+    None
+}
+
 /// Checks a run against what its case expects.
 fn judge(expect: Expect, run: &Run) -> Result<(), String> {
     let ending = if run.timed_out {
@@ -713,8 +728,14 @@ fn judge(expect: Expect, run: &Run) -> Result<(), String> {
     };
     match expect {
         Expect::Output { texts, forbidden } => {
-            if let Some(text) = texts.iter().find(|t| !run.serial.contains(*t)) {
-                return Err(format!("no `{}` on serial ({ending})", text.trim_end()));
+            if let Some(text) = first_missing(texts, &run.serial) {
+                let place = if run.serial.contains(text) {
+                    " after the text before it"
+                } else {
+                    ""
+                };
+                let text = text.trim_end();
+                return Err(format!("no `{text}` on serial{place} ({ending})"));
             }
             if let Some(text) = forbidden.iter().find(|t| run.serial.contains(*t)) {
                 return Err(format!("unexpected `{text}` on serial"));
@@ -796,6 +817,18 @@ mod tests {
         };
         let error = judge(expect, &timed_out).unwrap_err();
         assert!(error.contains("`Halting`") && error.contains("stopped after"));
+    }
+
+    #[test]
+    fn output_fails_when_the_texts_are_in_the_wrong_order() {
+        let expect = output(&["IDT loaded", "Interrupts enabled"], &[]);
+        let swapped = run("Interrupts enabled\nIDT loaded\n", None);
+        let error = judge(expect, &swapped).unwrap_err();
+        assert!(error.contains("no `Interrupts enabled` on serial after"));
+        // One line cannot stand for two expected texts.
+        let twice = output(&["tick", "tick"], &[]);
+        assert!(judge(twice, &run("tick\n", None)).is_err());
+        assert!(judge(twice, &run("tick\ntick\n", None)).is_ok());
     }
 
     #[test]

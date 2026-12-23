@@ -39,7 +39,7 @@ pub fn build(layout: &Layout) -> Result<PathBuf, String> {
     println!("Building the kernel (release)");
     let mut command = cargo(layout, &["build", "--package", "kernel", "--release"]);
     run(&mut command, "cargo build")?;
-    requests::check(&layout.release_kernel())?;
+    requests::check(&layout.kernel(true))?;
 
     let limine = limine::fetch(&layout.target)?;
     let root = layout.target.join(ROOT);
@@ -52,7 +52,7 @@ pub fn build(layout: &Layout) -> Result<PathBuf, String> {
         fs::create_dir_all(dir).map_err(|e| io_error("create", dir, &e))?;
     }
 
-    copy(&layout.release_kernel(), &root.join("boot").join("ferux"))?;
+    copy(&layout.kernel(true), &root.join("boot").join("ferux"))?;
     let conf = limine_dir.join("limine.conf");
     fs::write(&conf, LIMINE_CONF).map_err(|e| io_error("write", &conf, &e))?;
     copy(&limine.uefi_cd(), &root.join(UEFI_CD))?;

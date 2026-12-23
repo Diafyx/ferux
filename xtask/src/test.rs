@@ -376,10 +376,10 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Runs every test case. The kernel itself and the boot directory must already
-/// be built.
-pub fn run(layout: &Layout) -> Result<ExitCode, String> {
-    let tests = build_test_kernels(layout)?;
+/// Runs every test case, with the release builds of the kernels if `release`
+/// is true. The kernel itself and the boot directory must already be built.
+pub fn run(layout: &Layout, release: bool) -> Result<ExitCode, String> {
+    let tests = build_test_kernels(layout, release)?;
     println!();
     println!("Running {} test cases in QEMU", CASES.len());
     run_cases(CASES, |case| {
@@ -471,8 +471,9 @@ fn report(name: &str, expect: Expect, run: &Run, started: Instant) -> bool {
     }
 }
 
-/// Builds the test kernels and returns the path of each, by name.
-fn build_test_kernels(layout: &Layout) -> Result<HashMap<String, PathBuf>, String> {
+/// Builds the test kernels, with `--release` if `release` is true, and
+/// returns the path of each, by name.
+fn build_test_kernels(layout: &Layout, release: bool) -> Result<HashMap<String, PathBuf>, String> {
     println!("Building the test kernels");
     let mut args = vec![
         "test",
@@ -481,6 +482,9 @@ fn build_test_kernels(layout: &Layout) -> Result<HashMap<String, PathBuf>, Strin
         "--no-run",
         "--message-format=json-render-diagnostics",
     ];
+    if release {
+        args.push("--release");
+    }
     for case in CASES {
         if let Kernel::Test(name) = case.kernel {
             args.extend(["--test", name]);

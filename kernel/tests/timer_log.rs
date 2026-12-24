@@ -6,7 +6,7 @@
 //! tick could arrive while the main code holds a lock, the tick function
 //! would wait for it forever, and the runner would stop the test after its
 //! time limit. The test passes once the tick function has logged
-//! `LOGGED_TICKS` lines.
+//! `LOGGED_TICKS` lines. It fails if the tick function can turn interrupts on.
 
 #![no_std]
 #![no_main]
@@ -33,6 +33,10 @@ const PAUSE_LOOPS: u32 = 10_000;
 static TICK_LINES: AtomicU64 = AtomicU64::new(0);
 
 fn on_tick() {
+    if cpu::enable_interrupts() != Err(cpu::EnableError::InHandler) {
+        kernel::error!("failed: enable is refused in the tick function");
+        qemu::exit(Outcome::Failure);
+    }
     let line = TICK_LINES.load(Ordering::Relaxed);
     if line < LOGGED_TICKS {
         info!("tick line {line}");

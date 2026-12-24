@@ -3,17 +3,24 @@
 //! Turns interrupts on, then checks the interrupt flag around locks taken
 //! and released in different orders, around `without_interrupts`, and when
 //! interrupts were off before. Also checks when `enable_interrupts` is
-//! refused. Limine masks the interrupts of the legacy PICs, the I/O APIC and
-//! the local APIC, and Ferux unmasks none yet, so no interrupt arrives while
-//! they are on. One that did would end the test with a panic report.
+//! refused, for example inside a handler, and that interrupts stay off while
+//! a lock is held that `wait_for` returned. Limine masks the interrupts of the
+//! legacy PICs, the I/O APIC and the local APIC, and this test starts neither
+//! the timer nor the keyboard, so no interrupt arrives while they are on. One
+//! that did would end the test with a panic report.
+//!
+//! The last check must panic: `wait_for` must not sleep while a lock is held.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
+use core::mem;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use ferux_core::cpu::{self, EnableError, gdt, idt};
+use ferux_core::cpu::idt::Frame;
+use ferux_core::cpu::{self, EnableError, gdt, idt, trigger};
 use ferux_core::qemu::{self, Outcome};
 use ferux_core::sync::SpinLock;
 use kernel::{error, info, log};
@@ -22,6 +29,17 @@ ferux_core::entry_point!(main);
 
 static FIRST: SpinLock<u32> = SpinLock::new(0);
 static SECOND: SpinLock<u32> = SpinLock::new(0);
+
+/// What `enable_interrupts` returned in the breakpoint handler.
+static IN_HANDLER: SpinLock<Option<Result<(), EnableError>>> = SpinLock::new(None);
+
+/// Set when every other check has passed.
+static LAST_CHECK: AtomicBool = AtomicBool::new(false);
+
+fn on_breakpoint(_frame: &Frame) {
+    let result = cpu::enable_interrupts();
+    *IN_HANDLER.lock() = Some(result);
+}
 
 fn main() -> ! {
     log::init();
@@ -42,7 +60,7 @@ fn main() -> ! {
     );
 
     gdt::init().expect("the GDT is loaded only once, here");
-    idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
+    idt::init(on_breakpoint).expect("the IDT is loaded only once, here");
     check(
         "enable works after the IDT",
         cpu::enable_interrupts() == Ok(()) && cpu::interrupts_enabled(),
@@ -79,6 +97,33 @@ fn main() -> ! {
         cpu::interrupts_enabled(),
     );
 
+    trigger::breakpoint();
+    let in_handler = *IN_HANDLER.lock();
+    check(
+        "enable is refused inside a handler",
+        in_handler == Some(Err(EnableError::InHandler)),
+    );
+    check(
+        "on and allowed again after the handler",
+        cpu::interrupts_enabled() && cpu::enable_interrupts() == Ok(()),
+    );
+
+    let guard = cpu::wait_for(|| Some(FIRST.lock()));
+    check(
+        "off while a lock from wait_for is held",
+        !cpu::interrupts_enabled(),
+    );
+    drop(guard);
+    check(
+        "on again after a lock from wait_for",
+        cpu::interrupts_enabled(),
+    );
+    let inside = cpu::wait_for(|| Some(cpu::enable_interrupts()));
+    check(
+        "enable is refused inside wait_for",
+        inside == Err(EnableError::HeldOff) && cpu::interrupts_enabled(),
+    );
+
     cpu::disable_interrupts();
     drop(FIRST.lock());
     check(
@@ -86,15 +131,29 @@ fn main() -> ! {
         !cpu::interrupts_enabled(),
     );
 
-    cpu::disable_interrupts();
-    qemu::exit(if failed {
-        Outcome::Failure
-    } else {
-        Outcome::Success
-    })
+    if failed {
+        qemu::exit(Outcome::Failure);
+    }
+
+    cpu::enable_interrupts().expect("the IDT is loaded and no lock is held");
+    LAST_CHECK.store(true, Ordering::Relaxed);
+    cpu::wait_for(|| {
+        // The lock stays held, but the closure returns no value.
+        mem::forget(FIRST.lock());
+        None::<()>
+    });
+    unreachable!("`wait_for` has no value to return");
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    ferux_core::panic::report_and_halt(info, log::report_panic)
+    ferux_core::panic::report_and_halt(info, |token, info| {
+        log::report_panic(token, info);
+        let expected = info.message().as_str() == Some("waiting while a lock is held");
+        qemu::exit(if expected && LAST_CHECK.load(Ordering::Relaxed) {
+            Outcome::Success
+        } else {
+            Outcome::Failure
+        })
+    })
 }

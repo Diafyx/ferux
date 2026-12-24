@@ -34,7 +34,7 @@ use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
 use crate::{apic, keyboard, pic, timer};
@@ -156,7 +156,8 @@ pub(super) fn is_loaded() -> bool {
 /// `breakpoint` runs for each breakpoint (`int3`). When it returns, the code
 /// continues after the `int3` instruction. It runs with interrupts disabled.
 /// If it waits for a lock that the interrupted code holds, the CPU core
-/// hangs.
+/// hangs. If it returns without releasing a lock that it took, the kernel
+/// panics.
 ///
 /// The double fault, non-maskable interrupt and machine check entries run
 /// their handler on their own IST stack.
@@ -381,6 +382,47 @@ unsafe extern "C" fn entry_routine() {
     )
 }
 
+/// The number of handlers that are running on this CPU core. It is more than
+/// 1 when an exception happens inside a handler. Once Ferux starts other
+/// cores, each core needs its own count.
+static HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an interrupt or exception handler is running.
+#[cfg(target_os = "none")]
+pub(crate) fn in_handler() -> bool {
+    HANDLERS.load(Ordering::Relaxed) != 0
+}
+
+/// Counts a handler for as long as it exists. At the end, it checks that the
+/// handler released every lock that it took. Otherwise the next code that needs
+/// such a lock would wait forever.
+struct HandlerGuard {
+    /// How many locks were held when the handler started. This is not 0 if an
+    /// exception stopped code that holds a lock.
+    held: usize,
+}
+
+impl HandlerGuard {
+    fn new() -> Self {
+        // Only this CPU core uses the count. A handler that interrupts this
+        // one puts the count back before it returns, so `Relaxed` is enough.
+        HANDLERS.fetch_add(1, Ordering::Relaxed);
+        Self {
+            held: super::interrupts::held(),
+        }
+    }
+}
+
+impl Drop for HandlerGuard {
+    fn drop(&mut self) {
+        assert!(
+            super::interrupts::held() == self.held,
+            "a handler returned without releasing a lock"
+        );
+        HANDLERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Handles an exception or interrupt. Only `entry_routine` calls it.
 ///
 /// # Safety
@@ -395,6 +437,8 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     // fault does not set CR2, but a page fault often causes it, for example
     // when a stack overflow leaves no room for the page fault's frame.
     let cr2 = matches!(frame.vector, PAGE_FAULT | DOUBLE_FAULT).then(read_cr2);
+    // A fatal exception never returns from here, so its handler stays counted.
+    let _handler = HandlerGuard::new();
     if frame.vector == BREAKPOINT {
         // SAFETY: `init` wrote the breakpoint function before it loaded the
         // IDT, and nothing writes it again (see `StateCell`). This copies the

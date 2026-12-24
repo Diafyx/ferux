@@ -120,6 +120,11 @@ harness = false
 test = false
 
 [[test]]
+name = "handler_lock"
+harness = false
+test = false
+
+[[test]]
 name = "timer_ticks"
 harness = false
 test = false

@@ -20,16 +20,19 @@ pub mod frames;
 pub mod keyboard;
 pub mod panic;
 // The page table edits need the kernel image, which only exists in kernel
-// builds. Host builds only compile it for its unit tests.
-#[cfg(any(target_os = "none", test))]
+// builds. Host builds only compile it for its unit tests and doc tests.
+#[cfg_attr(
+    not(any(target_os = "none", test)),
+    allow(dead_code, reason = "only kernel builds edit page tables")
+)]
 pub mod paging;
 pub mod pic;
 mod port;
 #[cfg(feature = "qemu-exit")]
 pub mod qemu;
 pub mod serial;
-// The kernel stack needs the guard page type from `paging`, so it is built
-// in the same cases.
+// The kernel stack only exists in kernel builds. Host builds only compile it
+// for its unit tests.
 #[cfg(any(target_os = "none", test))]
 pub mod stack;
 pub mod sync;

@@ -33,7 +33,7 @@ Every other issue uses these sections, in this order:
 3. Run the checks locally before you push. The commands are listed in the [README](README.md#checks).
 4. Open a pull request against `main`. Fill in every section of the pull request template, and link the issue with `Closes #<number>`.
 5. A pull request is merged when CI passes, every review thread is resolved, and a maintainer approves the change. Pull requests are merged with squash merge, so the pull request title becomes the commit message on `main`.
-6. To fix review comments, add new commits to the same branch. Do not force-push after review has started unless a maintainer asks for it.
+6. To fix review comments, add new commits to the same branch. Do not force-push after review has started unless a maintainer asks for it, or a commit needs its sign-off or signature.
 
 ## Commit messages
 
@@ -57,7 +57,7 @@ The pull request title follows the same format.
 
 Every commit must be signed off. By signing off, you certify that you wrote the change or have the right to submit it under the project's license, as stated in the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
 
-Add the sign-off with `git commit -s`. It adds a `Signed-off-by:` line with the name and email from your Git configuration. Use your real name.
+Add the sign-off with `git commit -s`. It adds a `Signed-off-by:` line with the name and email from your Git configuration. Use your real name. A merge commit needs a sign-off too: `git merge --signoff` adds it.
 
 ## Signed commits
 

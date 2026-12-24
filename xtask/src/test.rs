@@ -335,6 +335,20 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "handler_lock",
+        kernel: Kernel::Test("handler_lock"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] the interrupted code may hold a lock\n",
+                "KERNEL PANIC: a handler returned without releasing a lock\n",
+                "  at ",
+                "idt.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "timer_ticks",
         kernel: Kernel::Test("timer_ticks"),
         setup: Setup::Plain,

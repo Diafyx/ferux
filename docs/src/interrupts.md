@@ -41,7 +41,7 @@ The PIT counts down from a *divisor* at a fixed input clock of 3579545 / 3 Hz, a
 | `timer::uptime()` | The time since the timer started, from the ticks and the real tick length, so it does not drift. |
 | `timer::frequency_millihertz()` | The real tick rate, in thousandths of a hertz: 99998. |
 
-The tick function runs in the interrupt handler, with interrupts off. If it waits for a lock that the interrupted code holds, the CPU core hangs. A lock turns interrupts off while it is held, so a tick never arrives while the interrupted code holds one. The tick function may therefore write to the log.
+The tick function runs in the interrupt handler, with interrupts off. If it waits for a lock that the interrupted code holds, the CPU core hangs. A lock turns interrupts off while it is held, so a tick never arrives while the interrupted code holds one. The tick function may therefore write to the log. It cannot turn interrupts on: `cpu::enable_interrupts` is refused inside a handler.
 
 The kernel calls `timer::init` once, after the IDT is loaded, and logs the rate. Then it turns interrupts on with `ferux_core::cpu::enable_interrupts`:
 

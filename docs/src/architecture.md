@@ -70,9 +70,17 @@ So every lock in Ferux follows one rule: **while a lock is held, interrupts are 
 1. `lock()` turns interrupts off, then waits for the lock and takes it.
 2. Dropping the guard releases the lock, then turns interrupts back on, but only if no other lock is held and they were on before the first lock was taken.
 
-The guards are counted, so locks can be released in any order. Interrupts stay off until the last one is released. `ferux_core::cpu::without_interrupts(f)` runs `f` with interrupts off and counts as a guard in the same way.
+The guards are counted, so locks can be released in any order. Interrupts stay off until the last one is released. `ferux_core::cpu::without_interrupts(f)` runs `f` with interrupts off and counts as a guard in the same way. So does `cpu::wait_for(ready)` while it calls `ready`. If `ready` returns a lock guard, interrupts stay off until that lock is released.
 
-`ferux_core::cpu::enable_interrupts` turns interrupts on. It is refused if the IDT is not loaded yet, because the first interrupt would reset the CPU core, or while a lock is held or `without_interrupts` is running, because that would break the rule above. `cpu::interrupts_enabled` reports the current state.
+`ferux_core::cpu::enable_interrupts` turns interrupts on. It is refused:
+
+- if the IDT is not loaded yet, because the first interrupt would reset the CPU core;
+- while a lock is held or `without_interrupts` is running, because that would break the rule above;
+- inside an interrupt or exception handler, because each new interrupt could start another handler on top of it, until the stack overflows.
+
+To know the last case, the code that every handler runs through counts the handlers that are running. The interrupt flag and the count of guards cannot tell a handler from normal code that holds a lock. `cpu::interrupts_enabled` reports the current state of the flag.
+
+The same code checks that a handler releases every lock that it takes. A handler can keep one, for example if it passes the guard to `mem::forget`. The next code that needs this lock would wait forever, so the kernel panics as soon as the handler returns.
 
 A lock guard must be dropped on the CPU core that took it, so it is neither `Send` nor `Sync`. Ferux runs on one CPU core for now, and the count of guards is shared. Once Ferux starts other cores, each core needs its own count.
 

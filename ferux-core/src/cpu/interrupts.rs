@@ -4,9 +4,13 @@
 //! hardware interrupts. `cli` clears it and `sti` sets it. Exceptions, such as
 //! a page fault, and non-maskable interrupts happen whatever the flag is.
 //!
+//! The CPU clears the flag when it starts a handler, and it gets its old value
+//! back when the handler returns. Until then it must stay clear, so
+//! `enable_interrupts` asks the IDT code whether a handler is running.
+//!
 //! Code that must not be interrupted holds an [`InterruptsOff`] guard. Every
-//! [`SpinLock`](crate::sync::SpinLock) guard has one, and so does
-//! [`without_interrupts`]. The guards are counted:
+//! [`SpinLock`](crate::sync::SpinLock) guard has one, and so do
+//! [`without_interrupts`] and `wait_for`. The guards are counted:
 //!
 //! - The first guard saves whether interrupts were on, then turns them off.
 //! - Further guards only add to the count.
@@ -58,16 +62,24 @@ pub enum EnableError {
     /// A lock is held, or [`without_interrupts`] is running. An interrupt
     /// handler that takes the same lock would wait forever.
     HeldOff,
+    /// An interrupt or exception handler is running. More interrupts could
+    /// start handlers on top of it until the stack overflows. They come back
+    /// on when the handler returns, if they were on before.
+    InHandler,
 }
 
 /// Enables interrupts on this CPU core.
 ///
-/// Refused, with interrupts left as they are, if the IDT is not loaded or if
-/// a lock is held or [`without_interrupts`] is running.
+/// Refused, with interrupts left as they are, if the IDT is not loaded, if an
+/// interrupt or exception handler is running, or if a lock is held or
+/// [`without_interrupts`] is running.
 #[cfg(target_os = "none")]
 pub fn enable_interrupts() -> Result<(), EnableError> {
     if !super::idt::is_loaded() {
         return Err(EnableError::IdtNotLoaded);
+    }
+    if super::idt::in_handler() {
+        return Err(EnableError::InHandler);
     }
     if HELD.load(Ordering::Relaxed) != 0 {
         return Err(EnableError::HeldOff);
@@ -89,23 +101,23 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
 /// interrupts off. No interrupt can arrive between the check and the sleep,
 /// so the core never sleeps through the one that it waits for.
 ///
+/// Interrupts are on again when this function returns, unless `ready` left a
+/// lock held, for example in the value. Then they come back on when that lock
+/// is released.
+///
 /// # Panics
 ///
-/// Panics if interrupts are off, because then the core would never wake up.
+/// Panics if interrupts are off, because then the core would never wake up,
+/// or if `ready` returns `None` and leaves a lock held.
 #[cfg(target_os = "none")]
 pub fn wait_for<R>(mut ready: impl FnMut() -> Option<R>) -> R {
     assert!(interrupts_enabled(), "waiting with interrupts off");
     loop {
-        disable_interrupts();
+        let off = InterruptsOff::new();
         if let Some(value) = ready() {
-            set_interrupt_flag();
             return value;
         }
-        // SAFETY: As in `set_interrupt_flag`. Interrupts were on when this
-        // function started, so the IDT is loaded. The CPU takes no interrupt
-        // between `sti` and the next instruction, so one that is already
-        // pending ends the `hlt`.
-        unsafe { asm!("sti", "hlt", options(nostack)) };
+        off.sleep();
     }
 }
 
@@ -123,6 +135,18 @@ fn set_interrupt_flag() {
 /// The number of [`InterruptsOff`] guards that exist.
 #[cfg(target_os = "none")]
 static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the number of [`InterruptsOff`] guards that exist.
+#[cfg(target_os = "none")]
+pub(super) fn held() -> usize {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// Host builds do not count the guards.
+#[cfg(not(target_os = "none"))]
+pub(super) fn held() -> usize {
+    0
+}
 
 /// Whether interrupts were on before the first of the guards that exist.
 #[cfg(target_os = "none")]
@@ -185,6 +209,28 @@ impl InterruptsOff {
         Self {
             _not_send: PhantomData,
         }
+    }
+
+    /// Gives up the guard, turns interrupts on, and lets the CPU core sleep
+    /// until the next interrupt has been handled. No interrupt can arrive
+    /// between the last two steps.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this is not the last guard, or if interrupts were off before
+    /// it.
+    #[cfg(target_os = "none")]
+    fn sleep(self) {
+        let (nesting, enable) = load().pop();
+        assert!(enable, "waiting while a lock is held");
+        store(nesting);
+        // The guard is off the count now, so `drop` must not run.
+        core::mem::forget(self);
+        // SAFETY: As in `set_interrupt_flag`. Interrupts were on before the
+        // first guard, so the IDT is loaded. The CPU takes no interrupt
+        // between `sti` and the next instruction, so one that is already
+        // pending ends the `hlt`.
+        unsafe { asm!("sti", "hlt", options(nostack)) };
     }
 }
 

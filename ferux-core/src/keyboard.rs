@@ -116,8 +116,9 @@ static QUEUE: SpinLock<Queue> = SpinLock::new(Queue::new());
 /// Why [`init`] did not start the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The timer does not run, or interrupts are off. The setup needs timer
-    /// ticks to notice a device that does not answer.
+    /// No timer tick arrives: the timer is not started, it gives no
+    /// interrupts, or interrupts are off. The setup needs timer ticks to
+    /// notice a device that does not answer.
     NoTicks,
     /// [`init`] was called before.
     AlreadyStarted,
@@ -150,7 +151,9 @@ pub enum Input {
 /// The mouse port is turned off.
 #[cfg(target_os = "none")]
 pub fn init() -> Result<(), Error> {
-    if !timer::is_running() || !cpu::interrupts_enabled() {
+    // Every wait below sleeps until the next interrupt and counts ticks, so
+    // without ticks it would never end.
+    if !timer::wait_for_tick() {
         return Err(Error::NoTicks);
     }
     if STARTED.swap(true, Ordering::AcqRel) {

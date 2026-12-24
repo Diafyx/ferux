@@ -45,6 +45,19 @@ const CHANNEL_0: u16 = 0x40;
 #[cfg(target_os = "none")]
 const CHANNEL_0_RATE_GENERATOR: u8 = 0x34;
 
+/// How long [`wait_for_tick`] waits, in cycles of the time stamp counter. It
+/// needs no exact time, only a limit. Counters run at a few GHz. Even at
+/// 10 GHz this is 0.2 seconds, or 20 ticks, and at 1 GHz it is 2 seconds.
+#[cfg(target_os = "none")]
+const TICK_LIMIT_CYCLES: u64 = 2_000_000_000;
+
+/// The most cycles that [`poll`] counts between two looks, about 0.3 ms at
+/// 3 GHz. Two looks are normally far closer. A longer gap means that the CPU
+/// core did not run, for example because the host paused a virtual machine.
+/// The virtual timer may have had no time to raise its interrupt either.
+#[cfg(any(target_os = "none", test))]
+const MAX_GAP_CYCLES: u64 = 1_000_000;
+
 /// The ticks since [`init`].
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -102,10 +115,49 @@ pub fn init(on_tick: Option<fn()>) -> Result<(), Error> {
     })
 }
 
-/// Whether [`init`] has started the timer.
+/// Whether [`init`] has started the timer. This does not mean that ticks
+/// arrive, see [`wait_for_tick`].
 #[cfg(target_os = "none")]
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::Acquire)
+}
+
+/// Waits for the next tick, to check that ticks arrive. Returns `false` if
+/// none comes within a time limit, normally about a second, or if the timer is
+/// not started or interrupts are off.
+///
+/// Some machines accept the setup of the PIT, but it never raises an
+/// interrupt. Code that sleeps until a tick would then never wake up, so it
+/// must call this first. The time limit comes from the CPU's time stamp
+/// counter, which needs no interrupt, and the CPU core does not sleep.
+#[cfg(target_os = "none")]
+pub fn wait_for_tick() -> bool {
+    if !is_running() || !crate::cpu::interrupts_enabled() {
+        return false;
+    }
+    let before = ticks();
+    let ticked = || ticks() != before;
+    poll(TICK_LIMIT_CYCLES, crate::cpu::time_stamp, ticked)
+}
+
+/// Calls `done` until it returns `true`, for up to `limit` cycles of the
+/// clock `now`. Returns whether `done` did. A gap between two looks counts as
+/// at most [`MAX_GAP_CYCLES`], so a pause of the whole machine does not use up
+/// the limit.
+#[cfg(any(target_os = "none", test))]
+fn poll(limit: u64, now: impl Fn() -> u64, done: impl Fn() -> bool) -> bool {
+    let mut last = now();
+    let mut waited = 0;
+    while !done() {
+        if waited >= limit {
+            return false;
+        }
+        core::hint::spin_loop();
+        let time = now();
+        waited += time.saturating_sub(last).min(MAX_GAP_CYCLES);
+        last = time;
+    }
+    true
 }
 
 /// Counts a tick and runs the tick function. Only the interrupt handler for
@@ -149,6 +201,64 @@ pub const fn frequency_millihertz() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// Polls with a clock that moves by 10 on every look. `done` returns
+    /// `true` from time `at` on. Returns the result and the time at the end.
+    fn poll_until(limit: u64, at: u64) -> (bool, u64) {
+        let time = Cell::new(1_000);
+        let now = || {
+            time.set(time.get() + 10);
+            time.get()
+        };
+        let result = poll(limit, now, || time.get() >= at);
+        (result, time.get())
+    }
+
+    #[test]
+    fn poll_ends_when_the_condition_is_true() {
+        assert_eq!(poll_until(100, 1_050), (true, 1_050));
+        assert_eq!(poll_until(100, 0), (true, 1_010));
+    }
+
+    #[test]
+    fn poll_gives_up_at_the_limit() {
+        // The clock starts at 1010, so the limit is reached at 1110.
+        assert_eq!(poll_until(100, u64::MAX), (false, 1_110));
+    }
+
+    #[test]
+    fn poll_looks_once_more_at_the_limit() {
+        assert_eq!(poll_until(100, 1_110), (true, 1_110));
+    }
+
+    #[test]
+    fn poll_does_not_give_up_after_a_pause() {
+        // The machine stops for a long time after the first look. The
+        // condition becomes true a few looks later.
+        let looks = Cell::new(0);
+        let now = || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 { 0 } else { 1 << 40 }
+        };
+        assert!(poll(2 * MAX_GAP_CYCLES, now, || looks.get() >= 5));
+    }
+
+    #[test]
+    fn poll_accepts_a_clock_that_goes_back() {
+        let looks = Cell::new(0_u64);
+        let now = || {
+            looks.set(looks.get() + 1);
+            // 100, 200, then from 0 up again.
+            match looks.get() {
+                look @ ..=2 => look * 100,
+                look => (look - 3) * 100,
+            }
+        };
+        assert!(!poll(300, now, || false));
+        // One step before the clock went back, and two after it.
+        assert_eq!(looks.get(), 5);
+    }
 
     #[test]
     fn divisor_is_the_nearest_for_100_hz() {

@@ -25,7 +25,7 @@ The PS/2 controller, the i8042, has a data port at `0x60`, and a port at `0x64` 
 4. Reset the keyboard and wait for the result of its self-test, then tell it to send scan codes.
 5. Turn on the keyboard interrupt in the controller, and unmask line 1 of the PIC.
 
-Every wait has a time limit, so missing or broken hardware cannot stop the boot. The limits are counted in timer ticks: the CPU core checks the status, sleeps until the next interrupt, and checks again. For this reason, `keyboard::init` is refused unless the timer runs and interrupts are on.
+Every wait has a time limit, so a missing or broken controller or keyboard cannot stop the boot. The limits are counted in timer ticks: the CPU core checks the status, sleeps until the next interrupt, and checks again. This works only if ticks arrive. So `keyboard::init` first waits for one tick with [`timer::wait_for_tick`](interrupts.md#a-timer-that-gives-no-interrupts), which has a time limit of its own that needs no ticks. If no tick arrives, `keyboard::init` returns the error `NoTicks` and does not touch the controller.
 
 If the setup fails, the kernel logs a warning with the reason and continues without a keyboard:
 

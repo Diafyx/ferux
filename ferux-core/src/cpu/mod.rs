@@ -161,6 +161,16 @@ pub fn local_apic_base() -> Option<u64> {
     Some(base & mask & !0xfff)
 }
 
+/// Returns the time stamp counter, which counts up all the time, at a rate
+/// that Ferux does not know. It needs no setup and no interrupts.
+#[cfg(target_os = "none")]
+pub(crate) fn time_stamp() -> u64 {
+    // SAFETY: Every x86-64 CPU has the counter. The instruction only copies
+    // it into registers, and the kernel runs in ring 0, where it is always
+    // allowed.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 /// Lets the CPU core sleep between interrupts, for good. `hlt` waits for
 /// the next interrupt, the handler runs, and the core sleeps again.
 ///

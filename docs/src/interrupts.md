@@ -36,7 +36,8 @@ The PIT counts down from a *divisor* at a fixed input clock of 3579545 / 3 Hz, a
 | Function | What it does |
 |---|---|
 | `timer::init(on_tick)` | Sets up the PICs, routes them through the local APIC and starts the PIT, with interrupts still off. `on_tick` is an optional function that runs on every tick. It is refused if called a second time, or if the local APIC is missing or not set up as expected. |
-| `timer::is_running()` | Whether the timer has been started. |
+| `timer::is_running()` | Whether the timer has been started. This does not mean that ticks arrive. |
+| `timer::wait_for_tick()` | Waits for the next tick, with a time limit, and returns whether it came. |
 | `timer::ticks()` | The number of ticks since the timer started. |
 | `timer::uptime()` | The time since the timer started, from the ticks and the real tick length, so it does not drift. |
 | `timer::frequency_millihertz()` | The real tick rate, in thousandths of a hertz: 99998. |
@@ -49,6 +50,18 @@ The kernel calls `timer::init` once, after the IDT is loaded, and logs the rate.
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
 ```
+
+### A timer that gives no interrupts
+
+On some machines the PIT accepts its setup, but its interrupts never arrive. Code that sleeps with `hlt` until the next tick would then sleep forever. So before anything relies on ticks, `timer::wait_for_tick` checks that one arrives. It does not sleep, and it takes its time limit from the time stamp counter, which every x86-64 CPU has and which needs no interrupts. Ferux does not know how fast this counter runs. The limit of 2,000,000,000 cycles is about 0.7 seconds at 3 GHz, and at least 0.2 seconds, or 20 ticks, at any speed up to 10 GHz. If the core did not run for a while, for example because the host paused a virtual machine, that gap counts as at most 1,000,000 cycles. So such a pause does not lead to a false warning. A working timer ends the wait after at most one tick, about 10 ms.
+
+`keyboard::init` makes this check first, because the time limits of the keyboard setup are counted in ticks. If no tick arrives, the kernel logs a warning and finishes the boot without a keyboard:
+
+```text
+[WARN ] The timer gives no interrupts, so the keyboard is not started
+```
+
+In such a boot, `timer::ticks` and `timer::uptime` stay at 0. Ferux has no other timer to fall back to yet.
 
 ## Waiting for interrupts
 
@@ -75,6 +88,8 @@ A PIC line without a driver is masked, so an interrupt on it should never arrive
 
 The main code in `timer_log` pauses for a few milliseconds after each line, busy-waiting without I/O. In QEMU without hardware acceleration, no ticks arrived while the code wrote log lines without a pause.
 
+The `timer_missing` test case boots the Ferux kernel in a machine without a PIT (`-machine pit=off`). The kernel must log the warning and finish the boot. The case checks the warning. It cannot show an endless wait, because in QEMU the keyboard setup finishes even without ticks.
+
 The `boot` test checks the timer and interrupt lines in the boot log. The runner waits half a second after the last line before it stops QEMU, so about 50 ticks arrive while it checks that no panic report appears.
 
-Unit tests check the PIT divisor, the uptime arithmetic, the PIC masks and vectors, and which PICs get an end-of-interrupt.
+Unit tests check the PIT divisor, the uptime arithmetic, the time limit of the wait for a tick, the PIC masks and vectors, and which PICs get an end-of-interrupt.

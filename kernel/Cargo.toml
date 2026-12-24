@@ -75,6 +75,11 @@ harness = false
 test = false
 
 [[test]]
+name = "machine_check"
+harness = false
+test = false
+
+[[test]]
 name = "foreign_request"
 harness = false
 test = false

@@ -14,7 +14,8 @@
 //!
 //! The test kernels are the files in `kernel/tests/`.
 //!
-//! A case can also press keys, through QEMU's monitor (see [`Setup::Keys`]).
+//! A case can also press keys or raise a machine check, through QEMU's monitor
+//! (see [`Setup::Monitor`]).
 //!
 //! `cargo xtask check-image` uses the same runner to boot an ISO image and
 //! check it like the `boot` case.
@@ -82,12 +83,12 @@ enum Setup {
     Plain,
     /// More options for QEMU.
     QemuArgs(&'static [&'static str]),
-    /// Once the serial output contains `after`, the runner presses `keys`
-    /// one after the other. Each is an argument for the `sendkey` command of
-    /// the QEMU monitor: key names joined by `-`.
-    Keys {
+    /// Once the serial output contains `after`, the runner sends `commands`
+    /// to the QEMU monitor, one after the other. For example, `sendkey`
+    /// presses and releases a key, given as key names joined by `-`.
+    Monitor {
         after: &'static str,
-        keys: &'static [&'static str],
+        commands: &'static [&'static str],
     },
 }
 
@@ -268,6 +269,30 @@ const CASES: &[Case] = &[
         ),
     },
     Case {
+        name: "machine_check",
+        kernel: Kernel::Test("machine_check"),
+        setup: Setup::Monitor {
+            after: "READY\n",
+            // CPU 0, bank 0, then the status: valid, not corrected, enabled,
+            // and the state of the CPU may be wrong (bits 63, 61, 60 and 57).
+            // Then the global status: a machine check is in progress (bit 2).
+            // Then the address and the extra information, not used here.
+            commands: &["mce 0 0 0xb200000000000000 0x4 0 0"],
+        },
+        expect: Expect::Output {
+            texts: &[
+                "KERNEL PANIC: CPU exception: machine check (vector 18)\n",
+                " CS=0x0000000000000008 RFLAGS=0x",
+                // Only a handler on its own stack can run with this one.
+                "  RSP=0x7777777777777777 SS=0x0000000000000010\n",
+                "  RAX=0x1111111111111111 RBX=0x2222222222222222 RCX=0x3333333333333333\n",
+                "  at ",
+                "idt.rs:",
+            ],
+            forbidden: &["CR2="],
+        },
+    },
+    Case {
         name: "foreign_request",
         kernel: Kernel::Test("foreign_request"),
         setup: Setup::Plain,
@@ -325,26 +350,26 @@ const CASES: &[Case] = &[
         name: "keyboard",
         kernel: Kernel::Test("keyboard"),
         // The kernel compares the keys with its own list, in the same order.
-        setup: Setup::Keys {
+        setup: Setup::Monitor {
             after: "READY\n",
-            keys: &[
-                "a",
-                "shift-a",
-                "caps_lock",
-                "b",
-                "shift-b",
-                "1",
-                "caps_lock",
-                "c",
-                "shift-1",
-                "spc",
-                "ret",
-                "up",
-                "f12",
-                "ctrl-c",
-                "kp_7",
-                "num_lock",
-                "kp_7",
+            commands: &[
+                "sendkey a",
+                "sendkey shift-a",
+                "sendkey caps_lock",
+                "sendkey b",
+                "sendkey shift-b",
+                "sendkey 1",
+                "sendkey caps_lock",
+                "sendkey c",
+                "sendkey shift-1",
+                "sendkey spc",
+                "sendkey ret",
+                "sendkey up",
+                "sendkey f12",
+                "sendkey ctrl-c",
+                "sendkey kp_7",
+                "sendkey num_lock",
+                "sendkey kp_7",
             ],
         },
         expect: Expect::Exit(EXIT_SUCCESS),
@@ -352,9 +377,9 @@ const CASES: &[Case] = &[
     Case {
         name: "keyboard_log",
         kernel: Kernel::Main,
-        setup: Setup::Keys {
+        setup: Setup::Monitor {
             after: "Waiting for interrupts.\n",
-            keys: &["h", "shift-i", "f1"],
+            commands: &["sendkey h", "sendkey shift-i", "sendkey f1"],
         },
         expect: Expect::Output {
             texts: &[
@@ -580,27 +605,27 @@ fn run_case(
 ) -> Result<Run, String> {
     let (mut command, _) = qemu::command(layout, drive)?;
     command.args(QEMU_TEST_ARGS);
-    let mut keyboard = None;
+    let mut commands_after = None;
     match setup {
         Setup::Plain => {}
         Setup::QemuArgs(args) => {
             command.args(args);
         }
-        Setup::Keys { after, keys } => {
+        Setup::Monitor { after, commands } => {
             let monitor = Monitor::listen()?;
             command.args(["-monitor", &monitor.qemu_address()?]);
-            keyboard = Some((monitor, after, keys));
+            commands_after = Some((monitor, after, commands));
         }
     }
-    watch(&mut command, keyboard, expect)
+    watch(&mut command, commands_after, expect)
 }
 
-/// Starts QEMU with `command` and collects what happens. Presses the keys of
-/// `keyboard` once its text is there. Stops QEMU early once the output that
-/// `expect` asks for is there.
+/// Starts QEMU with `command` and collects what happens. Sends the monitor
+/// commands of `commands_after` once its text is there. Stops QEMU early once
+/// the output that `expect` asks for is there.
 fn watch(
     command: &mut Command,
-    mut keyboard: Option<(Monitor, &'static str, &'static [&'static str])>,
+    mut commands_after: Option<(Monitor, &'static str, &'static [&'static str])>,
     expect: Expect,
 ) -> Result<Run, String> {
     let mut child = command
@@ -636,9 +661,9 @@ fn watch(
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
         let text = String::from_utf8_lossy(&serial).replace("\r\n", "\n");
-        if let Some((monitor, after, keys)) = &mut keyboard
+        if let Some((monitor, after, commands)) = &mut commands_after
             && text.contains(*after)
-            && let Err(error) = monitor.press(std::mem::take(keys))
+            && let Err(error) = monitor.send(std::mem::take(commands))
         {
             stop(&mut child)?;
             return Err(error);
@@ -688,7 +713,7 @@ impl Monitor {
     fn listen() -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|e| format!("could not open a port for the QEMU monitor: {e}"))?;
-        // QEMU connects before the kernel starts, so `press` never has to
+        // QEMU connects before the kernel starts, so `send` never has to
         // wait for it. If QEMU did not connect, `accept` fails at once.
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -703,12 +728,15 @@ impl Monitor {
         Ok(format!("tcp:{address}"))
     }
 
-    /// Presses and releases `keys` one after the other.
-    fn press(&mut self, keys: &[&str]) -> Result<(), String> {
-        if keys.is_empty() {
+    /// Sends `commands` one after the other.
+    fn send(&mut self, commands: &[&str]) -> Result<(), String> {
+        if commands.is_empty() {
             return Ok(());
         }
-        let commands: String = keys.iter().map(|key| format!("sendkey {key}\n")).collect();
+        // The kernel can still have a few steps to do after it wrote the text
+        // that the runner waited for.
+        thread::sleep(Duration::from_millis(200));
+        let lines: String = commands.iter().map(|c| format!("{c}\n")).collect();
         let (mut connection, _) = self
             .listener
             .accept()
@@ -716,8 +744,8 @@ impl Monitor {
         // On Windows, the connection is non-blocking like the listener.
         connection
             .set_nonblocking(false)
-            .and_then(|()| connection.write_all(commands.as_bytes()))
-            .map_err(|e| format!("could not send keys to QEMU: {e}"))?;
+            .and_then(|()| connection.write_all(lines.as_bytes()))
+            .map_err(|e| format!("could not send commands to QEMU: {e}"))?;
         // Stays open until the case ends.
         self.connection = Some(connection);
         Ok(())

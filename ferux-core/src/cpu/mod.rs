@@ -25,13 +25,18 @@ const IA32_PAT: u32 = 0x277;
 #[cfg(target_os = "none")]
 const IA32_EFER: u32 = 0xc000_0080;
 
+/// The CR4 bit that turns on the machine check exception.
+const CR4_MCE: u32 = 1 << 6;
+
 /// Returns the physical address of the top-level page table, from CR3.
 #[cfg(target_os = "none")]
 pub(crate) fn page_table_root() -> u64 {
     let cr3: u64;
     // SAFETY: Reading CR3 only copies it into a register. It does not change
-    // the CPU state, and the kernel runs in ring 0, where it is allowed.
-    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    // the CPU state, and the kernel runs in ring 0, where it is allowed. The
+    // manual of Intel leaves the status flags undefined after a move from or
+    // to a control register, so no such block has the `preserves_flags` option.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
     // Bits 12 and up hold the address. The low bits are cache flags.
     cr3 & 0x000f_ffff_ffff_f000
 }
@@ -42,7 +47,7 @@ pub(crate) fn five_level_paging() -> bool {
     let cr4: u64;
     // SAFETY: Reading CR4 only copies it into a register. It does not change
     // the CPU state, and the kernel runs in ring 0, where it is allowed.
-    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack)) };
     cr4 & (1 << 12) != 0
 }
 
@@ -55,6 +60,39 @@ pub(crate) fn flush_page(address: u64) {
     // kernel runs in ring 0, where it is allowed. It does not access the
     // memory at `address`.
     unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+}
+
+/// Turns on the machine check exception (CR4.MCE), if the CPU has it. While it
+/// is off, the CPU shuts down at a machine check, without a report. Call it
+/// once the IDT is loaded.
+///
+/// It does not set up the machine check banks, which choose the errors that
+/// raise the exception. They stay as the firmware left them.
+///
+/// This covers only the CPU core that runs it. Many CPUs send a machine check
+/// to every core, and one core with the bit clear can still reset the
+/// computer. Once Ferux starts other cores, each must call this too.
+fn enable_machine_checks() {
+    // CPUID leaf 1, EDX bit 7: the CPU has the exception.
+    if __cpuid(1).edx & (1 << 7) == 0 {
+        return;
+    }
+    // SAFETY: CPUID reports the exception, so CR4 has its bit, and the kernel
+    // runs in ring 0, where writing CR4 is allowed. All other bits keep their
+    // values. The bit only changes what the CPU does at a machine check: it
+    // runs the handler instead of shutting down. `idt::init`, the only caller,
+    // has loaded the IDT before. The handler can run right after the write, so
+    // the block has no `nomem` option.
+    unsafe {
+        asm!(
+            "mov {cr4}, cr4",
+            "or {cr4}, {mce}",
+            "mov cr4, {cr4}",
+            cr4 = out(reg) _,
+            mce = const CR4_MCE,
+            options(nostack),
+        );
+    }
 }
 
 /// Reads a model-specific register.

@@ -149,8 +149,9 @@ pub(super) fn is_loaded() -> bool {
     LOADED.load(Ordering::Acquire)
 }
 
-/// Builds the IDT, with an entry stub for every vector, and loads it. Call it
-/// once, at boot, after [`gdt::init`], on the CPU core that boots.
+/// Builds the IDT, with an entry stub for every vector, and loads it. Then
+/// turns on the machine check exception, which is off when the kernel starts.
+/// Call it once, at boot, after [`gdt::init`], on the CPU core that boots.
 ///
 /// `breakpoint` runs for each breakpoint (`int3`). When it returns, the code
 /// continues after the `int3` instruction. It runs with interrupts disabled.
@@ -196,6 +197,7 @@ pub fn init(breakpoint: fn(&Frame)) -> Result<(), InitError> {
             options(readonly, nostack, preserves_flags),
         );
     }
+    super::enable_machine_checks();
     Ok(())
 }
 
@@ -455,7 +457,7 @@ fn read_cr2() -> u64 {
     let cr2;
     // SAFETY: Reading CR2 only copies it into a register. It does not change
     // the CPU state, and the kernel runs in ring 0, where it is allowed.
-    unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
+    unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     cr2
 }
 

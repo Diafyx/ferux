@@ -59,6 +59,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `invalid_opcode` | `kernel/tests/invalid_opcode.rs` | An invalid opcode exception prints its report with every register value. |
 | `general_protection_fault` | `kernel/tests/general_protection_fault.rs` | A general protection fault prints its report with the error code and every register value. |
 | `page_fault` | `kernel/tests/page_fault.rs` | A page fault prints its report with the error code, CR2 and every register value. |
+| `machine_check` | `kernel/tests/machine_check.rs` | A machine check that the runner raises prints its report, although the interrupted code has no usable stack. See [CPU setup](cpu.md#machine-checks). |
 | `foreign_request` | `kernel/tests/foreign_request.rs` | Limine ignores a request from outside `ferux-core`. See [Limine requests](boot.md#limine-requests). |
 | `device_page` | `kernel/tests/device_page.rs` | The local APIC registers are mapped and read, and wrong addresses are refused. See [Memory](memory.md#testing). |
 | `guard_page` | `kernel/tests/guard_page.rs` | An unmapped guard page gives a page fault with its address in CR2. |
@@ -84,7 +85,7 @@ Each test case may run for 120 seconds. When it fails, the runner prints the rea
 
 ### Pressing keys
 
-A test case can have a `Setup` that differs from a plain boot: extra QEMU options, or keys to press. To press keys, the runner listens on a free TCP port on `127.0.0.1` and starts QEMU with its monitor connected to that port. Once the serial output contains a given text, the runner sends one `sendkey` command for each key. This works the same on Linux and Windows.
+A test case can have a `Setup` that differs from a plain boot: extra QEMU options, or commands for the QEMU monitor. For the commands, the runner listens on a free TCP port on `127.0.0.1` and starts QEMU with its monitor connected to that port. Once the serial output contains a given text, the runner sends the commands: `sendkey` presses a key, and `mce` raises a machine check. This works the same on Linux and Windows.
 
 ## Testing the release image
 

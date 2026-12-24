@@ -9,7 +9,7 @@ This chapter describes how Ferux starts and how it writes its first output.
 3. Limine maps the kernel at `0xffffffff80000000` or above. The kernel is a position-independent executable, so Limine moves it there by itself.
 4. Limine finds the kernel's *requests* and fills in its *responses*, described below.
 5. Limine jumps to the kernel's entry point, `_start`. At this point, the CPU is in 64-bit mode with paging enabled, interrupts are disabled, the stack is at least 64 KiB, and the UEFI boot services have exited.
-6. `_start` checks the base revision, switches to the [kernel stack](cpu.md#the-kernel-stack), then calls the kernel's main function.
+6. `_start` checks the base revision, copies what Limine reported into the kernel image, switches to the [kernel stack](cpu.md#the-kernel-stack), then calls the kernel's main function.
 7. The kernel sets up the serial port and the [screen](console.md), loads its own GDT, TSS and IDT, unmaps the guard page below the kernel stack (see [CPU setup](cpu.md)), and logs what the bootloader reported.
 8. The kernel sets up the [frame allocator](memory.md#the-frame-allocator). If that fails, the boot stops with a panic report.
 9. The kernel starts the [timer](interrupts.md), turns interrupts on, and sets up the [keyboard](keyboard.md). Then it waits for interrupts, and logs each key press.
@@ -36,7 +36,23 @@ A plain `cargo build` does not check the kernel file.
 
 If Limine does not support base revision 6, the responses may not have the layout that Ferux expects. The entry point then writes an error to the serial port and halts.
 
-The responses are in memory of the kind *bootloader reclaimable*. `ferux-core` gives safe access to them for the whole run, which is sound only as long as Ferux never reuses that memory. The [frame allocator](memory.md#the-frame-allocator) therefore never hands it out.
+### Copies of the responses
+
+The responses are in memory of the kind *bootloader reclaimable*, which an operating system may reuse once it no longer needs the data there. So the entry point copies what Ferux needs into the kernel image, before the kernel's main function runs:
+
+- the memory map;
+- the bootloader's name and version;
+- the address and the format of the first framebuffer;
+- the offset of the higher-half direct map.
+
+After that, Ferux never reads the responses again. The compiler checks this: in `ferux-core`, a reference to a response can exist only during the copy, and a function that would return one does not compile. `ferux_core::boot` gives access only to the copies.
+
+The copies have fixed sizes, because there is no memory allocator at that time:
+
+- There is room for 1024 memory map regions, which is also the most that Limine 12 passes on. If a map is longer, Ferux uses no part of it, logs an error and stops the boot, because a region that is left out could be memory that is in use.
+- The name and the version are cut after 64 bytes.
+
+Ferux does not reuse this memory yet. The [frame allocator](memory.md#the-frame-allocator) never hands it out.
 
 ## The entry point
 

@@ -34,7 +34,7 @@ const LOWEST_ADDRESS: u64 = 1024 * 1024;
 pub enum InitError {
     /// [`init`] succeeded before.
     AlreadyInitialized,
-    /// Limine did not provide a memory map.
+    /// There is no memory map. [`boot::memory_map`] says why.
     NoMemoryMap,
     /// Limine did not report the offset of its higher-half direct map.
     NoDirectMap,
@@ -64,7 +64,7 @@ static ALLOCATOR: FrameAllocator = FrameAllocator::new();
 
 /// Sets up the frame allocator from the memory map. It can succeed only once.
 pub fn init() -> Result<(), InitError> {
-    let regions = boot::memory_map().ok_or(InitError::NoMemoryMap)?;
+    let regions = boot::memory_map().map_err(|_| InitError::NoMemoryMap)?;
     let hhdm = boot::hhdm_offset().ok_or(InitError::NoDirectMap)?;
     let direct_map = ptr::with_exposed_provenance_mut(hhdm as usize);
     // SAFETY: Limine maps all usable memory in its direct map, readable and

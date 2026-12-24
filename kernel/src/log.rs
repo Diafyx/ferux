@@ -18,7 +18,7 @@ use ferux_core::sync::{PanicLock, SetOnce};
 use crate::console::{self, Console};
 
 /// The console on the screen, once [`init`] has set it up.
-static CONSOLE: PanicLock<SetOnce<Console<'static>>> = PanicLock::new(SetOnce::new());
+static CONSOLE: PanicLock<SetOnce<Option<Console<'static>>>> = PanicLock::new(SetOnce::new(None));
 
 /// How important a message is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,8 +64,8 @@ pub fn init() -> Outputs {
     let screen = boot::take_framebuffer().map(|framebuffer| {
         let console = Console::new(framebuffer.buffer, framebuffer.format);
         let size = (framebuffer.format, console.columns(), console.rows());
-        // The framebuffer is handed out only once, so `CONSOLE` is empty.
-        let _ = CONSOLE.lock().set(console);
+        // The framebuffer is handed out only once, so `CONSOLE` is not set.
+        let _ = CONSOLE.lock().set(|slot| *slot = Some(console));
         size
     });
     Outputs { serial, screen }
@@ -80,7 +80,7 @@ pub fn init() -> Outputs {
 pub fn write(level: Level, args: fmt::Arguments<'_>) {
     let label = level.label();
     COM1.write_fmt(format_args!("[{label}] {args}\n"));
-    if let Some(mut console) = CONSOLE.lock().get() {
+    if let Some(mut console) = CONSOLE.lock().get().and_then(Option::as_ref) {
         // Writing to the console cannot fail.
         let _ = console.write_fmt(format_args!("[{label}] {args}\n"));
     }
@@ -105,7 +105,7 @@ pub fn report_panic(token: &mut PanicToken, info: &PanicInfo<'_>) {
     // Serial first: it is the simpler output, so the report most likely gets
     // out there even if drawing on the screen fails.
     COM1.write_fmt_in_panic(token, format_args!("\n{report}"));
-    if let Some(mut console) = CONSOLE.get_in_panic(token).get() {
+    if let Some(mut console) = CONSOLE.get_in_panic(token).get().and_then(Option::as_ref) {
         console.set_color(console::RED);
         let _ = write!(console, "\n{report}");
     }

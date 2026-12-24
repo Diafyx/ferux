@@ -28,9 +28,8 @@ fn main() -> ! {
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
 
     let usable = boot::memory_map()
-        .and_then(|mut regions| {
-            regions.find(|r| r.kind == MemoryKind::Usable && r.length >= PAGE_SIZE)
-        })
+        .expect("Limine provides a memory map")
+        .find(|region| region.kind == MemoryKind::Usable && region.length >= PAGE_SIZE)
         .map(|region| region.base.next_multiple_of(PAGE_SIZE))
         .expect("the memory map has usable memory");
     let apic = cpu::local_apic_base().expect("the CPU has a local APIC");

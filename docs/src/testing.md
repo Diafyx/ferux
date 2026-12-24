@@ -75,7 +75,9 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
 | `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
 
-The cases for the Ferux kernel boot the debug build from the boot directory, the same file that `cargo xtask run` boots. Cargo builds the kernel a second time together with the test kernels, with the features that only they need. The runner does not boot that file. The release image is checked like the `boot` case, see below.
+The cases for the Ferux kernel boot the kernel from the boot directory. Without `--release`, this is the same file that `cargo xtask run` boots. Cargo builds the kernel a second time together with the test kernels, with the features that only they need. The runner does not boot that file. The release image is checked like the `boot` case, see below.
+
+`cargo xtask test --release` runs the same cases with release builds, because a mistake in low-level code can show up only after the compiler has optimized it. CI runs the debug builds on Linux and Windows, and the release builds on Linux.
 
 A case that checks the serial output looks for its expected texts in a fixed order: each one must come after the end of the one before it.
 

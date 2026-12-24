@@ -24,6 +24,9 @@ Commands:
   check-image <iso>  Boot an ISO image in QEMU and check that Ferux starts
   help               Print this help
 
+Options for test:
+  --release          Test the release builds of the kernels
+
 Options for run:
   --gdb              Wait for GDB on localhost:1234 before the CPU starts
   -- <args>          Pass the remaining arguments to QEMU
@@ -60,16 +63,14 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
             if let Some(arg) = rest.first() {
                 return Err(format!("unexpected argument `{arg}` for `build`"));
             }
-            build(&Layout::new())?;
+            build(&Layout::new(), false)?;
             Ok(ExitCode::SUCCESS)
         }
         "test" => {
-            if let Some(arg) = rest.first() {
-                return Err(format!("unexpected argument `{arg}` for `test`"));
-            }
+            let release = parse_test_options(rest)?;
             let layout = Layout::new();
-            build(&layout)?;
-            test::run(&layout)
+            build(&layout, release)?;
+            test::run(&layout, release)
         }
         "image" => {
             if let Some(arg) = rest.first() {
@@ -87,13 +88,23 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
         "run" => {
             let options = qemu::RunOptions::parse(rest)?;
             let layout = Layout::new();
-            build(&layout)?;
+            build(&layout, false)?;
             qemu::run(&layout, &options)
         }
         other => Err(format!(
             "unknown command `{other}`. Run `cargo xtask help` for the list of commands."
         )),
     }
+}
+
+/// Parses the options of `cargo xtask test`. Returns whether it tests the
+/// release builds.
+fn parse_test_options(args: &[String]) -> Result<bool, String> {
+    let release = args.first().is_some_and(|arg| arg == "--release");
+    if let Some(arg) = args.get(usize::from(release)) {
+        return Err(format!("unexpected argument `{arg}` for `test`"));
+    }
+    Ok(release)
 }
 
 /// The paths that the build uses. Everything the build writes is under
@@ -116,17 +127,11 @@ impl Layout {
         Self { root, target }
     }
 
-    /// The kernel executable that Cargo builds.
-    fn kernel(&self) -> PathBuf {
-        self.target.join(KERNEL_TARGET).join("debug").join("kernel")
-    }
-
-    /// The kernel executable that Cargo builds with `--release`.
-    fn release_kernel(&self) -> PathBuf {
-        self.target
-            .join(KERNEL_TARGET)
-            .join("release")
-            .join("kernel")
+    /// The kernel executable that Cargo builds, with `--release` if
+    /// `release` is true.
+    fn kernel(&self, release: bool) -> PathBuf {
+        let profile = if release { "release" } else { "debug" };
+        self.target.join(KERNEL_TARGET).join(profile).join("kernel")
     }
 
     /// The folder that QEMU uses as the boot drive.
@@ -149,7 +154,8 @@ verbose: yes
     path: boot():/boot/ferux
 ";
 
-/// Builds the kernel and lays out the boot directory:
+/// Builds the kernel, with `--release` if `release` is true, and lays out the
+/// boot directory:
 ///
 /// ```text
 /// target/boot/
@@ -157,14 +163,17 @@ verbose: yes
 ///   EFI/BOOT/limine.conf   the Limine configuration
 ///   boot/ferux             the kernel
 /// ```
-fn build(layout: &Layout) -> Result<(), String> {
+fn build(layout: &Layout, release: bool) -> Result<(), String> {
     println!("Building the kernel");
     let mut command = cargo(layout, &["build", "--package", "kernel"]);
+    if release {
+        command.arg("--release");
+    }
     run(&mut command, "cargo build")?;
-    requests::check(&layout.kernel())?;
+    requests::check(&layout.kernel(release))?;
 
     let boot = layout.boot();
-    make_boot_dir(layout, &boot, &layout.kernel())?;
+    make_boot_dir(layout, &boot, &layout.kernel(release))?;
     println!("Boot directory: {}", boot.display());
     Ok(())
 }
@@ -221,4 +230,34 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
 
 fn io_error(action: &str, path: &Path, error: &std::io::Error) -> String {
     format!("could not {action} {}: {error}", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(list: &[&str]) -> Result<bool, String> {
+        let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        parse_test_options(&args)
+    }
+
+    #[test]
+    fn test_options_choose_the_build() {
+        assert_eq!(parse(&[]), Ok(false));
+        assert_eq!(parse(&["--release"]), Ok(true));
+    }
+
+    #[test]
+    fn test_options_reject_other_arguments() {
+        assert!(parse(&["--fast"]).unwrap_err().contains("`--fast`"));
+        let error = parse(&["--release", "extra"]).unwrap_err();
+        assert!(error.contains("`extra`"));
+    }
+
+    #[test]
+    fn each_build_has_its_own_kernel_path() {
+        let layout = Layout::new();
+        assert!(layout.kernel(false).ends_with("debug/kernel"));
+        assert!(layout.kernel(true).ends_with("release/kernel"));
+    }
 }

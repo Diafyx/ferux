@@ -192,11 +192,26 @@ jobs:
       # the test kernels.
       - name: Check that the boot case used the plain kernel
         run: cmp target/boot/boot/ferux target/test-boot/boot/boot/ferux
+      # Users get an optimized kernel, so the same tests run on one. Linux
+      # alone is enough, because the kernel code is the same on both systems.
+      - name: Boot the release builds of the kernels in QEMU
+        if: runner.os == 'Linux'
+        run: cargo --locked xtask test --release
       # On Windows, the release image is built in WSL, as the documentation
       # describes, so these steps run on Linux only.
       - name: Build the release image
         if: runner.os == 'Linux'
         run: cargo --locked xtask image
+      # The tests also pass with a debug build in the wrong place. Only debug
+      # builds have debug information, as the first line makes sure.
+      - name: Check that these were release builds
+        if: runner.os == 'Linux'
+        run: |
+          grep -q '\.debug_info' target/x86_64-unknown-none/debug/kernel
+          status=0
+          grep -l '\.debug_info' target/iso-root/boot/ferux target/test-boot/*/boot/ferux || status=$?
+          # 1 means that no file has it. 2 means that a file is missing.
+          test "$status" -eq 1
       - name: Boot the release image in QEMU
         if: runner.os == 'Linux'
         run: cargo --locked xtask check-image target/image/ferux-x86_64.iso

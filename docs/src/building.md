@@ -117,6 +117,7 @@ cargo doc --no-deps -p ferux-core -p kernel --lib --all-features --document-priv
 cargo doc --no-deps -p xtask --document-private-items
 cargo xtask build
 cargo xtask test
+cargo xtask test --release
 cargo xtask image
 cargo xtask check-image target/image/ferux-x86_64.iso
 ```

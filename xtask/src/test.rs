@@ -293,6 +293,23 @@ const CASES: &[Case] = &[
         },
     },
     Case {
+        name: "non_maskable_interrupt",
+        kernel: Kernel::Test("non_maskable_interrupt"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "KERNEL PANIC: CPU exception: non-maskable interrupt (vector 2)\n",
+                " CS=0x0000000000000008 RFLAGS=0x",
+                // Only a handler on its own stack can run with this one.
+                "  RSP=0x7777777777777777 SS=0x0000000000000010\n",
+                "  RAX=0x1111111111111111 RBX=0x2222222222222222 RCX=0x3333333333333333\n",
+                "  at ",
+                "idt.rs:",
+            ],
+            forbidden: &["CR2="],
+        },
+    },
+    Case {
         name: "foreign_request",
         kernel: Kernel::Test("foreign_request"),
         setup: Setup::Plain,

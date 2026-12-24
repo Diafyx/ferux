@@ -80,6 +80,11 @@ harness = false
 test = false
 
 [[test]]
+name = "non_maskable_interrupt"
+harness = false
+test = false
+
+[[test]]
 name = "foreign_request"
 harness = false
 test = false

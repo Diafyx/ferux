@@ -8,6 +8,9 @@
 //! exception. The instruction itself changes no register. So the exception
 //! report must show exactly these values, and a test can check that the
 //! entry stubs saved each register in its right place.
+//!
+//! Call [`idt::init`](super::idt::init) first. Without Ferux's IDT, the CPU
+//! finds no handler for the exception and resets.
 
 use core::arch::asm;
 
@@ -223,6 +226,24 @@ pub fn sleep_without_a_stack() -> ! {
     unsafe { asm_with_patterns!([], ["mov rsp, rbp", "2: hlt", "jmp 2b"], options(noreturn)) }
 }
 
+/// Runs the handler of a non-maskable interrupt with `int 2`, while the stack
+/// pointer points to no memory: RSP holds the pattern of RBP. The report can
+/// only appear if the handler runs on its own stack.
+///
+/// The CPU handles `int 2` like a real non-maskable interrupt, except that it
+/// does not hold back further ones. Neither has an error code. Call it with
+/// interrupts off. Normal interrupts have no stack of their own.
+pub fn non_maskable_interrupt() -> ! {
+    // SAFETY: The handler of a non-maskable interrupt runs on its own stack,
+    // reports the interrupt and halts the CPU core, so the code never
+    // continues. If it had no stack of its own, the CPU could not save the
+    // state at the address in RSP, which is not canonical, and would raise a
+    // double fault, whose handler has its own stack and also halts. The
+    // block does not use the stack itself and never returns, so it may
+    // change every register, also RSP.
+    unsafe { asm_with_patterns!([], ["mov rsp, rbp", "int 2", "ud2"], options(noreturn)) }
+}
+
 /// Reads the byte at `address`, which must not be mapped, so the CPU raises
 /// a page fault with `address` in CR2. The registers do not get patterns.
 pub fn read_unmapped(address: u64) -> ! {
@@ -230,8 +251,10 @@ pub fn read_unmapped(address: u64) -> ! {
     // returns from. If the page is not mapped, it faults before it reaches
     // memory, and the handler reports the page fault and halts the CPU core.
     // If the page is mapped after all, `ud2` stops the code instead, so the
-    // value read is never used. The block never returns, so it may change
-    // every register.
+    // value read is never used. The test kernels only pass addresses of
+    // memory that was unmapped before, not of device registers, where a read
+    // could change something. The block never returns, so it may change every
+    // register.
     unsafe {
         asm!(
             "mov al, byte ptr [{address}]",

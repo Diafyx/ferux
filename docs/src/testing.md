@@ -60,6 +60,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `general_protection_fault` | `kernel/tests/general_protection_fault.rs` | A general protection fault prints its report with the error code and every register value. |
 | `page_fault` | `kernel/tests/page_fault.rs` | A page fault prints its report with the error code, CR2 and every register value. |
 | `machine_check` | `kernel/tests/machine_check.rs` | A machine check that the runner raises prints its report, although the interrupted code has no usable stack. See [CPU setup](cpu.md#machine-checks). |
+| `non_maskable_interrupt` | `kernel/tests/non_maskable_interrupt.rs` | The handler of a non-maskable interrupt prints its report, although the interrupted code has no usable stack. See [CPU setup](cpu.md#testing). |
 | `foreign_request` | `kernel/tests/foreign_request.rs` | Limine ignores a request from outside `ferux-core`. See [Limine requests](boot.md#limine-requests). |
 | `device_page` | `kernel/tests/device_page.rs` | The local APIC registers are mapped and read, and wrong addresses are refused. See [Memory](memory.md#testing). |
 | `guard_page` | `kernel/tests/guard_page.rs` | An unmapped guard page gives a page fault with its address in CR2. |

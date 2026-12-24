@@ -21,7 +21,7 @@ A PIC can report a *spurious* interrupt on its lowest-priority line, 7 or 15, wh
 
 ## The local APIC
 
-Each CPU core has a local APIC, which takes interrupts to that core. Limine turns it on and masks its local interrupt entries, so the PICs cannot reach the core at first. Ferux maps the local APIC registers with [`map_device_page`](memory.md#device-registers), and sets the entry for the LINT0 pin to *ExtINT* delivery, unmasked. The core then asks the PIC for the vector of each interrupt, as if there were no local APIC. These interrupts need an end-of-interrupt only at the PIC, not at the local APIC.
+Each CPU core has a local APIC, which takes interrupts to that core. Limine turns it on and masks its local interrupt entries, so the PICs cannot reach the core at first. Ferux maps the local APIC registers with [`map_device_page`](memory.md#device-registers), and sets the entry for the LINT0 pin to *ExtINT* delivery, unmasked. The core then asks the PIC for the vector of each interrupt, as if there were no local APIC. These interrupts need an end-of-interrupt only at the PIC, not at the local APIC. The other entries stay masked, also the one for the LINT1 pin, which can carry [non-maskable interrupts](cpu.md#the-task-state-segment-and-the-ist-stacks).
 
 The local APIC also has a *spurious* vector, for an interrupt that went away before the core took it. Limine sets it to 255, and Ferux checks this before it routes the PICs. A spurious interrupt on vector 255 needs no handling and no end-of-interrupt.
 

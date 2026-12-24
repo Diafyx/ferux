@@ -37,6 +37,8 @@ Ferux has three IST stacks of 16 KiB each, static in the kernel image:
 
 The [IDT entries](#the-interrupt-descriptor-table) for these three exceptions select these stacks. The IST stacks have no guard pages.
 
+A non-maskable interrupt (NMI) can reach the CPU core through the LINT1 pin of its local APIC, or as a message from a device or from another core. Limine masks the pin, and Ferux does not unmask it yet, so nothing arrives that way. The mask has no effect on messages. An NMI that does arrive is fatal and ends in a report, unless another panic report is already running.
+
 The TSS has no I/O permission bitmap. The stack pointers for a change from user mode to the kernel are unused until Ferux has user mode.
 
 ## The kernel stack
@@ -158,6 +160,8 @@ The exception test kernels use functions from `ferux_core::cpu::trigger`, which 
 | `page_fault` | Page fault, from a read at the unmapped address `0xffffffffffffffff` | As for `divide_error`, with error code 0 and CR2 set to the address. |
 
 The `machine_check` test kernel loads the registers in the same way, sets the stack pointer to an address without memory, and sleeps. The test runner then raises a machine check with the `mce` command of the QEMU monitor. The report must show the values of RAX, RBX and RCX and the broken stack pointer. This proves that the exception is turned on, and that its handler runs on its own IST stack: on the broken stack, the CPU could not even save its state.
+
+The `non_maskable_interrupt` test kernel also sets the stack pointer to an address without memory, then runs the handler with the instruction `int 2`. The report must show the values of RAX, RBX and RCX and the broken stack pointer, which proves that this handler runs on its own IST stack too. The test does not cover how a real non-maskable interrupt reaches the CPU core.
 
 Two more test kernels overflow the kernel stack with plain Rust code, without `trigger`. Both unmap the guard page first, and both must end with a double fault report that has the `kernel stack overflow` line and CR2:
 

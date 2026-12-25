@@ -433,6 +433,19 @@ const CASES: &[Case] = &[
             forbidden: &["[ERROR]", "KERNEL PANIC"],
         },
     },
+    Case {
+        name: "timer_missing",
+        kernel: Kernel::Main,
+        setup: Setup::QemuArgs(&["-machine", "pit=off"]),
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] Interrupts enabled\n",
+                "[WARN ] The timer gives no interrupts, so the keyboard is not started\n",
+                "[INFO ] Nothing more to do yet. Waiting for interrupts.",
+            ],
+            forbidden: &["[ERROR]", "KERNEL PANIC", "Keyboard: PS/2"],
+        },
+    },
     // The runner checks itself: a kernel that reports success must give the
     // success status, and one that reports failure the failure status.
     Case {

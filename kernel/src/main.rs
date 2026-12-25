@@ -100,6 +100,9 @@ fn kernel_main() -> ! {
     let keyboard = keyboard::init();
     match keyboard {
         Ok(()) => info!("Keyboard: PS/2, US layout"),
+        Err(keyboard::Error::NoTicks) => {
+            warning!("The timer gives no interrupts, so the keyboard is not started");
+        }
         Err(error) => warning!("No PS/2 keyboard: {error:?}"),
     }
 

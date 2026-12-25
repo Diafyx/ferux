@@ -74,6 +74,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `keyboard` | `kernel/tests/keyboard.rs` | The keys that the runner presses arrive as the expected keys and characters. See [Keyboard](keyboard.md#testing). |
 | `keyboard_log` | The Ferux kernel | The kernel logs the keys that the runner presses. |
 | `keyboard_missing` | The Ferux kernel, in a machine without a PS/2 controller | The kernel logs a warning that it found no controller, and finishes the boot. |
+| `timer_missing` | The Ferux kernel, in a machine without a PIT | The kernel logs a warning that the timer gives no interrupts, and finishes the boot without a keyboard. See [Interrupts and timer](interrupts.md#a-timer-that-gives-no-interrupts). |
 | `runner_pass` | `kernel/tests/runner_pass.rs` | QEMU exits with the success status. |
 | `runner_fail` | `kernel/tests/runner_fail.rs` | QEMU exits with the failure status. |
 

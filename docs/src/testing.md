@@ -48,11 +48,12 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, memory map, frame allocator, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, bootloader, memory map, frame allocator, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
 | `panic_message_guard` | `kernel/tests/panic_message_guard.rs` | A panic whose message owns a lock guard prints the report, and interrupts stay off. |
+| `boot_info` | `kernel/tests/boot_info.rs` | The [copies of the bootloader's responses](boot.md#copies-of-the-responses) are complete, and the texts are in the kernel image. |
 | `gdt` | `kernel/tests/gdt.rs` | Ferux's GDT and TSS are loaded, in the kernel image, with the right selectors, and only once. See [CPU setup](cpu.md#testing). |
 | `breakpoint` | `kernel/tests/breakpoint.rs` | A breakpoint runs the breakpoint function with every register saved, and the code continues with every register restored. QEMU exits with the success status. |
 | `divide_error` | `kernel/tests/divide_error.rs` | A divide error prints its exception report with every register value. |

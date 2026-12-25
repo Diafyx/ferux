@@ -53,7 +53,7 @@ fn kernel_main() -> ! {
     }
 
     match boot::memory_map() {
-        Some(regions) => {
+        Ok(regions) => {
             let mut count = 0;
             let mut usable = 0;
             for region in regions {
@@ -73,7 +73,7 @@ fn kernel_main() -> ! {
                 usable / (1024 * 1024)
             );
         }
-        None => error!("The bootloader did not provide a memory map"),
+        Err(error) => error!("No memory map: {error:?}"),
     }
 
     // Nothing more can start without memory, so a failure stops the boot.

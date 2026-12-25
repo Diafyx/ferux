@@ -6,7 +6,7 @@ This chapter describes how Ferux hands out physical memory, and how it uses the 
 
 Physical memory is managed in *frames* of 4 KiB, the page size of the CPU. The frame allocator keeps track of which frames are free, and hands them out. The code is in `ferux-core/src/frames/`.
 
-The kernel calls `ferux_core::frames::init()` once at boot, which reads the memory map from Limine. Nothing that needs memory can start without it, so if it fails, the boot stops with a [panic report](panics.md) that says why, such as `NoUsableMemory`.
+The kernel calls `ferux_core::frames::init()` once at boot, which reads the [copy of the memory map](boot.md#copies-of-the-responses). Nothing that needs memory can start without it, so if it fails, the boot stops with a [panic report](panics.md) that says why, such as `NoUsableMemory`.
 
 These frames can be handed out:
 
@@ -43,7 +43,7 @@ Only the code that touches memory needs `unsafe`: placing the bitmap, filling fr
 
 ### Not supported yet
 
-- Memory that the bootloader used stays reserved, although most of it could be reused after the boot.
+- Memory that the bootloader used stays reserved, although most of it could be reused after the boot. Ferux has [copied](boot.md#copies-of-the-responses) all data that it needs from there, but still uses Limine's page tables.
 - All CPU cores will share one lock and one bitmap. Ferux runs on one core for now.
 
 ## Page tables
@@ -82,7 +82,7 @@ Devices such as the local APIC, the interrupt controller of each CPU core, have 
 - the address is not at the start of a page, or beyond what the CPU can address;
 - the memory map lists the page as anything but *reserved*. Any other kind may be memory that Rust code uses, or memory that the direct map already maps with a different caching type, which the CPU does not allow. Pages that the memory map does not list, such as the local APIC on QEMU, are allowed;
 - PAT entry 3 does not mean uncached;
-- 5-level paging is on, or Limine gave no direct map or no memory map;
+- 5-level paging is on, or there is no direct map or no memory map;
 - the slot after the kernel image is already in use, or full.
 
 ## Guard pages

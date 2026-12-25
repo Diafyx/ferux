@@ -61,8 +61,7 @@ pub enum Error {
     FiveLevelPaging,
     /// Limine did not report the offset of its higher-half direct map.
     NoDirectMap,
-    /// Limine did not provide a memory map, so the address cannot be
-    /// checked.
+    /// There is no memory map, so the address cannot be checked.
     NoMemoryMap,
     /// The address is not at the start of a page.
     NotAligned,
@@ -384,7 +383,7 @@ impl DevicePage {
 ///   may be memory that Rust code uses, or that the direct map already maps
 ///   with a different caching type;
 /// - PAT entry 3 does not mean uncached;
-/// - 5-level paging is on, or Limine gave no direct map or memory map;
+/// - 5-level paging is on, or there is no direct map or memory map;
 /// - the slot is in use by another mapping, or full.
 #[cfg(target_os = "none")]
 pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
@@ -394,7 +393,8 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
     if physical >> cpu::physical_address_bits() != 0 {
         return Err(Error::AddressTooHigh);
     }
-    check_device_page(boot::memory_map().ok_or(Error::NoMemoryMap)?, physical)?;
+    let regions = boot::memory_map().map_err(|_| Error::NoMemoryMap)?;
+    check_device_page(regions, physical)?;
     // Without a PAT, the two cache bits mean uncached by themselves.
     if cpu::page_attribute_table().is_some_and(|pat| !pat_entry_3_is_uncached(pat)) {
         return Err(Error::PatNotUncached);

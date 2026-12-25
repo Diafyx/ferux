@@ -108,6 +108,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] IDT loaded",
         "[INFO ] Kernel stack guard page unmapped",
         "[INFO ] Screen: ",
+        "[INFO ] Bootloader: Limine ",
         "[INFO ] Memory map: ",
         "[INFO ] Frame allocator: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
@@ -223,6 +224,12 @@ const CASES: &[Case] = &[
             ],
             forbidden: &[],
         },
+    },
+    Case {
+        name: "boot_info",
+        kernel: Kernel::Test("boot_info"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
         name: "gdt",

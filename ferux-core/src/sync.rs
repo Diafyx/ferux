@@ -246,17 +246,21 @@ impl<T> Deref for PanicLockGuard<'_, T> {
 /// A value that is set once, while the kernel runs, and never changes after
 /// that.
 ///
+/// It starts with a value that [`get`](Self::get) does not return yet.
+/// [`set`](Self::set) changes that value in place, so a large value never has
+/// to be on the stack.
+///
 /// Unlike a [`OnceCell`](core::cell::OnceCell), it is [`Sync`], so it can be
 /// in a `static` or a [`PanicLock`]. If a CPU exception stops the code in the
 /// middle of [`set`](Self::set), the value counts as not set.
 ///
 /// ```
-/// use ferux_core::sync::SetOnce;
+/// use ferux_core::sync::{AlreadySet, SetOnce};
 ///
-/// static VALUE: SetOnce<u32> = SetOnce::new();
+/// static VALUE: SetOnce<u32> = SetOnce::new(0);
 /// assert_eq!(VALUE.get(), None);
-/// assert_eq!(VALUE.set(1), Ok(()));
-/// assert_eq!(VALUE.set(2), Err(2));
+/// assert_eq!(VALUE.set(|value| *value = 1), Ok(()));
+/// assert_eq!(VALUE.set(|value| *value = 2), Err(AlreadySet));
 /// assert_eq!(VALUE.get(), Some(&1));
 /// ```
 ///
@@ -277,12 +281,12 @@ impl<T> Deref for PanicLockGuard<'_, T> {
 /// use core::cell::Cell;
 /// use ferux_core::sync::SetOnce;
 ///
-/// static VALUE: SetOnce<Cell<u32>> = SetOnce::new();
+/// static VALUE: SetOnce<Cell<u32>> = SetOnce::new(Cell::new(0));
 /// ```
 pub struct SetOnce<T> {
     /// [`EMPTY`], then [`WRITING`], then [`SET`]. It never goes back.
     state: AtomicU8,
-    value: UnsafeCell<Option<T>>,
+    value: UnsafeCell<T>,
 }
 
 /// [`SetOnce`] has no value yet.
@@ -292,35 +296,43 @@ const WRITING: u8 = 1;
 /// [`SetOnce`] has its value.
 const SET: u8 = 2;
 
-// SAFETY: `set` moves a value in from any thread, which is sound when `T` is
+/// A [`SetOnce`] has its value already, or another call is setting it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlreadySet;
+
+// SAFETY: `set` changes the value from any thread, which is sound when `T` is
 // `Send`. `get` gives `&T` to any number of threads, which is sound when `T`
 // is `Sync`. The state keeps the two apart: only one call of `set` ever
-// writes the value, and `get` reads it only after that write has finished.
+// changes the value, and `get` reads it only after that call has finished.
 unsafe impl<T: Send + Sync> Sync for SetOnce<T> {}
 
 impl<T> SetOnce<T> {
-    /// Creates a `SetOnce` without a value.
-    pub const fn new() -> Self {
+    /// Creates a `SetOnce` that is not set. `start` is what
+    /// [`set`](Self::set) gets to change.
+    pub const fn new(start: T) -> Self {
         Self {
             state: AtomicU8::new(EMPTY),
-            value: UnsafeCell::new(None),
+            value: UnsafeCell::new(start),
         }
     }
 
-    /// Sets the value. If it is already set, or another call is setting it,
-    /// this returns `value` as the error.
-    pub fn set(&self, value: T) -> Result<(), T> {
+    /// Lets `change` change the value in place. After that, the value is set.
+    ///
+    /// If it is already set, or another call is setting it, this returns an
+    /// error, and `change` does not run.
+    pub fn set(&self, change: impl FnOnce(&mut T)) -> Result<(), AlreadySet> {
         if self
             .state
             .compare_exchange(EMPTY, WRITING, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
         {
-            return Err(value);
+            return Err(AlreadySet);
         }
         // SAFETY: Only one call ever changes the state from `EMPTY`, so this
-        // is the only write. `get` gives out no reference before the state is
-        // `SET`, which happens below. So nothing else uses the value now.
-        unsafe { *self.value.get() = Some(value) };
+        // is the only mutable reference. `get` gives out no reference before
+        // the state is `SET`, which happens below, when this one is no longer
+        // used. `change` cannot keep it.
+        change(unsafe { &mut *self.value.get() });
         // `Release` makes the value visible to a `get` that sees `SET`.
         self.state.store(SET, Ordering::Release);
         Ok(())
@@ -332,16 +344,10 @@ impl<T> SetOnce<T> {
         if self.state.load(Ordering::Acquire) != SET {
             return None;
         }
-        // SAFETY: The state is `SET`, so the only write has finished, and the
+        // SAFETY: The state is `SET`, so the only change has finished, and the
         // `Acquire` ordering makes it visible here. Nothing changes the value
         // after that, so shared references to it are sound.
-        unsafe { &*self.value.get() }.as_ref()
-    }
-}
-
-impl<T> Default for SetOnce<T> {
-    fn default() -> Self {
-        Self::new()
+        Some(unsafe { &*self.value.get() })
     }
 }
 
@@ -416,28 +422,42 @@ mod tests {
 
     #[test]
     fn set_once_keeps_the_first_value() {
-        let value = SetOnce::<u32>::new();
+        let value = SetOnce::new(0);
         assert_eq!(value.get(), None);
-        assert_eq!(value.set(1), Ok(()));
-        assert_eq!(value.set(2), Err(2));
+        assert_eq!(value.set(|value| *value = 1), Ok(()));
+        // The panic shows that the second function does not run at all.
+        assert_eq!(value.set(|_| panic!("it ran")), Err(AlreadySet));
         assert_eq!(value.get(), Some(&1));
     }
 
     #[test]
     fn set_once_has_no_value_while_it_is_being_set() {
-        let value = SetOnce::<u32>::new();
+        let value = SetOnce::new(0);
+        let result = value.set(|new| {
+            *new = 1;
+            assert_eq!(value.get(), None);
+            assert_eq!(value.set(|_| panic!("it ran")), Err(AlreadySet));
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(value.get(), Some(&1));
+    }
+
+    #[test]
+    fn set_once_stays_empty_if_set_does_not_finish() {
+        let value = SetOnce::new(0);
         // As if an exception had stopped `set` in the middle.
         value.state.store(WRITING, Ordering::Relaxed);
         assert_eq!(value.get(), None);
-        assert_eq!(value.set(1), Err(1));
+        assert_eq!(value.set(|value| *value = 1), Err(AlreadySet));
+        assert_eq!(value.get(), None);
     }
 
     /// Under Miri, this also checks that `get` never reads a value that
     /// another thread is still writing.
     #[test]
     fn set_once_can_be_set_and_read_by_several_threads() {
-        let value = SetOnce::new();
-        let set = |i: u32| value.set([i; 8]).is_ok();
+        let value = SetOnce::new([0; 8]);
+        let set = |i: u32| value.set(|value| value.fill(i)).is_ok();
         thread::scope(|scope| {
             let first = scope.spawn(|| set(1));
             let second = scope.spawn(|| set(2));
@@ -445,6 +465,7 @@ mod tests {
                 thread::yield_now();
             }
             let number = value.get().unwrap()[0];
+            assert_ne!(number, 0);
             assert_eq!(value.get(), Some(&[number; 8]));
             // Only one of the two calls set the value.
             assert_ne!(first.join().unwrap(), second.join().unwrap());

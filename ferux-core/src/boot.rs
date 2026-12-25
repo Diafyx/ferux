@@ -7,20 +7,38 @@
 //! <https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md>
 //!
 //! The kernel defines its entry point with [`entry_point!`](crate::entry_point).
-//! Ferux reads the responses only after entry and never writes to them.
+//!
+//! The responses are in memory that Ferux wants to reuse. So the entry point
+//! copies everything that Ferux needs into the kernel image, before the
+//! kernel's main function runs, and never reads the responses again. The
+//! compiler checks this: a reference to a response borrows a value of the
+//! private type `BootloaderMemory`, which does not exist after the copy. The
+//! functions of this module give access only to the copies. Until the copies
+//! are complete, they behave as if Limine had not answered.
 
 use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char};
+use core::ffi::c_char;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{ptr, slice};
 
 use crate::framebuffer::{Channel, Format, Framebuffer};
+use crate::sync::SetOnce;
 
 /// The base revision of the protocol that Ferux is written for.
 const BASE_REVISION: u64 = 6;
 
 /// The first two values of every request ID.
 const COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
+
+/// The largest number of memory map regions that Ferux has room for. The
+/// protocol sets no limit, but Limine 12 itself stops the boot with an error
+/// if there are more than 1024.
+pub const MEMORY_MAP_LIMIT: usize = 1024;
+
+/// The largest number of bytes that Ferux keeps of the bootloader's name, and
+/// of its version. The protocol sets no limit. Limine uses 6 and 7 bytes.
+const TEXT_LIMIT: usize = 64;
 
 /// Limine ignores every request before this value in the kernel image.
 const START_MARKER: [u64; 4] = [
@@ -105,9 +123,9 @@ struct Request<T, F = ()> {
 }
 
 // SAFETY: Limine writes the response pointer before the kernel starts.
-// Afterwards, Ferux only reads it, and the response is never written either,
-// so sharing the request between threads is sound. Limine only reads the
-// fields, and they are shared only if `F` allows it.
+// Afterwards, Ferux only reads it, and nothing writes to the response while
+// there is a reference to it, so sharing the request between threads is sound.
+// Limine only reads the fields, and they are shared only if `F` allows it.
 unsafe impl<T, F: Sync> Sync for Request<T, F> {}
 
 impl<T> Request<T> {
@@ -127,17 +145,38 @@ impl<T, F> Request<T, F> {
         }
     }
 
-    /// The response, if Limine answered the request.
-    fn response(&self) -> Option<&'static T> {
+    /// The response, if Limine answered the request. It can be used only as
+    /// long as `_memory` exists.
+    fn response<'a>(&self, _memory: &'a BootloaderMemory) -> Option<&'a T> {
         // SAFETY: The pointer is valid to read, because it is a field of this
         // request. Limine wrote it before the kernel started, which the
         // compiler cannot see, so the read is volatile.
         let response = unsafe { ptr::read_volatile(self.response.get()) };
         // SAFETY: A pointer that Limine set points to a response of type `T`,
-        // as the protocol specifies for this request ID. Responses are in
-        // bootloader-reclaimable memory, which Ferux never reuses yet, so they
-        // stay valid for the rest of the run. Nothing writes to them.
+        // as the protocol specifies for this request ID, and Limine aligns
+        // it. Responses are in bootloader-reclaimable memory. While `_memory`
+        // exists, that memory is not reused, so the response is valid and
+        // nothing writes to it.
         unsafe { response.as_ref() }
+    }
+}
+
+/// The right to read what the bootloader left in its own memory, which is of
+/// the kind bootloader reclaimable.
+///
+/// Every reference to a response borrows this value. So once it is gone, the
+/// compiler accepts no code that still uses a response.
+struct BootloaderMemory {
+    _private: (),
+}
+
+impl BootloaderMemory {
+    /// # Safety
+    ///
+    /// Until the value is dropped, bootloader-reclaimable memory must not be
+    /// reused, and nothing may write to the responses in it.
+    unsafe fn new() -> Self {
+        Self { _private: () }
     }
 }
 
@@ -204,8 +243,8 @@ struct FramebufferEntry {
 /// Defines the kernel entry point that Limine starts.
 ///
 /// The argument is the kernel's main function, `fn() -> !`. The entry point
-/// checks the base revision, switches to the kernel stack (see
-/// [`crate::stack`]), then calls it.
+/// checks the base revision, copies what Limine reported into the kernel
+/// image, switches to the kernel stack (see [`crate::stack`]), then calls it.
 ///
 /// ```ignore
 /// ferux_core::entry_point!(kernel_main);
@@ -219,6 +258,8 @@ macro_rules! entry_point {
     ($main:path) => {
         /// The entry point. Limine jumps here, and the linker uses `_start`
         /// as the executable's entry address.
+        // SAFETY: No other code defines a symbol with this name. If a program
+        // had two, the build would fail.
         #[unsafe(no_mangle)]
         extern "C" fn _start() -> ! {
             let main: fn() -> ! = $main;
@@ -227,9 +268,9 @@ macro_rules! entry_point {
     };
 }
 
-/// Checks the base revision, switches to the kernel stack, and runs the
-/// kernel's main function on it. [`entry_point!`] calls it. Do not call it
-/// yourself: a second call panics.
+/// Checks the base revision, copies what Limine reported, switches to the
+/// kernel stack, and runs the kernel's main function on it. [`entry_point!`]
+/// calls it. Do not call it yourself: a second call panics.
 #[doc(hidden)]
 pub fn start(main: fn() -> !) -> ! {
     if read_base_revision_tag()[2] != 0 {
@@ -243,6 +284,7 @@ pub fn start(main: fn() -> !) -> ! {
         }
         crate::cpu::halt_forever();
     }
+    copy_from_bootloader();
     // Host builds have no kernel stack. They only compile this function.
     #[cfg(target_os = "none")]
     crate::stack::run_on_kernel_stack(main);
@@ -289,6 +331,108 @@ pub fn kernel_image() -> core::ops::Range<u64> {
     start as u64..end as u64
 }
 
+/// The copies of what Limine reported. They are in the kernel image, so they
+/// stay valid for the whole run.
+static BOOT_INFO: SetOnce<BootInfo> = SetOnce::new(BootInfo::new());
+
+/// What Ferux keeps of the responses.
+struct BootInfo {
+    hhdm_offset: Option<u64>,
+    /// The name and the version of the bootloader.
+    bootloader: Option<(Text, Text)>,
+    framebuffer: Option<FramebufferCopy>,
+    /// The number of regions in the memory map, or why there is no copy.
+    region_count: Result<usize, MemoryMapError>,
+    /// The memory map. Only the first `region_count` regions are part of it.
+    regions: [MemoryRegion; MEMORY_MAP_LIMIT],
+}
+
+/// The responses to copy from. `None` if Limine did not answer the request.
+struct Responses<'a> {
+    hhdm: Option<&'a HhdmResponse>,
+    bootloader: Option<&'a BootloaderInfoResponse>,
+    framebuffer: Option<&'a FramebufferResponse>,
+    memory_map: Option<&'a MemoryMapResponse>,
+}
+
+impl<'a> Responses<'a> {
+    fn read(memory: &'a BootloaderMemory) -> Self {
+        Self {
+            hhdm: REQUESTS.hhdm.response(memory),
+            bootloader: REQUESTS.bootloader_info.response(memory),
+            framebuffer: REQUESTS.framebuffer.response(memory),
+            memory_map: REQUESTS.memory_map.response(memory),
+        }
+    }
+}
+
+impl BootInfo {
+    /// The state before the copy, as if Limine had answered no request.
+    const fn new() -> Self {
+        Self {
+            hhdm_offset: None,
+            bootloader: None,
+            framebuffer: None,
+            region_count: Err(MemoryMapError::NotProvided),
+            regions: [MemoryRegion {
+                base: 0,
+                length: 0,
+                kind: MemoryKind::Usable,
+            }; MEMORY_MAP_LIMIT],
+        }
+    }
+
+    /// Copies everything that Ferux needs from the responses.
+    ///
+    /// # Safety
+    ///
+    /// Every pointer in the responses, and in the data they lead to, must be
+    /// valid as the protocol specifies, and aligned for its type. Nothing may
+    /// write to that data during the call.
+    unsafe fn copy(&mut self, responses: &Responses<'_>) {
+        self.hhdm_offset = responses.hhdm.map(|response| response.offset);
+        self.bootloader = responses.bootloader.map(|response| {
+            // SAFETY: The protocol specifies both pointers as non-null
+            // pointers to 0-terminated strings, and the caller guarantees
+            // that they are.
+            unsafe { (Text::copy(response.name), Text::copy(response.version)) }
+        });
+        self.framebuffer = responses.framebuffer.and_then(|response| {
+            // SAFETY: The caller guarantees that the pointers are valid.
+            unsafe { copy_framebuffer(response) }
+        });
+        self.region_count = match responses.memory_map {
+            // SAFETY: The caller guarantees that the pointers are valid.
+            Some(response) => unsafe { copy_memory_map(response, &mut self.regions) },
+            None => Err(MemoryMapError::NotProvided),
+        };
+    }
+
+    /// The memory map, without the unused rest of `regions`.
+    fn memory_map(&self) -> Result<&[MemoryRegion], MemoryMapError> {
+        Ok(&self.regions[..self.region_count?])
+    }
+}
+
+/// Copies what Limine reported into [`BOOT_INFO`]. Only [`start`] calls it,
+/// before the kernel's main function. A second call panics and reads nothing.
+fn copy_from_bootloader() {
+    let result = BOOT_INFO.set(|info| {
+        // SAFETY: `set` runs this closure only once, before the kernel's
+        // main function, and `memory` is gone at its end. Nothing reuses the
+        // bootloader's memory or writes to the responses before that.
+        let memory = unsafe { BootloaderMemory::new() };
+        let responses = Responses::read(&memory);
+        // SAFETY: Limine set the pointers in the responses as the protocol
+        // specifies, and aligns the data. All data that `copy` reads through
+        // them is in the same memory as the responses, so it is valid as long
+        // as `memory` exists, and nothing writes to it. `copy` does not read
+        // the pixel memory.
+        unsafe { info.copy(&responses) };
+    });
+    result.expect("the boot information is copied only once");
+}
+
 /// Returns the offset of the higher-half direct map (HHDM), if Limine
 /// provided it. Limine maps physical memory at this virtual offset: physical
 /// address `p` is at virtual address `offset + p`. With base revision 6 this
@@ -296,10 +440,50 @@ pub fn kernel_image() -> core::ops::Range<u64> {
 /// tables, the kernel, the framebuffer, ACPI memory and reserved memory that
 /// the memory map marks as mapped. It does not cover device registers.
 pub fn hhdm_offset() -> Option<u64> {
-    REQUESTS.hhdm.response().map(|response| response.offset)
+    BOOT_INFO.get()?.hhdm_offset
 }
 
-/// The name and version of the bootloader.
+/// Text that was copied from the bootloader.
+struct Text {
+    bytes: [u8; TEXT_LIMIT],
+    /// The number of bytes that are part of the text.
+    length: usize,
+}
+
+impl Text {
+    /// Copies a 0-terminated string, without the 0 byte. A longer string than
+    /// [`TEXT_LIMIT`] bytes is cut there.
+    ///
+    /// # Safety
+    ///
+    /// `string` must point to a 0-terminated string that nothing writes to
+    /// during the call.
+    unsafe fn copy(string: *const c_char) -> Self {
+        let mut text = Self {
+            bytes: [0; TEXT_LIMIT],
+            length: 0,
+        };
+        while text.length < TEXT_LIMIT {
+            // SAFETY: The bytes before this one are not 0, so this byte is
+            // still part of the string, or is its 0 byte.
+            let byte = unsafe { string.cast::<u8>().add(text.length).read() };
+            if byte == 0 {
+                break;
+            }
+            text.bytes[text.length] = byte;
+            text.length += 1;
+        }
+        text
+    }
+
+    /// The text, or a note if it is not valid UTF-8. The protocol promises
+    /// ASCII, which always is.
+    fn as_str(&self) -> &str {
+        str::from_utf8(&self.bytes[..self.length]).unwrap_or("(not ASCII)")
+    }
+}
+
+/// The name and version of the bootloader. Each is cut after 64 bytes.
 pub struct BootloaderInfo {
     pub name: &'static str,
     pub version: &'static str,
@@ -307,19 +491,46 @@ pub struct BootloaderInfo {
 
 /// Returns the bootloader's name and version, if Limine provided them.
 pub fn bootloader_info() -> Option<BootloaderInfo> {
-    let response = REQUESTS.bootloader_info.response()?;
-    // SAFETY: The protocol specifies both pointers as non-null pointers to
-    // 0-terminated strings in bootloader-reclaimable memory, which stays
-    // valid and unchanged for the rest of the run (see `Request::response`).
-    let (name, version) = unsafe {
-        (
-            CStr::from_ptr(response.name),
-            CStr::from_ptr(response.version),
-        )
-    };
+    let (name, version) = BOOT_INFO.get()?.bootloader.as_ref()?;
     Some(BootloaderInfo {
-        name: name.to_str().unwrap_or("(not ASCII)"),
-        version: version.to_str().unwrap_or("(not ASCII)"),
+        name: name.as_str(),
+        version: version.as_str(),
+    })
+}
+
+/// Where the first framebuffer is, and its format.
+struct FramebufferCopy {
+    /// The pixel memory. It is not bootloader-reclaimable memory.
+    address: NonNull<u8>,
+    format: Format,
+}
+
+// SAFETY: The pixel memory does not belong to a thread. Only
+// `take_framebuffer` uses the pointer, and only once.
+unsafe impl Send for FramebufferCopy {}
+
+// SAFETY: As for `Send`. A shared reference only gives a copy of the pointer.
+unsafe impl Sync for FramebufferCopy {}
+
+/// Returns the address and the format of the first framebuffer, if there is
+/// one that Ferux can draw on.
+///
+/// # Safety
+///
+/// The pointers in `response`, and the framebuffer structure that they lead
+/// to, must be valid as the protocol specifies, and aligned. Nothing may write
+/// to that data during the call.
+unsafe fn copy_framebuffer(response: &FramebufferResponse) -> Option<FramebufferCopy> {
+    if response.framebuffer_count == 0 {
+        return None;
+    }
+    // SAFETY: The protocol specifies `framebuffers` as a pointer to an array
+    // of `framebuffer_count` pointers to entries. The caller guarantees that
+    // they are valid, and there is at least one.
+    let entry = unsafe { &**response.framebuffers };
+    Some(FramebufferCopy {
+        address: NonNull::new(entry.address)?,
+        format: framebuffer_format(entry)?,
     })
 }
 
@@ -332,20 +543,8 @@ static FRAMEBUFFER_TAKEN: AtomicBool = AtomicBool::new(false);
 /// The framebuffer is handed out only once, so its owner is the only code
 /// that can reach the pixel memory. Later calls return `None`.
 pub fn take_framebuffer() -> Option<Framebuffer> {
+    let FramebufferCopy { address, format } = BOOT_INFO.get()?.framebuffer.as_ref()?;
     if FRAMEBUFFER_TAKEN.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    let response = REQUESTS.framebuffer.response()?;
-    if response.framebuffer_count == 0 {
-        return None;
-    }
-    // SAFETY: The protocol specifies `framebuffers` as a pointer to an array
-    // of `framebuffer_count` pointers, so the first one is valid to read. The
-    // array and the entries are in bootloader-reclaimable memory that stays
-    // valid and unchanged for the rest of the run (see `Request::response`).
-    let entry = unsafe { &**response.framebuffers };
-    let format = framebuffer_format(entry)?;
-    if entry.address.is_null() {
         return None;
     }
     // SAFETY: Limine maps the framebuffer at `address`, readable and
@@ -355,8 +554,11 @@ pub fn take_framebuffer() -> Option<Framebuffer> {
     // every byte value is a valid `u8`. `FRAMEBUFFER_TAKEN` makes sure that
     // this is the only reference to the memory, so it can be mutable and
     // live for the rest of the run.
-    let buffer = unsafe { slice::from_raw_parts_mut(entry.address, format.buffer_len()) };
-    Some(Framebuffer { buffer, format })
+    let buffer = unsafe { slice::from_raw_parts_mut(address.as_ptr(), format.buffer_len()) };
+    Some(Framebuffer {
+        buffer,
+        format: *format,
+    })
 }
 
 /// The only memory model in the Limine protocol: pixels with red, green and
@@ -401,7 +603,7 @@ pub enum MemoryKind {
     AcpiNvs,
     /// Memory that does not work reliably.
     BadMemory,
-    /// Data from the bootloader, such as these responses. Reusable once it is
+    /// Data from the bootloader, such as its page tables. Reusable once it is
     /// no longer needed.
     BootloaderReclaimable,
     /// The kernel and its modules.
@@ -442,25 +644,58 @@ pub struct MemoryRegion {
     pub kind: MemoryKind,
 }
 
-/// Returns the physical memory map, sorted by start address, if Limine
-/// provided it.
-pub fn memory_map() -> Option<impl Iterator<Item = MemoryRegion> + Clone> {
-    let response = REQUESTS.memory_map.response()?;
-    let count = usize::try_from(response.entry_count).ok()?;
+/// Why there is no copy of the memory map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryMapError {
+    /// Limine did not provide a memory map.
+    NotProvided,
+    /// The memory map has more regions than [`MEMORY_MAP_LIMIT`]. Ferux then
+    /// uses no part of it: a region that is left out could be memory that is
+    /// in use.
+    TooLong {
+        /// The number of regions in the memory map.
+        regions: u64,
+    },
+}
+
+/// Copies the memory map to the start of `regions`, and returns how many
+/// regions it has. If they do not fit, copies nothing.
+///
+/// # Safety
+///
+/// The pointers in `response`, and the entries that they lead to, must be
+/// valid as the protocol specifies, and aligned. Nothing may write to that data
+/// during the call.
+unsafe fn copy_memory_map(
+    response: &MemoryMapResponse,
+    regions: &mut [MemoryRegion],
+) -> Result<usize, MemoryMapError> {
+    let too_long = MemoryMapError::TooLong {
+        regions: response.entry_count,
+    };
+    let count = usize::try_from(response.entry_count).map_err(|_| too_long)?;
+    let regions = regions.get_mut(..count).ok_or(too_long)?;
     // SAFETY: The protocol specifies `entries` as a pointer to an array of
-    // `entry_count` pointers, in bootloader-reclaimable memory that stays
-    // valid and unchanged for the rest of the run (see `Request::response`).
+    // `entry_count` pointers. The caller guarantees that it is valid.
     let entries = unsafe { slice::from_raw_parts(response.entries, count) };
-    Some(entries.iter().map(|&entry| {
-        // SAFETY: Each pointer in the array points to a memory map entry in
-        // the same bootloader-reclaimable memory.
+    for (region, &entry) in regions.iter_mut().zip(entries) {
+        // SAFETY: Each pointer in the array points to a memory map entry,
+        // which the caller guarantees.
         let entry = unsafe { &*entry };
-        MemoryRegion {
+        *region = MemoryRegion {
             base: entry.base,
             length: entry.length,
             kind: MemoryKind::from_raw(entry.kind),
-        }
-    }))
+        };
+    }
+    Ok(count)
+}
+
+/// Returns the physical memory map, sorted by start address. It describes the
+/// memory at the start of the kernel and never changes.
+pub fn memory_map() -> Result<impl Iterator<Item = MemoryRegion> + Clone, MemoryMapError> {
+    let info = BOOT_INFO.get().ok_or(MemoryMapError::NotProvided)?;
+    Ok(info.memory_map()?.iter().copied())
 }
 
 #[cfg(test)]
@@ -471,10 +706,22 @@ mod tests {
 
     #[test]
     fn memory_kinds_follow_the_protocol_numbers() {
-        assert_eq!(MemoryKind::from_raw(0), MemoryKind::Usable);
-        assert_eq!(MemoryKind::from_raw(5), MemoryKind::BootloaderReclaimable);
-        assert_eq!(MemoryKind::from_raw(8), MemoryKind::ReservedMapped);
-        assert_eq!(MemoryKind::from_raw(9), MemoryKind::Unknown(9));
+        use MemoryKind::*;
+        let kinds = [
+            Usable,
+            Reserved,
+            AcpiReclaimable,
+            AcpiNvs,
+            BadMemory,
+            BootloaderReclaimable,
+            ExecutableAndModules,
+            Framebuffer,
+            ReservedMapped,
+            Unknown(9),
+        ];
+        for (number, kind) in (0..).zip(kinds) {
+            assert_eq!(MemoryKind::from_raw(number), kind, "{number}");
+        }
     }
 
     #[test]
@@ -511,9 +758,9 @@ mod tests {
         assert_eq!(size_of::<Request<HhdmResponse>>(), 6 * 8);
     }
 
-    #[test]
-    fn framebuffer_format_reads_the_entry() {
-        let mut entry = FramebufferEntry {
+    /// The framebuffer that QEMU has, but without an address.
+    fn rgb_entry() -> FramebufferEntry {
+        FramebufferEntry {
             address: ptr::null_mut(),
             width: 1280,
             height: 800,
@@ -526,7 +773,12 @@ mod tests {
             green_mask_shift: 8,
             blue_mask_size: 8,
             blue_mask_shift: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn framebuffer_format_reads_the_entry() {
+        let mut entry = rgb_entry();
         let format = framebuffer_format(&entry).unwrap();
         assert_eq!((format.width(), format.height()), (1280, 800));
         assert_eq!(format.color(0x12, 0x34, 0x56), 0x0012_3456);
@@ -537,11 +789,179 @@ mod tests {
     }
 
     #[test]
-    fn requests_have_no_response_on_the_host() {
-        // No bootloader runs the host tests, so nothing fills in a response.
+    fn nothing_is_known_before_the_copy() {
+        // SAFETY: The host tests have no bootloader, so there is no memory
+        // that this value could give access to.
+        let memory = unsafe { BootloaderMemory::new() };
+        let responses = Responses::read(&memory);
+        assert!(responses.hhdm.is_none());
+        assert!(responses.bootloader.is_none());
+        assert!(responses.framebuffer.is_none());
+        assert!(responses.memory_map.is_none());
+        // Host tests never make the copy.
         assert!(bootloader_info().is_none());
-        assert!(memory_map().is_none());
+        assert_eq!(memory_map().err(), Some(MemoryMapError::NotProvided));
         assert!(take_framebuffer().is_none());
         assert!(hhdm_offset().is_none());
+    }
+
+    /// Copies responses that a test made.
+    fn copy(responses: &Responses<'_>) -> BootInfo {
+        let mut info = BootInfo::new();
+        // SAFETY: The tests build the responses as the protocol specifies,
+        // from values that live until after the call.
+        unsafe { info.copy(responses) };
+        info
+    }
+
+    #[test]
+    fn unanswered_requests_leave_everything_empty() {
+        let info = copy(&Responses {
+            hhdm: None,
+            bootloader: None,
+            framebuffer: None,
+            memory_map: None,
+        });
+        assert!(info.hhdm_offset.is_none());
+        assert!(info.bootloader.is_none());
+        assert!(info.framebuffer.is_none());
+        assert_eq!(info.memory_map(), Err(MemoryMapError::NotProvided));
+    }
+
+    #[test]
+    fn the_copies_do_not_need_the_responses() {
+        // The pixel memory is not part of the responses.
+        let mut pixels = [0u8; 4 * 4 * 2];
+        let address = pixels.as_mut_ptr();
+        // Everything else that the responses lead to is gone after this block.
+        // Miri reports any use of it later.
+        let info = {
+            let name = String::from("Limine\0");
+            let version = String::from("12.11.3\0");
+            let entries = [(0x1000, 0x9_f000, 0), (0x10_0000, 0x1000, 5)]
+                .map(|(base, length, kind)| Box::new(MemoryMapEntry { base, length, kind }));
+            let entries = entries.each_ref().map(|entry| ptr::from_ref(&**entry));
+            let entry = FramebufferEntry {
+                address,
+                width: 4,
+                height: 2,
+                pitch: 16,
+                ..rgb_entry()
+            };
+            let framebuffers = [ptr::from_ref(&entry)];
+            copy(&Responses {
+                hhdm: Some(&HhdmResponse {
+                    revision: 0,
+                    offset: 0xffff_8000_0000_0000,
+                }),
+                bootloader: Some(&BootloaderInfoResponse {
+                    revision: 0,
+                    name: name.as_ptr().cast(),
+                    version: version.as_ptr().cast(),
+                }),
+                framebuffer: Some(&FramebufferResponse {
+                    revision: 0,
+                    framebuffer_count: 1,
+                    framebuffers: framebuffers.as_ptr(),
+                }),
+                memory_map: Some(&MemoryMapResponse {
+                    revision: 0,
+                    entry_count: 2,
+                    entries: entries.as_ptr(),
+                }),
+            })
+        };
+
+        assert_eq!(info.hhdm_offset, Some(0xffff_8000_0000_0000));
+        let (name, version) = info.bootloader.as_ref().unwrap();
+        assert_eq!((name.as_str(), version.as_str()), ("Limine", "12.11.3"));
+        let framebuffer = info.framebuffer.as_ref().unwrap();
+        assert_eq!(framebuffer.address.as_ptr(), address);
+        assert_eq!(framebuffer.format.buffer_len(), pixels.len());
+        let region = |base, length, kind| MemoryRegion { base, length, kind };
+        assert_eq!(
+            info.memory_map().unwrap(),
+            [
+                region(0x1000, 0x9_f000, MemoryKind::Usable),
+                region(0x10_0000, 0x1000, MemoryKind::BootloaderReclaimable),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_memory_map_that_does_not_fit_is_refused() {
+        let empty = MemoryRegion {
+            base: 0,
+            length: 0,
+            kind: MemoryKind::Usable,
+        };
+        let entry = MemoryMapEntry {
+            base: 0x1000,
+            length: 0x1000,
+            kind: 1,
+        };
+        let entries = [ptr::from_ref(&entry); 3];
+        let copy_to = |regions: &mut [MemoryRegion], entry_count| {
+            let response = MemoryMapResponse {
+                revision: 0,
+                entry_count,
+                entries: entries.as_ptr(),
+            };
+            // SAFETY: `entries` has 3 valid pointers. No test asks for more
+            // entries than that with enough room for them.
+            unsafe { copy_memory_map(&response, regions) }
+        };
+
+        let mut regions = [empty; 3];
+        assert_eq!(copy_to(&mut regions, 3), Ok(3), "exactly full");
+        assert!(regions.iter().all(|region| region.base == 0x1000));
+        assert_eq!(copy_to(&mut regions, 0), Ok(0));
+
+        let mut regions = [empty; 2];
+        let too_long = |regions| Err(MemoryMapError::TooLong { regions });
+        assert_eq!(copy_to(&mut regions, 3), too_long(3));
+        assert_eq!(copy_to(&mut regions, u64::MAX), too_long(u64::MAX));
+        assert_eq!(regions, [empty; 2], "nothing was copied");
+    }
+
+    #[test]
+    fn a_framebuffer_that_ferux_cannot_use_is_left_out() {
+        let copy_entry = |framebuffer_count, entry: &FramebufferEntry| {
+            let framebuffers = [ptr::from_ref(entry)];
+            let response = FramebufferResponse {
+                revision: 0,
+                framebuffer_count,
+                framebuffers: framebuffers.as_ptr(),
+            };
+            // SAFETY: The array has one valid pointer, and only the first
+            // one is read.
+            unsafe { copy_framebuffer(&response) }
+        };
+        let mut entry = rgb_entry();
+        assert!(copy_entry(1, &entry).is_none(), "no address");
+        entry.address = NonNull::dangling().as_ptr();
+        assert!(copy_entry(1, &entry).is_some());
+        assert!(copy_entry(0, &entry).is_none(), "no framebuffer");
+        entry.memory_model = 2;
+        assert!(copy_entry(1, &entry).is_none(), "unknown memory model");
+    }
+
+    /// Copies a 0-terminated string.
+    fn copy_text(string: &std::ffi::CStr) -> Text {
+        // SAFETY: A `CStr` is 0-terminated, and nothing changes it while it
+        // is borrowed.
+        unsafe { Text::copy(string.as_ptr()) }
+    }
+
+    #[test]
+    fn long_text_is_cut() {
+        assert_eq!(copy_text(c"").as_str(), "");
+        assert_eq!(copy_text(c"Limine").as_str(), "Limine");
+        for length in [TEXT_LIMIT - 1, TEXT_LIMIT, TEXT_LIMIT + 1] {
+            let string = std::ffi::CString::new("a".repeat(length)).unwrap();
+            let kept = "a".repeat(length.min(TEXT_LIMIT));
+            assert_eq!(copy_text(&string).as_str(), kept);
+        }
+        assert_eq!(copy_text(c"a\xffb").as_str(), "(not ASCII)");
     }
 }

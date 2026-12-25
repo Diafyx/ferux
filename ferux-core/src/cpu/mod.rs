@@ -3,6 +3,8 @@
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 
+use crate::apic;
+
 pub mod gdt;
 pub mod idt;
 mod interrupts;
@@ -143,22 +145,35 @@ pub(crate) fn physical_address_bits() -> u32 {
     __cpuid(0x8000_0008).eax & 0xff
 }
 
-/// Returns the physical address of the local APIC registers, or `None` if
-/// the CPU has no local APIC or it is turned off.
-pub fn local_apic_base() -> Option<u64> {
+/// Returns the physical address of the local APIC registers.
+///
+/// Fails with [`apic::Error::NoLocalApic`] if the CPU has no local APIC or it
+/// is turned off, and with [`apic::Error::X2ApicMode`] if its registers are
+/// not in memory.
+pub fn local_apic_base() -> Result<u64, apic::Error> {
     // CPUID leaf 1, EDX bit 9: the CPU has a local APIC.
     if __cpuid(1).edx & (1 << 9) == 0 {
-        return None;
+        return Err(apic::Error::NoLocalApic);
     }
     // SAFETY: CPUID reports a local APIC, so the CPU has its base MSR.
     let base = unsafe { read_msr(IA32_APIC_BASE) };
+    decode_apic_base(base, physical_address_bits())
+}
+
+/// Returns the address in `base`, a value of the local APIC base MSR, on a
+/// CPU with `address_bits` physical address bits.
+fn decode_apic_base(base: u64, address_bits: u32) -> Result<u64, apic::Error> {
     // Bit 11: the local APIC is turned on.
     if base & (1 << 11) == 0 {
-        return None;
+        return Err(apic::Error::NoLocalApic);
+    }
+    // Bit 10: x2APIC mode. The registers are then MSRs, not memory.
+    if base & (1 << 10) != 0 {
+        return Err(apic::Error::X2ApicMode);
     }
     // Bits 12 and up hold the address, up to the physical address width.
-    let mask = (1u64 << physical_address_bits()) - 1;
-    Some(base & mask & !0xfff)
+    let mask = (1u64 << address_bits) - 1;
+    Ok(base & mask & !0xfff)
 }
 
 /// Returns the time stamp counter, which counts up all the time, at a rate
@@ -211,5 +226,29 @@ pub fn halt_forever() -> ! {
         // so the block has no `nomem` option, and the compiler finishes those
         // writes before it.
         unsafe { asm!("cli", "sfence", "hlt", options(nostack)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bit 8 is set on the CPU core that boots.
+    #[test]
+    fn local_apic_base_is_the_address_without_the_flags() {
+        assert_eq!(decode_apic_base(0xfee0_0900, 40), Ok(0xfee0_0000));
+        assert_eq!(decode_apic_base(0x12_fee0_0900, 40), Ok(0x12_fee0_0000));
+    }
+
+    #[test]
+    fn local_apic_without_registers_in_memory_is_refused() {
+        assert_eq!(
+            decode_apic_base(0xfee0_0100, 40),
+            Err(apic::Error::NoLocalApic)
+        );
+        assert_eq!(
+            decode_apic_base(0xfee0_0d00, 40),
+            Err(apic::Error::X2ApicMode)
+        );
     }
 }

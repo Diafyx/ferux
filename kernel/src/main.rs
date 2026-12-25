@@ -86,7 +86,9 @@ fn kernel_main() -> ! {
         frames::FRAME_SIZE / 1024
     );
 
-    timer::init(None).expect("the timer is started only once, here");
+    // Without a way for interrupts to reach the CPU core, a failure stops the
+    // boot.
+    timer::init(None).expect("could not start the timer");
     let millihertz = timer::frequency_millihertz();
     info!(
         "Timer: PIT at {}.{:03} Hz ({} Hz requested)",

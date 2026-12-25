@@ -39,7 +39,7 @@ The bitmap needs 32 KiB for each GiB of physical addresses. Its size depends on 
 
 A search takes the first free frames that fit. It looks at 64 frames at a time, and starts at the first word of the bitmap that may have a free frame.
 
-Only the code that touches memory needs `unsafe`: placing the bitmap, filling frames with zeros, and giving access to their contents. The bookkeeping in `bitmap.rs` has none.
+Only the code that touches memory needs `unsafe`: placing the bitmap, filling frames with zeros, and giving access to their contents. The bookkeeping in `ferux-core/src/bitmap.rs` has none.
 
 ### Not supported yet
 

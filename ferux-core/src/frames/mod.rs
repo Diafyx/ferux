@@ -13,14 +13,15 @@
 //! usable memory itself. Ferux reaches frames through Limine's higher-half
 //! direct map.
 
-mod bitmap;
+#[cfg(test)]
+mod fixtures;
 
 use core::ops::Range;
 use core::{ptr, slice};
 
+use crate::bitmap::{self, Bitmap};
 use crate::boot::{self, MemoryKind, MemoryRegion};
 use crate::sync::SpinLock;
-use bitmap::Bitmap;
 
 /// The size of a frame in bytes.
 pub const FRAME_SIZE: usize = 4096;
@@ -108,7 +109,7 @@ struct State {
     /// Frame `n` starts at physical address `n * FRAME_SIZE`. The bitmap's
     /// own memory lives as long as the allocator, which is the only user of
     /// this reference.
-    bitmap: Bitmap<'static>,
+    bitmap: Bitmap<&'static mut [u64]>,
     /// Where physical address 0 is in the direct map.
     direct_map: *mut u8,
     /// The number of frames that the allocator manages.
@@ -155,7 +156,7 @@ impl FrameAllocator {
         // used below. A frame is aligned for `u64`, and every bit pattern is
         // a valid `u64`.
         let words = unsafe {
-            slice::from_raw_parts_mut(words.cast::<u64>(), Bitmap::words_for(layout.frames))
+            slice::from_raw_parts_mut(words.cast::<u64>(), bitmap::words_for(layout.frames))
         };
         let mut bitmap = Bitmap::new(words);
         for frames in regions.filter_map(usable_frames) {
@@ -340,7 +341,7 @@ impl Layout {
             .map(|frames| frames.end)
             .max()
             .ok_or(InitError::NoUsableMemory)?;
-        let size = (Bitmap::words_for(frames) * size_of::<u64>()).div_ceil(FRAME_SIZE);
+        let size = (bitmap::words_for(frames) * size_of::<u64>()).div_ceil(FRAME_SIZE);
         let region = usable
             .find(|frames| frames.len() >= size)
             .ok_or(InitError::NoRoomForBitmap)?;
@@ -353,18 +354,8 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{MIB, OLD, PAGES, SIZE, TestMemory, filled, region, usable};
     use super::*;
-
-    const MIB: u64 = 1024 * 1024;
-    const SIZE: u64 = FRAME_SIZE as u64;
-
-    fn region(base: u64, length: u64, kind: MemoryKind) -> MemoryRegion {
-        MemoryRegion { base, length, kind }
-    }
-
-    fn usable(base: u64, length: u64) -> MemoryRegion {
-        region(base, length, MemoryKind::Usable)
-    }
 
     fn layout(regions: &[MemoryRegion]) -> Result<Layout, InitError> {
         Layout::new(regions.iter().copied())
@@ -444,62 +435,6 @@ mod tests {
         // Regions that are not usable may overlap each other.
         let map = [free, reserved(4 * MIB, MIB), reserved(4 * MIB, 2 * MIB)];
         assert!(layout(&map).is_ok());
-    }
-
-    #[derive(Clone)]
-    #[repr(align(4096))]
-    struct Page {
-        _bytes: [u8; FRAME_SIZE],
-    }
-
-    /// Whether every byte of some frames is `value`. Comparing whole frames is
-    /// much faster under Miri than a loop over the bytes.
-    fn filled(frames: &[u8], value: u8) -> bool {
-        frames
-            .chunks(FRAME_SIZE)
-            .all(|frame| frame == [value; FRAME_SIZE])
-    }
-
-    /// The contents of every byte that no test has changed.
-    const OLD: u8 = 0xaa;
-
-    /// An allocator for memory that looks like `PAGES` frames at 1 MiB.
-    struct TestMemory {
-        allocator: FrameAllocator,
-        start: *mut u8,
-        // The allocator uses these pages through `start`.
-        _pages: Vec<Page>,
-    }
-
-    const PAGES: usize = 16;
-
-    impl TestMemory {
-        /// Every usable region in `regions` must be in the `PAGES` frames at
-        /// 1 MiB, or below 1 MiB.
-        fn new(regions: &[MemoryRegion]) -> Result<Self, InitError> {
-            let end = MIB + PAGES as u64 * SIZE;
-            for region in regions.iter().filter(|r| r.kind == MemoryKind::Usable) {
-                assert!(region.base + region.length <= end);
-            }
-            let mut pages = vec![
-                Page {
-                    _bytes: [OLD; FRAME_SIZE]
-                };
-                PAGES
-            ];
-            let start = pages.as_mut_ptr().cast::<u8>();
-            let allocator = FrameAllocator::new();
-            let direct_map = start.wrapping_sub(MIB as usize);
-            // SAFETY: All usable memory at or above 1 MiB is in `pages`,
-            // which is initialized, lives as long as the allocator, and is
-            // used only through it.
-            unsafe { allocator.init(regions.iter().copied(), direct_map)? };
-            Ok(Self {
-                allocator,
-                start,
-                _pages: pages,
-            })
-        }
     }
 
     #[test]

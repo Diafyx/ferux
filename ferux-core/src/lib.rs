@@ -13,6 +13,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod apic;
+mod bitmap;
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;

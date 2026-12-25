@@ -59,7 +59,7 @@ The compiler and Clippy check the first three rules on every build. The lints ar
 
 `kernel` and `xtask` also state `#![forbid(unsafe_code)]` in their source, so the rule is visible where the code is.
 
-CI also counts the `unsafe` blocks, functions, implementations, traits, `extern` blocks and attributes in `ferux-core` on every pull request. It shows the counts in the summary of the `Unsafe count` job.
+CI also counts the `unsafe` blocks, functions, implementations, traits, `extern` blocks and attributes, and the blocks of inline assembly, in `ferux-core` on every pull request. It shows the counts in the summary of the `Unsafe count` job.
 
 ## Locks and interrupts
 

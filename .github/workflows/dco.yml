@@ -1,7 +1,15 @@
-# Checks that every commit in a pull request has a Developer Certificate of
-# Origin sign-off that matches the commit author. Merge commits and commits
-# by Dependabot are skipped. It reads commit data through the API and does
-# not check out the pull request.
+# Checks that every commit in a pull request, merge commits included, has a
+# Developer Certificate of Origin sign-off that matches the commit author. It
+# reads commit data through the API and does not check out the pull request.
+#
+# Only commits by Dependabot in a pull request that Dependabot opened are
+# skipped: their sign-off has another email address than their author. The
+# commit author alone is not enough, because GitHub finds it by the email
+# address in the commit, which anyone can set. GitHub itself records who
+# opened a pull request.
+#
+# A pull request can change this file, and then its own version runs. So read
+# its changes under .github/ before you approve a run from a fork.
 name: DCO
 
 on:
@@ -27,20 +35,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          missing="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '
-            .[]
-            | select((.parents | length) == 1)
-            | select(.author.login != "dependabot[bot]")
+          # One JSON object per line for each commit.
+          commits="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits?per_page=100" --jq '.[]')"
+          count="$(jq -s 'length' <<< "$commits")"
+          # GitHub lists at most 250 commits, so later ones would not be seen.
+          if [ "$count" -ge 250 ]; then
+            echo "::error::This check cannot see every commit of a pull request with 250 commits or more. Split the pull request or squash its commits."
+            exit 1
+          fi
+          # The list must be the one for the commit that this run reports on. It
+          # can be another one just after a push, or when an old run is started
+          # again.
+          if ! jq -es --arg head "$HEAD_SHA" 'any(.[]; .sha == $head)' <<< "$commits" > /dev/null; then
+            echo "::error::GitHub's list of commits does not have the commit of this run. If it is the newest commit, run this check again."
+            exit 1
+          fi
+          missing="$(jq -r --arg pr_author "$PR_AUTHOR" '
+            select(($pr_author == "dependabot[bot]" and .author.login == "dependabot[bot]") | not)
             | ("Signed-off-by: " + .commit.author.name + " <" + .commit.author.email + ">") as $want
             | select(.commit.message | split("\n") | index($want) | not)
             | "\(.sha[0:12]) \(.commit.message | split("\n")[0])\n  expected: \($want)"
-          ')"
+          ' <<< "$commits")"
           if [ -n "$missing" ]; then
             echo "::error::Some commits have no sign-off that matches their author."
+            # Names and commit messages can hold any text, also text that the
+            # runner takes as a command, such as "##[add-mask]". It ignores
+            # commands until it sees the random token.
+            token="$(uuidgen)"
+            echo "::stop-commands::$token"
             printf '%s\n' "$missing"
-            echo "Sign off with 'git commit --amend --signoff' or 'git rebase --signoff', then push again."
+            echo "::$token::"
+            echo "Sign off with 'git commit --amend --signoff' or 'git rebase --signoff', then push again. For a merge, use 'git merge --signoff'."
             exit 1
           fi
-          echo "Every commit is signed off."
+          echo "Every commit is signed off ($count checked)."

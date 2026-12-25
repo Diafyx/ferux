@@ -2,8 +2,8 @@
 //!
 //! Limine is downloaded from an exact release, checked against a pinned
 //! SHA-256 checksum, and cached under `target/limine/<version>/`. The download
-//! and unpacking use the `curl` and `tar` programs that Windows, Linux and
-//! macOS provide.
+//! and unpacking use the `curl` and `tar` programs. Windows and macOS include
+//! both. On Linux, `curl` may have to be installed first.
 
 use std::fs;
 use std::path::{Path, PathBuf};

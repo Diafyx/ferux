@@ -2,9 +2,11 @@
 //!
 //! The programmable interval timer (PIT) counts down from a *divisor* at a
 //! fixed input clock of 3579545 / 3 Hz, about 1.193182 MHz, and raises PIC
-//! line 0 each time it reaches zero. [`init`] sets the divisor for 100 ticks
-//! per second. The divisor must be a whole number, so the real rate is about
-//! 99.998 Hz. [`uptime`] uses the real tick length, so it does not drift.
+//! line 0 once in each round, when it starts again from the divisor. [`init`]
+//! sets the divisor for 100 ticks per second. The divisor must be a whole
+//! number, so the real rate is about 99.998 Hz. [`uptime`] uses the real tick
+//! length, so the rounding adds no error. It falls behind if ticks are lost,
+//! because interrupts were off for too long.
 //!
 //! Each tick adds one to the counter that [`ticks`] returns, then runs the
 //! function given to [`init`], if any. It runs in the interrupt handler,
@@ -177,7 +179,7 @@ pub fn ticks() -> u64 {
 }
 
 /// The time since the timer started, from the ticks and the real tick
-/// length.
+/// length. Lost ticks make it too short.
 pub fn uptime() -> Duration {
     uptime_after(ticks())
 }

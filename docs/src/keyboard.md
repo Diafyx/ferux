@@ -13,7 +13,7 @@ This chapter describes how Ferux reads a PS/2 keyboard. The work is split in two
 4. The main code, which sleeps in `keyboard::read`, wakes up and takes the byte out of the queue.
 5. The decoder turns the byte into a key event, and the kernel logs it.
 
-The handler does only the short part of the work. Writing a log line draws on the screen, which is slow, and timer ticks could be lost if that happened with interrupts off in the handler.
+The handler does only the short part of the work, so it keeps interrupts off for a short time. Decoding the byte and writing the log line, which is slow, are left to the main code. The log also turns interrupts off while it writes, so timer ticks can still be lost there, see [Lost ticks](interrupts.md#lost-ticks).
 
 ## The controller
 

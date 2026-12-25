@@ -5,10 +5,10 @@
 //! reports to the first PIC through its line 2. Line 0 is the PIT timer, and
 //! line 1 the keyboard.
 //!
-//! At power-on the first PIC uses vectors 8 to 15, which are CPU exceptions
-//! in 64-bit mode. `init` moves the lines to vectors 32 to 47 and masks
-//! every line except the timer. A driver turns its own line on with `unmask`
-//! once its device is set up.
+//! The firmware chooses the vectors of the PICs. A PC BIOS gives the first PIC
+//! vectors 8 to 15, which are CPU exceptions in 64-bit mode. `init` moves the
+//! lines to vectors 32 to 47 and masks every line except the timer. A driver
+//! turns its own line on with `unmask` once its device is set up.
 //!
 //! A PIC can report a *spurious* interrupt on its lowest-priority line, 7 or
 //! 15, when a line goes away before the CPU takes it. Its in-service register

@@ -308,6 +308,10 @@ const STUBS: [[unsafe extern "C" fn(); 16]; 16] = stub_rows!(0 1 2 3 4 5 6 7 8 9
 ///
 /// If the CPU pushed no error code, the stub pushes 0 in its place. Then it
 /// pushes the vector and jumps to the entry routine.
+///
+/// # Safety
+///
+/// Only the CPU may run it, through the IDT entry for `VECTOR`.
 // SAFETY: The stub has no prologue, so the stack is exactly what the CPU
 // pushed. The two pushes give the layout that `entry_routine` expects, and
 // the routine ends with `iretq`, so the stub never returns to a caller.
@@ -328,6 +332,10 @@ unsafe extern "C" fn stub<const VECTOR: u8>() {
 /// The routine that every entry stub jumps to. It saves the general-purpose
 /// registers, calls `dispatch` with a pointer to the [`Frame`], restores the
 /// registers, and returns from the interrupt.
+///
+/// # Safety
+///
+/// Only an entry stub may jump to it, with the stack as the stub leaves it.
 // SAFETY: The routine has no prologue, so the stack is exactly what the
 // stub left. The pushes complete a `Frame`, and the pops undo them in
 // reverse order. RBX keeps the frame address across the call, because
@@ -512,8 +520,8 @@ fn read_cr2() -> u64 {
 /// ```text
 /// CPU exception: page fault (vector 14), error code 0x0
 ///   CR2=0xffffffffffffffff
-///   RIP=0xffffffff8000e647 CS=0x0000000000000008 RFLAGS=0x0000000000000086
-///   RSP=0xffff80000dd2cf40 SS=0x0000000000000010
+///   RIP=0xffffffff8000c2d7 CS=0x0000000000000008 RFLAGS=0x0000000000000082
+///   RSP=0xffffffff80035f90 SS=0x0000000000000010
 ///   RAX=0x1111111111111111 RBX=0x2222222222222222 RCX=0x3333333333333333
 ///   ...
 /// ```

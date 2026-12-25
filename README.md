@@ -37,7 +37,7 @@ The current milestone and its issues are on the [milestones page](https://github
 
 ## Getting started
 
-You need [rustup](https://rustup.rs/). The toolchain is pinned in `rust-toolchain.toml`. Install it from the repository root:
+You need [rustup](https://rustup.rs/) and a linker, and on Linux also `curl`. [Building and running](docs/src/building.md) says how to install them. The toolchain is pinned in `rust-toolchain.toml`. Install it from the repository root:
 
 ```sh
 rustup toolchain install
@@ -115,7 +115,7 @@ The technical documentation is a book in [`docs/`](docs/), built with [mdBook](h
 
 ## Contributing
 
-Issues and pull requests are welcome. Please read the [contributing guide](CONTRIBUTING.md) first, and open an issue before starting anything larger than a small fix. Every change goes through an issue and a reviewed pull request, and every commit must be signed and signed off.
+Issues and pull requests are welcome. Please read the [contributing guide](CONTRIBUTING.md) first, then open an issue. Every change goes through an issue and a reviewed pull request, and every commit must be signed and signed off. For anything larger than a small fix, agree on the approach in the issue before you write code.
 
 Everyone taking part in Ferux is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 

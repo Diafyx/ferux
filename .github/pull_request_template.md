@@ -1,6 +1,6 @@
 ## Summary
 
-<!-- What this pull request changes. End with "Closes #<issue>". -->
+<!-- What this pull request changes. End with "Closes #<issue>", or "Part of #<issue>" if the issue stays open. -->
 
 ## Why
 

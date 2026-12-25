@@ -59,8 +59,10 @@ The serial port is the first output of Ferux. QEMU shows it on the terminal, and
 `ferux-core` has a driver for the 16550 UART at COM1, I/O port `0x3F8`:
 
 - It sets the port to 115200 baud, 8 data bits, no parity and 1 stop bit.
-- It tests the UART in loopback mode: a byte it sends must come back. If the test fails, there is probably no serial port, and all output is dropped.
+- It first waits until the UART has sent the last output of the firmware or the bootloader.
+- It tests the UART in loopback mode: a byte it sends must come back. The byte needs about 87 microseconds, so the driver waits until the UART reports it. If the test fails, there is probably no serial port, and all output is dropped.
 - Before each byte, it waits until the UART can take the next one.
+- Each wait has a limit of one million reads of the status register, about one second on a PC. In a virtual machine, it can be several times longer or shorter. The limit does not use the timer, because the serial port starts first. If the UART does not get ready for a byte in this time, the driver drops output until the UART is ready again, so text can be missing. A panic report gets one full wait of its own, even if earlier text was dropped. A broken serial port can delay the boot or a panic report, but it cannot stop them.
 - It sends a line feed as carriage return and line feed, which serial terminals expect.
 - All access to the UART goes through one spin lock, so lines from different callers do not mix. Only a [panic report](panics.md) uses it without taking the lock.
 

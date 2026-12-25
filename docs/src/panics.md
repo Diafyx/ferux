@@ -47,7 +47,7 @@ So the value of a `PanicLock` must be `Sync`, the Rust trait for values that sev
 
 | Value | Type |
 |---|---|
-| The cursor and the text color of the console, and whether the serial port works | Atomic numbers and an atomic flag |
+| The cursor and the text color of the console, whether the serial port works, and whether it is stuck | Atomic numbers and atomic flags |
 | The pixels | `framebuffer::Pixels`. Every access is atomic for each byte. |
 | The console, which only exists once the screen is set up | `sync::SetOnce`. It has no value until it is completely written. |
 

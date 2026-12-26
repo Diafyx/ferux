@@ -23,7 +23,9 @@ A PIC can report a *spurious* interrupt on its lowest-priority line, 7 or 15, wh
 
 Each CPU core has a local APIC, which takes interrupts to that core. Limine turns it on and masks its local interrupt entries, so the PICs cannot reach the core at first. Ferux maps the local APIC registers with [`map_device_page`](memory.md#device-registers), and sets the entry for the LINT0 pin to *ExtINT* delivery, unmasked. The core then asks the PIC for the vector of each interrupt, as if there were no local APIC. These interrupts need an end-of-interrupt only at the PIC, not at the local APIC. The other entries stay masked, also the one for the LINT1 pin, which can carry [non-maskable interrupts](cpu.md#the-task-state-segment-and-the-ist-stacks).
 
-The local APIC also has a *spurious* vector, for an interrupt that went away before the core took it. Limine sets it to 255, and Ferux checks this before it routes the PICs. A spurious interrupt on vector 255 needs no handling and no end-of-interrupt.
+The local APIC also has a *spurious* vector, for an interrupt that was masked just as the core took it. Limine sets it to 255, and Ferux checks this before it routes the PICs. The register that holds it must read exactly `0x1ff`, the value that the Limine boot protocol promises. A spurious interrupt on vector 255 needs no handling and no end-of-interrupt.
+
+A local APIC can also be in *x2APIC mode*. Its registers are then reached with special CPU instructions instead of through memory, and Ferux does not support that yet. Limine tries to turn the mode off, but on some machines the firmware locks it. Ferux checks the mode before it maps the registers. If the local APIC is missing, turned off, in x2APIC mode or not set up as expected, `timer::init` returns an error with the reason, and the kernel stops the boot with a panic report, such as `could not start the timer: Route(X2ApicMode)`.
 
 Ferux does not use the I/O APIC, which routes device interrupts in newer systems, or the local APIC timer yet. Limine masks the I/O APIC entries for device interrupts.
 
@@ -92,4 +94,4 @@ The `timer_missing` test case boots the Ferux kernel in a machine without a PIT 
 
 The `boot` test checks the timer and interrupt lines in the boot log. The runner waits half a second after the last line before it stops QEMU, so about 50 ticks arrive while it checks that no panic report appears.
 
-Unit tests check the PIT divisor, the uptime arithmetic, the time limit of the wait for a tick, the PIC masks and vectors, and which PICs get an end-of-interrupt.
+Unit tests check the PIT divisor, the uptime arithmetic, the time limit of the wait for a tick, the PIC masks and vectors, which values of the local APIC registers are accepted, and which PICs get an end-of-interrupt.

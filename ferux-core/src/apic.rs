@@ -9,12 +9,12 @@
 //! Interrupts that come in this way need no end-of-interrupt at the local
 //! APIC, only at the PIC.
 //!
-//! The local APIC also has a *spurious* vector, for an interrupt that went
-//! away before the core took it. Limine sets it to 255. A spurious interrupt
-//! needs no end-of-interrupt either.
+//! The local APIC also has a *spurious* vector, for an interrupt that was
+//! masked just as the core took it. Limine sets it to 255. A spurious
+//! interrupt needs no end-of-interrupt either.
 
 #[cfg(target_os = "none")]
-use crate::paging::{self, DevicePage};
+use crate::paging;
 
 /// The vector that the local APIC uses for spurious interrupts. Limine sets
 /// it with base revision 5 or later.
@@ -23,10 +23,11 @@ pub const SPURIOUS_VECTOR: u8 = 0xff;
 /// The offset of the spurious interrupt vector register.
 #[cfg(target_os = "none")]
 const SPURIOUS_REGISTER: usize = 0xf0;
-/// The bit in the spurious interrupt vector register that enables the local
-/// APIC in software.
-#[cfg(target_os = "none")]
-const SOFTWARE_ENABLE: u32 = 1 << 8;
+/// The value of the spurious interrupt vector register that Limine sets with
+/// base revision 5 or later: the local APIC is enabled in software (bit 8),
+/// the spurious vector is 255, and every other bit is 0.
+#[cfg(any(target_os = "none", test))]
+const EXPECTED_SPURIOUS: u32 = 0x1ff;
 /// The offset of the local interrupt entry for the LINT0 pin.
 #[cfg(target_os = "none")]
 const LINT0_ENTRY: usize = 0x350;
@@ -40,12 +41,16 @@ const LINT0_EXTINT: u32 = 0b111 << 8;
 pub enum Error {
     /// The CPU has no local APIC, or it is turned off.
     NoLocalApic,
+    /// The local APIC is in x2APIC mode, so its registers cannot be reached
+    /// through memory. Limine tries to turn this mode off, but the firmware
+    /// can lock it.
+    X2ApicMode,
     /// The local APIC registers could not be mapped.
     #[cfg(target_os = "none")]
     Map(paging::Error),
-    /// The local APIC is turned off in software, or its spurious vector is
-    /// not 255, so Limine did not set it up as Ferux expects. The value is
-    /// the spurious interrupt vector register.
+    /// The spurious interrupt vector register has this value instead of
+    /// `0x1ff`, so Limine did not set up the local APIC as Ferux expects, or
+    /// its registers do not answer.
     UnexpectedSetup(u32),
 }
 
@@ -54,22 +59,46 @@ pub enum Error {
 /// Call it with interrupts off, after the PICs are set up.
 #[cfg(target_os = "none")]
 pub(crate) fn route_legacy_interrupts() -> Result<(), Error> {
-    let base = crate::cpu::local_apic_base().ok_or(Error::NoLocalApic)?;
+    let base = crate::cpu::local_apic_base()?;
     let apic = paging::map_device_page(base).map_err(Error::Map)?;
-    check_setup(&apic)?;
+    check_spurious(apic.read_u32(SPURIOUS_REGISTER))?;
     // SAFETY: The entry only decides how the LINT0 pin reaches the core. The
     // local APIC does not access memory because of it.
     unsafe { apic.write_u32(LINT0_ENTRY, LINT0_EXTINT) };
     Ok(())
 }
 
-/// Checks that the local APIC is enabled in software, with spurious vector
-/// 255.
-#[cfg(target_os = "none")]
-fn check_setup(apic: &DevicePage) -> Result<(), Error> {
-    let spurious = apic.read_u32(SPURIOUS_REGISTER);
-    if spurious & SOFTWARE_ENABLE == 0 || spurious & 0xff != u32::from(SPURIOUS_VECTOR) {
-        return Err(Error::UnexpectedSetup(spurious));
+/// Checks the value of the spurious interrupt vector register. The whole
+/// value must match: a read that no device answers can return all ones, which
+/// has the right vector and the enable bit set too.
+#[cfg(any(target_os = "none", test))]
+fn check_spurious(value: u32) -> Result<(), Error> {
+    if value == EXPECTED_SPURIOUS {
+        Ok(())
+    } else {
+        Err(Error::UnexpectedSetup(value))
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_setup_from_limine_is_accepted() {
+        assert_eq!(check_spurious(0x1ff), Ok(()));
+        // The local APIC is off in software.
+        assert_eq!(check_spurious(0xff), Err(Error::UnexpectedSetup(0xff)));
+        // Another spurious vector.
+        assert_eq!(check_spurious(0x1fe), Err(Error::UnexpectedSetup(0x1fe)));
+        // No device answers.
+        for value in [0, u32::MAX] {
+            assert_eq!(check_spurious(value), Err(Error::UnexpectedSetup(value)));
+        }
+    }
+
+    #[test]
+    fn the_expected_setup_has_the_spurious_vector() {
+        assert_eq!(EXPECTED_SPURIOUS & 0xff, u32::from(SPURIOUS_VECTOR));
+    }
 }

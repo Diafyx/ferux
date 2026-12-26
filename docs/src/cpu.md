@@ -7,14 +7,14 @@ This chapter describes the tables that Ferux sets up in the CPU at boot, the ker
 The GDT is a table of *segment descriptors*. In 64-bit mode, the CPU ignores most of what segments used to do, such as the base address and the size of code and data. The GDT is still needed for three things:
 
 - The code segment tells the CPU to run 64-bit code, and in which ring. Ring 0 is the most privileged level, the one the kernel runs in.
-- The stack segment register must hold a valid data segment.
+- The stack segment register gets a data segment.
 - The GDT holds the descriptor of the Task State Segment, described below.
 
 A *selector* picks an entry: it is the entry's offset in the table. Ferux's GDT has these entries:
 
 | Selector | Entry |
 |---|---|
-| `0x00` | The null descriptor. The CPU requires the first entry to be empty. |
+| `0x00` | The null descriptor. The CPU never uses the first entry. |
 | `0x08` | Kernel code: 64-bit code, ring 0. |
 | `0x10` | Kernel data: writable data, ring 0. |
 | `0x18` | The TSS descriptor. A 64-bit TSS descriptor takes two entries. |
@@ -123,14 +123,14 @@ The routine does not save the SSE registers. The kernel is built for a target th
 ```text
 KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
   CR2=0xffffffffffffffff
-  RIP=0xffffffff8000e647 CS=0x0000000000000008 RFLAGS=0x0000000000000086
-  RSP=0xffff80000dd2cf40 SS=0x0000000000000010
+  RIP=0xffffffff8000c2d7 CS=0x0000000000000008 RFLAGS=0x0000000000000082
+  RSP=0xffffffff80035f90 SS=0x0000000000000010
   RAX=0x1111111111111111 RBX=0x2222222222222222 RCX=0x3333333333333333
   RDX=0x4444444444444444 RSI=0x5555555555555555 RDI=0x6666666666666666
   RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999
   R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc
   R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff
-  at ferux-core/src/cpu/idt.rs:460:5
+  at ferux-core/src/cpu/idt.rs:468:5
 ```
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
@@ -149,7 +149,7 @@ The `gdt` test kernel calls `gdt::init`, then checks that:
 - CS, SS and the task register hold Ferux's selectors;
 - a second call to `gdt::init` is refused.
 
-The exception test kernels use functions from `ferux_core::cpu::trigger`, which only the test kernels build, through the `exception-tests` Cargo feature. Each function loads every general-purpose register with a known value, such as `0x1111111111111111` in RAX, then causes an exception with an instruction that changes no register. So the report must show exactly these values, which proves that the entry routine saved each register in its place.
+The exception test kernels use functions from `ferux_core::cpu::trigger`, which only the test kernels build, through the `exception-tests` Cargo feature. Each function loads every general-purpose register except RSP with a known value, such as `0x1111111111111111` in RAX, then causes an exception with an instruction that changes no register. So the report must show exactly these values, which proves that the entry routine saved each register in its place.
 
 | Test kernel | Exception | Checks |
 |---|---|---|

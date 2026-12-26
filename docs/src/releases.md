@@ -42,6 +42,8 @@ On Windows, in PowerShell, compare the output of this command with the checksum 
 (Get-FileHash ferux-0.2.0-x86_64.iso -Algorithm SHA256).Hash
 ```
 
+PowerShell prints the checksum in capital letters. This makes no difference.
+
 A matching checksum shows that the file was not damaged, but not who built it. For that, every release image has a build provenance attestation: a signed record of the repository, commit and workflow that built it. Check it with the [GitHub CLI](https://cli.github.com/):
 
 ```sh

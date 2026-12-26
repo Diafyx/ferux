@@ -12,6 +12,13 @@ rustup toolchain install
 
 This installs the pinned compiler with the `rust-src`, `rustfmt`, `clippy` and `llvm-tools` components and the `x86_64-unknown-none` target. Cargo then uses it for every command in the repository.
 
+Rust needs a linker to build `xtask` and the unit tests. On Windows, the rustup installer offers to install the Visual Studio build tools, which include one. On Debian and Ubuntu, install one with a C compiler. The build also needs `curl`:
+
+```sh
+sudo apt update
+sudo apt install build-essential curl
+```
+
 ## Building
 
 The build tool `xtask` builds the kernel and everything needed to boot it:
@@ -33,7 +40,7 @@ It does three things:
      boot/ferux             the kernel
    ```
 
-The download uses the `curl` and `tar` programs, which Windows 10 and later, Linux and macOS provide.
+The download uses the `curl` and `tar` programs. Windows 10 and later and macOS include both. On Linux, install `curl` as shown above if it is missing.
 
 To build only the kernel, run `cargo build -p kernel --target x86_64-unknown-none`.
 
@@ -67,7 +74,7 @@ On Debian and Ubuntu, install both with:
 sudo apt install qemu-system-x86 ovmf
 ```
 
-On Windows, install QEMU from [qemu.org](https://www.qemu.org/download/#windows). It includes the UEFI firmware as `share\edk2-x86_64-code.fd`, and `xtask` finds it in the default install folder. CI tests Ferux on Windows with QEMU 11.1.0, from the installers that page links to. Windows security features such as Smart App Control can block QEMU and newly built programs. In that case, build and run Ferux in WSL with the Debian and Ubuntu steps.
+On Windows, install QEMU from [qemu.org](https://www.qemu.org/download/#windows). It includes the UEFI firmware as `share\edk2-x86_64-code.fd`, and `xtask` finds it in the default install folder. The installer does not add QEMU to the `PATH`. Add its folder, by default `C:\Program Files\qemu`, to the `PATH`, or set `FERUX_QEMU` to the full path of `qemu-system-x86_64.exe`. Open a new terminal after you change the `PATH`. If QEMU is in another folder, also set `FERUX_OVMF` to the full path of its `edk2-x86_64-code.fd`. CI tests Ferux on Windows with QEMU 11.1.0, from the installers that page links to. Windows security features such as Smart App Control can block QEMU and newly built programs. In that case, build and run Ferux in WSL with the Debian and Ubuntu steps, starting with rustup. If WSL cannot open the QEMU window, run QEMU without one, as shown below.
 
 Then build and boot Ferux:
 

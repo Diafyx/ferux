@@ -80,7 +80,7 @@ Devices such as the local APIC, the interrupt controller of each CPU core, have 
 `map_device_page` refuses, and writes nothing, if:
 
 - the address is not at the start of a page, or beyond what the CPU can address;
-- the memory map lists the page as anything but *reserved*. Any other kind may be memory that Rust code uses, or memory that the direct map already maps with a different caching type, which the CPU does not allow. Pages that the memory map does not list, such as the local APIC on QEMU, are allowed;
+- the memory map lists the page as anything but *reserved*. Any other kind may be memory that Rust code uses, or memory that the direct map already maps with a different caching type. The CPU does not refuse that, but its behavior is then undefined. Pages that the memory map does not list, such as the local APIC on QEMU, are allowed;
 - PAT entry 3 does not mean uncached;
 - 5-level paging is on, or there is no direct map or no memory map;
 - the slot after the kernel image is already in use, or full.

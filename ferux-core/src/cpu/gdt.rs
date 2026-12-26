@@ -21,7 +21,7 @@
 //!
 //! | Selector | Entry |
 //! |---|---|
-//! | `0x00` | The null descriptor, which the CPU requires |
+//! | `0x00` | The null descriptor, which the CPU never uses |
 //! | `0x08` | [`KERNEL_CODE`]: 64-bit code, ring 0 |
 //! | `0x10` | [`KERNEL_DATA`]: data, ring 0 |
 //! | `0x18` | [`TSS`]: the TSS, which takes two entries |

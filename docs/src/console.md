@@ -32,6 +32,8 @@ The console in `kernel/src/console.rs` divides the screen into cells of 8 by 16 
 
 The text is light gray on black. [Panic reports](panics.md) are red. Writing a character changes only its own cell. Scrolling copies the pixel rows up in one move.
 
+This copy reads almost the whole framebuffer. The framebuffer is mapped as *write-combining* memory: writes are collected and sent together, but reads do not use the cache, so they can be slow on real hardware. Interrupts are off during the copy, because the log holds the console lock. Timer ticks can be [lost](interrupts.md#lost-ticks) in that time.
+
 ## The font
 
 The font is [Spleen](https://github.com/fcambus/spleen) 8x16, version 2.3.0, by Frederic Cambus, under the BSD 2-Clause license. `kernel/src/font.rs` holds its glyphs for the printable ASCII characters, from space to `~`. Each glyph is 16 bytes, one per pixel row, and a set bit is a pixel in the text color. Characters outside that range show as `?`.

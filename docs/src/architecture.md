@@ -34,7 +34,7 @@ The rules cover Ferux's own code. Dependencies and the Rust compiler are trusted
 
 1. `unsafe` code is allowed only in `ferux-core`. This includes `unsafe` attributes. For example, an entry point that the bootloader calls by name needs `#[unsafe(no_mangle)]`, so `ferux-core` provides it as the macro `entry_point!`. A macro from `ferux-core` can place `unsafe` code into another crate, so every macro it exports is reviewed as trusted code. See [The entry point](boot.md#the-entry-point).
 2. Every `unsafe` block has a `// SAFETY:` comment directly above it. The comment states which conditions the block relies on and why they hold.
-3. Every public `unsafe fn` has a `# Safety` section in its documentation. The section lists what the caller must guarantee.
+3. Every `unsafe fn` has a `# Safety` section in its documentation. The section lists what the caller must guarantee.
 4. `unsafe` blocks are as small as possible and are exposed through safe functions.
 5. A pull request that adds or changes `unsafe` code says so and explains why safe code is not enough.
 
@@ -48,7 +48,7 @@ unsafe { port.write(byte) };
 
 ## How the rules are enforced
 
-The compiler and Clippy check the first three rules on every build. The lints are set in the root `Cargo.toml` for the whole workspace. `ferux-core` has its own copy of the lints in its `Cargo.toml`, without the `unsafe_code` rule.
+The compiler checks the first rule on every build. Clippy checks the second, and the third for public functions, and CI runs Clippy on every pull request. The lints are set in the root `Cargo.toml` for the whole workspace. `ferux-core` has its own copy of the lints in its `Cargo.toml`, without the `unsafe_code` rule.
 
 | Lint | Level | Effect |
 |---|---|---|

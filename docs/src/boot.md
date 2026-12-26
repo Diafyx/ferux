@@ -5,7 +5,7 @@ This chapter describes how Ferux starts and how it writes its first output.
 ## Boot sequence
 
 1. The UEFI firmware starts Limine from `EFI/BOOT/BOOTX64.EFI` on the boot drive. In QEMU, the firmware is OVMF.
-2. Limine reads `EFI/BOOT/limine.conf` and loads the kernel file `boot/ferux` with the Limine boot protocol.
+2. Limine reads `EFI/BOOT/limine.conf` and loads the kernel file `boot/ferux` with the Limine boot protocol. These are the paths in the boot directory that `cargo xtask build` creates. In the [release image](releases.md#the-release-image), the configuration is `boot/limine/limine.conf`. From a CD or a USB drive that the image was written to, the firmware starts Limine from the FAT image `boot/limine/limine-uefi-cd.bin`.
 3. Limine maps the kernel at `0xffffffff80000000` or above. The kernel is a position-independent executable, so Limine moves it there by itself.
 4. Limine finds the kernel's *requests* and fills in its *responses*, described below.
 5. Limine jumps to the kernel's entry point, `_start`. At this point, the CPU is in 64-bit mode with paging enabled, interrupts are disabled, the stack is at least 64 KiB, and the UEFI boot services have exited.

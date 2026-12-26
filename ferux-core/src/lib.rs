@@ -18,6 +18,9 @@ pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
 pub mod frames;
+// The kernel does not use the heap yet, only the unit tests do.
+#[cfg(test)]
+mod heap;
 pub mod keyboard;
 pub mod panic;
 // The page table edits need the kernel image, which only exists in kernel

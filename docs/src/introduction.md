@@ -12,6 +12,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [Boot and serial output](boot.md) describes how Limine starts the kernel and how the kernel log works.
 - [CPU setup](cpu.md) describes the GDT, the TSS, the IDT, the kernel stack and its guard page, and how CPU exceptions are caught and reported.
 - [Memory](memory.md) describes the frame allocator, the page tables, and how Ferux maps device registers and unmaps guard pages.
+- [Kernel heap](heap.md) describes the memory allocator for the kernel's own data, which the kernel does not use yet.
 - [Interrupts and timer](interrupts.md) describes how hardware interrupts reach Ferux through the legacy PICs and the local APIC, and the timer tick.
 - [Keyboard](keyboard.md) describes the PS/2 keyboard driver and how scan codes become key events.
 - [Framebuffer console](console.md) describes how the log is drawn on the screen.

@@ -75,7 +75,7 @@ Then build and boot Ferux:
 cargo xtask run
 ```
 
-QEMU starts with the boot directory as a drive and the serial port on the terminal. Limine starts, loads the kernel and prints its progress on the serial port. The kernel then writes its log to the serial port and the QEMU window, and waits. Keys that you type in the QEMU window appear in the log, see [Keyboard](keyboard.md). The chapter [Boot and serial output](boot.md) shows what the output looks like.
+QEMU starts with the boot directory as a drive and the serial port on the terminal. What the firmware writes to this drive goes to a temporary file, so the boot directory does not change. Limine starts, loads the kernel and prints its progress on the serial port. The kernel then writes its log to the serial port and the QEMU window, and waits. Keys that you type in the QEMU window appear in the log, see [Keyboard](keyboard.md). The chapter [Boot and serial output](boot.md) shows what the output looks like.
 
 QEMU keeps running while the kernel waits. Stop it with Ctrl+C in the terminal, or close its window. QEMU runs with `-no-reboot`, so if the CPU resets after a fatal error, QEMU exits instead of starting again.
 

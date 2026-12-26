@@ -108,24 +108,6 @@ pub fn command(layout: &Layout, drive: &Drive<'_>) -> Result<(Command, PathBuf),
     let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
     pflash.push(escape_option(&firmware)?);
 
-    let drive = match drive {
-        // QEMU runs in the target directory, so the boot directory is a short
-        // relative path such as `boot`. The QEMU `fat:` syntax cannot express
-        // every absolute path, such as a Windows path with a drive letter.
-        //
-        // The drive is writable (`rw`), because QEMU stops with "Block node
-        // is read-only" for a read-only FAT drive here. The guest can only
-        // change files in the boot directory, which every build creates
-        // again.
-        Drive::BootDir(dir) => format!("format=raw,file=fat:rw:{}", dir.replace(',', ",,")),
-        // The same drive that `-cdrom` adds, with the format given so QEMU
-        // does not have to guess it.
-        Drive::Cdrom(image) => format!(
-            "format=raw,media=cdrom,index=2,file={}",
-            escape_option(&absolute(image)?)?
-        ),
-    };
-
     let mut command = Command::new(&qemu);
     command
         .current_dir(&layout.target)
@@ -133,9 +115,34 @@ pub fn command(layout: &Layout, drive: &Drive<'_>) -> Result<(Command, PathBuf),
         .arg("-drive")
         .arg(pflash)
         .arg("-drive")
-        .arg(drive)
+        .arg(drive_option(drive)?)
         .args(["-serial", "stdio", "-no-reboot"]);
     Ok((command, firmware))
+}
+
+/// Returns the value of the QEMU `-drive` option for `drive`.
+fn drive_option(drive: &Drive<'_>) -> Result<String, String> {
+    Ok(match drive {
+        // QEMU runs in the target directory, so the boot directory is a short
+        // relative path such as `boot`. The QEMU `fat:` syntax cannot express
+        // every absolute path, such as a Windows path with a drive letter.
+        //
+        // The firmware saves its variables on the drive, so the drive must be
+        // writable. With `snapshot=on`, QEMU keeps these changes in a
+        // temporary file. With `fat:rw:`, QEMU would write them to the boot
+        // directory instead. Some versions, such as 8.2.2, then damage other
+        // files there, such as `BOOTX64.EFI`, and the firmware cannot boot.
+        Drive::BootDir(dir) => {
+            let dir = dir.replace(',', ",,");
+            format!("format=raw,snapshot=on,file=fat:{dir}")
+        }
+        // The same drive that `-cdrom` adds, with the format given so QEMU
+        // does not have to guess it.
+        Drive::Cdrom(image) => format!(
+            "format=raw,media=cdrom,index=2,file={}",
+            escape_option(&absolute(image)?)?
+        ),
+    })
 }
 
 /// The error message for a QEMU command that could not start.
@@ -254,6 +261,14 @@ mod tests {
         }
         let name = PathBuf::from("qemu-system-x86_64");
         assert_eq!(qemu_program(name.clone()).unwrap(), name);
+    }
+
+    #[test]
+    fn the_guest_cannot_change_the_boot_directory() {
+        assert_eq!(
+            drive_option(&Drive::BootDir("test-boot/a,b")).unwrap(),
+            "format=raw,snapshot=on,file=fat:test-boot/a,,b"
+        );
     }
 
     #[test]

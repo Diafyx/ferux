@@ -70,8 +70,8 @@ Release images are built by the release workflow, `.github/workflows/release.yml
 
 1. A pull request sets the new version in `Cargo.toml` and adds its section to `CHANGELOG.md`.
 2. After it is merged and CI passes on `main`, a maintainer creates a signed, annotated tag `vX.Y.Z` on that commit and pushes it. Release tags can only be created by maintainers, and they cannot be moved or deleted.
-3. The workflow checks that the tag matches the version in `Cargo.toml` and points to a commit on `main`. It builds the image, boots it in QEMU, and adds the checksum. The build job can only read the repository.
+3. The workflow checks that the tag matches the version in `Cargo.toml` and points to a commit on `main`, and that CI passed on this commit. It builds the image, boots it in QEMU, and adds the checksum. The build job can only read the repository.
 4. A maintainer approves the `release` environment. Only then does the second job start. It creates the attestation and a draft release with the image and its checksum. This is the only job with write permissions, and it does not check out or build any code.
 5. The maintainer verifies the image from the draft as described above, then publishes the release.
 
-The workflow can also be started by hand. A manual run does every step except the release, so the image and its attestation can be checked before a version is tagged. Its image name includes the commit, for example `ferux-0.2.0-0123456789ab-x86_64.iso`.
+The workflow can also be started by hand for a branch. Such a run does every step except the release, so the image and its attestation can be checked before a version is tagged. If CI has not passed on `main` for the commit, it shows a warning and goes on. Its image name includes the commit, for example `ferux-0.2.0-0123456789ab-x86_64.iso`.

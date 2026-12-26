@@ -36,9 +36,9 @@ struct KernelStack {
 const _: () = assert!(size_of::<KernelStack>() == PAGE_SIZE as usize + KERNEL_STACK_SIZE);
 const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(PAGE_SIZE as usize));
 
-// SAFETY: Rust code never creates a reference to the stack memory. Only the
-// CPU uses it, as the stack. No code reads or writes the guard page. So
-// sharing the stack between threads is sound.
+// SAFETY: Code uses the stack memory only as its stack, and only one CPU core
+// runs on it. No code reads or writes the guard page. So sharing the stack
+// between threads is sound.
 unsafe impl Sync for KernelStack {}
 
 static KERNEL_STACK: KernelStack = KernelStack {
@@ -85,12 +85,11 @@ pub(crate) fn run_on_kernel_stack(main: fn() -> !) -> ! {
         "the kernel switches to its stack only once"
     );
     let top = kernel_stack().end;
-    // SAFETY: `SWITCHED` was false, so no code has used the kernel stack yet,
-    // and Rust code never creates a reference to it. The code never returns
-    // to the old stack, so nothing that is still on it is used again. The
-    // top is page-aligned, so the stack is 16-byte aligned before the `call`,
-    // as the calling convention requires. `on_kernel_stack` never returns,
-    // and `ud2` stops the CPU core if it did.
+    // SAFETY: `SWITCHED` was false, so no code has used the kernel stack yet.
+    // The code never returns to the old stack, so nothing that is still on it
+    // is used again. The top is page-aligned, so the stack is 16-byte aligned
+    // before the `call`, as the calling convention requires. `on_kernel_stack`
+    // never returns, and `ud2` stops the CPU core if it did.
     unsafe {
         core::arch::asm!(
             "mov rsp, {top}",

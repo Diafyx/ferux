@@ -10,8 +10,8 @@
 //! frames after it gave them back, and cannot give them back twice.
 //!
 //! The allocator keeps one bit for each frame in a bitmap, which is in
-//! usable memory itself. Ferux reaches frames through Limine's higher-half
-//! direct map.
+//! usable memory itself. Ferux reaches frames through the higher-half direct
+//! map, which has the same offset in Limine's page tables and in Ferux's own.
 
 #[cfg(test)]
 mod fixtures;
@@ -69,10 +69,12 @@ pub fn init() -> Result<(), InitError> {
     let hhdm = boot::hhdm_offset().ok_or(InitError::NoDirectMap)?;
     let direct_map = ptr::with_exposed_provenance_mut(hhdm as usize);
     // SAFETY: Limine maps all usable memory in its direct map, readable and
-    // writable, from a page-aligned offset on, and Ferux never removes that
-    // mapping. Usable memory holds no data that is still needed, and Ferux
-    // uses it only through this allocator. It is RAM that existed before the
-    // kernel started, so every byte has a value.
+    // writable, from a page-aligned offset on. Ferux's own page tables map it
+    // at the same offset with the same rights, which `paging::init` checks
+    // before it switches to them, and Ferux never removes that mapping.
+    // Usable memory holds no data that is still needed, and Ferux uses it
+    // only through this allocator. It is RAM that existed before the kernel
+    // started, so every byte has a value.
     unsafe { ALLOCATOR.init(regions, direct_map) }
 }
 

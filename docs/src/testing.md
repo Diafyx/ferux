@@ -65,9 +65,16 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `non_maskable_interrupt` | `kernel/tests/non_maskable_interrupt.rs` | The handler of a non-maskable interrupt prints its report, although the interrupted code has no usable stack. See [CPU setup](cpu.md#testing). |
 | `foreign_request` | `kernel/tests/foreign_request.rs` | Limine ignores a request from outside `ferux-core`. See [Limine requests](boot.md#limine-requests). |
 | `device_page` | `kernel/tests/device_page.rs` | The local APIC registers are mapped, uncached, and read, and wrong addresses are refused. See [Memory](memory.md#testing). |
-| `guard_page` | `kernel/tests/guard_page.rs` | An unmapped guard page gives a page fault with its address in CR2. |
+| `guard_page` | `kernel/tests/guard_page.rs` | A guard page that is unmapped before the switch to Ferux's own page tables stays unmapped. One that is unmapped after it gives a page fault with its address in CR2. |
 | `frames` | `kernel/tests/frames.rs` | Every frame of physical memory is allocated, written to, checked and freed, twice. See [Memory](memory.md#testing). |
-| `stack_overflow` | `kernel/tests/stack_overflow.rs` | A function that calls itself without end gives a double fault report that names the kernel stack overflow. See [CPU setup](cpu.md#the-kernel-stack). |
+| `address_space` | `kernel/tests/address_space.rs` | Ferux's own page tables map what they should, with the right access, and nothing else. See [Memory](memory.md#testing). |
+| `write_code` | `kernel/tests/write_code.rs` | A write to a function gives a page fault. |
+| `write_constant` | `kernel/tests/write_constant.rs` | A write to a constant gives a page fault. |
+| `write_constant_direct_map` | `kernel/tests/write_constant_direct_map.rs` | The same write through the direct map gives a page fault too. |
+| `run_data` | `kernel/tests/run_data.rs` | A jump to a variable gives a page fault. |
+| `run_direct_map` | `kernel/tests/run_direct_map.rs` | A jump to a frame in the direct map gives a page fault. |
+| `target_refused` | `kernel/tests/target_refused.rs` | The functions that the five cases above use for the write and the jump refuse an access that the page tables allow. |
+| `stack_overflow` | `kernel/tests/stack_overflow.rs` | On Ferux's own page tables, a function that calls itself without end gives a double fault report that names the kernel stack overflow. See [CPU setup](cpu.md#the-kernel-stack). |
 | `stack_probe` | `kernel/tests/stack_probe.rs` | A stack frame larger than the kernel stack gives the same report, because stack probes hit the guard page. |
 | `lock_interrupts` | `kernel/tests/lock_interrupts.rs` | Interrupts are off while a lock is held, also when two locks are released in the order they were taken, and inside `without_interrupts`. They come back on only if they were on before. Enabling them is refused before the IDT, while a lock is held and inside a handler. They also stay off while a lock is held that `wait_for` returned. See [Locks and interrupts](architecture.md#locks-and-interrupts). |
 | `handler_lock` | `kernel/tests/handler_lock.rs` | A handler that returns without releasing its lock gives a panic report. A lock that the interrupted code holds is allowed. |

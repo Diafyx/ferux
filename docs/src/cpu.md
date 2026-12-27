@@ -159,9 +159,9 @@ The exception test kernels use functions from `ferux_core::cpu::trigger`, which 
 | `general_protection_fault` | General protection fault, from a read at a non-canonical address | As for `divide_error`, with error code 0. |
 | `page_fault` | Page fault, from a read at the unmapped address `0xffffffffffffffff` | As for `divide_error`, with error code 0 and CR2 set to the address. |
 
-The `machine_check` test kernel loads the registers in the same way, sets the stack pointer to an address without memory, and sleeps. The test runner then raises a machine check with the `mce` command of the QEMU monitor. The report must show the values of RAX, RBX and RCX and the broken stack pointer. This proves that the exception is turned on, and that its handler runs on its own IST stack: on the broken stack, the CPU could not even save its state.
+The `machine_check` test kernel switches to Ferux's own page tables, loads the registers in the same way, sets the stack pointer to an address without memory, and sleeps. The test runner then raises a machine check with the `mce` command of the QEMU monitor. The report must show the values of RAX, RBX and RCX and the broken stack pointer. This proves that the exception is turned on, and that its handler runs on its own IST stack: on the broken stack, the CPU could not even save its state.
 
-The `non_maskable_interrupt` test kernel also sets the stack pointer to an address without memory, then runs the handler with the instruction `int 2`. The report must show the values of RAX, RBX and RCX and the broken stack pointer, which proves that this handler runs on its own IST stack too. The test does not cover how a real non-maskable interrupt reaches the CPU core.
+The `non_maskable_interrupt` test kernel also switches to Ferux's own page tables and sets the stack pointer to an address without memory, then runs the handler with the instruction `int 2`. The report must show the values of RAX, RBX and RCX and the broken stack pointer, which proves that this handler runs on its own IST stack too. The test does not cover how a real non-maskable interrupt reaches the CPU core.
 
 Two more test kernels overflow the kernel stack with plain Rust code, without `trigger`. Both unmap the guard page first, and both must end with a double fault report that has the `kernel stack overflow` line and CR2:
 

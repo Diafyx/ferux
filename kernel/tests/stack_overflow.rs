@@ -1,9 +1,10 @@
 //! Test kernel: a deep chain of calls overflows the kernel stack.
 //!
-//! Unmaps the guard page below the kernel stack, then calls a function that
-//! calls itself without end. Each call has a small stack frame, so the stack
-//! reaches the guard page one call at a time. `cargo xtask test` checks that
-//! the report is a double fault that names the kernel stack overflow.
+//! Unmaps the guard page below the kernel stack, switches to Ferux's own page
+//! tables, then calls a function that calls itself without end. Each call has
+//! a small stack frame, so the stack reaches the guard page one call at a
+//! time. `cargo xtask test` checks that the report is a double fault that
+//! names the kernel stack overflow.
 
 #![no_std]
 #![no_main]
@@ -13,7 +14,7 @@ use core::hint::black_box;
 use core::panic::PanicInfo;
 
 use ferux_core::cpu::{gdt, idt};
-use ferux_core::stack;
+use ferux_core::{frames, paging, stack};
 use kernel::{info, log};
 
 ferux_core::entry_point!(main);
@@ -23,6 +24,8 @@ fn main() -> ! {
     gdt::init().expect("the GDT is loaded only once, here");
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
     stack::protect().expect("the kernel stack guard page is unmapped only once, here");
+    frames::init().expect("the memory map has usable memory");
+    paging::init().expect("the page tables are switched only once, here");
     info!("guard page: {:#x?}", stack::guard_page());
     recurse(0);
     panic!("the recursion returned");

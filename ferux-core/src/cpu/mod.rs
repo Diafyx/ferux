@@ -8,6 +8,9 @@ use crate::apic;
 pub mod gdt;
 pub mod idt;
 mod interrupts;
+// It reads the active page tables, which only kernel builds can do.
+#[cfg(all(feature = "exception-tests", target_os = "none"))]
+pub mod target;
 #[cfg(feature = "exception-tests")]
 pub mod trigger;
 
@@ -41,6 +44,28 @@ pub(crate) fn page_table_root() -> u64 {
     unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
     // Bits 12 and up hold the address. The low bits are cache flags.
     cr3 & 0x000f_ffff_ffff_f000
+}
+
+/// Makes the CPU use the page tables at `root`, and drops the translations
+/// that it cached from the old ones.
+///
+/// # Safety
+///
+/// - `root` must be the physical address of a top-level page table for 4-level
+///   paging. No Rust reference to it or to a table below it may exist, and
+///   all of them must stay unchanged, except through `paging`, for the rest
+///   of the run.
+/// - The tables must map every address that the kernel still uses to the same
+///   memory as before, with the rights that each use needs. That includes the
+///   code that runs, the stack, the GDT, the TSS and the IDT.
+/// - CR4.PGE and CR4.PCIDE must be off. Otherwise old translations can stay.
+#[cfg(target_os = "none")]
+pub(crate) unsafe fn load_page_tables(root: u64) {
+    // SAFETY: The caller guarantees that all memory in use stays mapped as it
+    // is, so the code runs on as before. The kernel runs in ring 0, where the
+    // instruction is allowed. The block has no `nomem` option, so the
+    // compiler finishes every write to the tables before it.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
 }
 
 /// Returns CR0, which holds the main switches of the CPU.

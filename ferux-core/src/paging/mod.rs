@@ -7,21 +7,19 @@
 //! and 2, then the page table (level 1) whose entry maps one 4 KiB page. An
 //! entry at level 3 or 2 can also map a large page (1 GiB or 2 MiB) itself.
 //!
-//! Ferux runs on the page tables that Limine built. [`lookup`] says where an
-//! address leads in them.
-//!
-//! [`check_new_tables`] builds Ferux's own tables and checks them. The CPU does
-//! not use them yet. They map the kernel image, the memory that Ferux uses, and
-//! the framebuffer, and nothing else. No page is both writable and executable.
-//! If the CPU used tables with a mistake in them, the machine could reset
-//! without a message, so there are two checks:
+//! [`init`] builds Ferux's own tables and switches to them. They map the
+//! kernel image, the memory that Ferux uses, and the framebuffer, and nothing
+//! else. No page is both writable and executable. The new tables are built and
+//! checked before the switch, because a mistake in them would reset the
+//! machine without a message:
 //!
 //! 1. `build` checks the finished tables against the plan they were built
 //!    from.
 //! 2. `compare` checks them again without the plan, against the tables that
 //!    the CPU uses and the memory that the kernel uses at that moment.
 //!
-//! Two small edits of the active tables are possible:
+//! Two small edits of the active tables are possible, before and after the
+//! switch:
 //!
 //! - [`map_device_page`] maps one page of device registers, uncached, in the
 //!   2 MiB slot right after the kernel image. The page table for that slot
@@ -48,13 +46,15 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::Range;
 #[cfg(target_os = "none")]
-use core::ptr;
+use core::{mem, ptr};
 
 use crate::boot::{MemoryKind, MemoryRegion};
 #[cfg(target_os = "none")]
 use crate::frames::{self, Frames};
 #[cfg(target_os = "none")]
-use crate::{boot, cpu, stack, sync::SpinLock};
+use crate::sync::{SpinLock, SpinLockGuard};
+#[cfg(target_os = "none")]
+use crate::{boot, cpu, stack};
 #[cfg(target_os = "none")]
 use build::{BuildError, build};
 #[cfg(target_os = "none")]
@@ -68,7 +68,7 @@ use image::Image;
 use space::AddressSpace;
 use walk::{EditTables, table_index, walk};
 #[cfg(target_os = "none")]
-use walk::{Tables, find};
+use walk::{Tables, find, visit};
 
 pub use entry::MappedPage;
 pub use image::ImageError;
@@ -82,10 +82,10 @@ const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 /// The number of entries in a page table.
 const ENTRIES: usize = 512;
 
-/// How many tables [`check_new_tables`] makes room for at first. It
-/// takes twice as many until they are enough. The number is so small on
-/// purpose: every boot tries more than once, so the code for it is not used
-/// for the first time on a machine with much memory.
+/// How many tables [`init`] makes room for at first. It takes twice as many
+/// until they are enough. The number is so small on purpose: every boot tries
+/// more than once, so the code for it is not used for the first time on a
+/// machine with much memory.
 #[cfg(target_os = "none")]
 const FIRST_TABLE_COUNT: usize = 8;
 
@@ -120,10 +120,15 @@ pub enum Error {
     OutsideKernelImage,
 }
 
-/// Why Ferux's own page tables could not be built, or are wrong. The active
-/// ones did not change, and no memory is lost.
+/// Why [`init`] did not switch to Ferux's own page tables. The old ones are
+/// still active, and no memory is lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitError {
+    /// [`init`] succeeded before.
+    AlreadyInitialized,
+    /// [`map_device_page`] was called before. The new tables would not have
+    /// its page.
+    DevicePageMapped,
     /// The IDT is not loaded yet. A mistake could not be reported.
     IdtNotLoaded,
     /// The code does not run on the kernel stack.
@@ -294,22 +299,36 @@ fn physical_pages(addresses: &Range<u64>, direct_map: u64) -> Option<Range<u64>>
     Some(start - start % PAGE_SIZE..end.checked_next_multiple_of(PAGE_SIZE)?)
 }
 
-/// What [`check_new_tables`] built.
+/// What [`init`] built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Summary {
     /// The number of page tables, each one frame.
     pub tables: usize,
 }
 
-/// Builds Ferux's own page tables and checks them. The CPU does not use them
-/// yet, and their frames are given back at the end.
+/// Builds Ferux's own page tables, checks them, and switches to them.
 ///
-/// Call it at boot, after [`frames::init`] and [`cpu::idt::init`]. On an
-/// error, nothing changed.
+/// Every address that is mapped before and after leads to the same memory. So
+/// references and pointers stay valid, but some memory becomes read-only or
+/// not executable, and some is not mapped any more.
+///
+/// Call it once, at boot, after [`frames::init`] and [`cpu::idt::init`], and
+/// before the first [`map_device_page`]. On an error, nothing changed.
+///
+/// # Panics
+///
+/// If the CPU does not use the new tables after the switch.
 #[cfg(target_os = "none")]
-pub fn check_new_tables() -> Result<Summary, InitError> {
-    // Held until the end, so no edit changes the active tables meanwhile.
-    let edits = EDITS.lock();
+pub fn init() -> Result<Summary, InitError> {
+    // Held until the end, so no edit runs during the switch, and interrupts
+    // are off.
+    let mut edits = EDITS.lock();
+    if edits.own_tables {
+        return Err(InitError::AlreadyInitialized);
+    }
+    if edits.slot.is_some() {
+        return Err(InitError::DevicePageMapped);
+    }
     if !cpu::idt::is_loaded() {
         return Err(InitError::IdtNotLoaded);
     }
@@ -357,9 +376,32 @@ pub fn check_new_tables() -> Result<Summary, InitError> {
     let frames = build_in_frames(&space)?;
     compare_with_active(&tables, old_root, &frames, headers, framebuffer)
         .map_err(|address| InitError::CheckFailed(Hex(address)))?;
-    Ok(Summary {
+
+    let root = frames.physical_address();
+    let summary = Summary {
         tables: frames.count(),
-    })
+    };
+    // From here on, the CPU owns the frames, for the rest of the run.
+    mem::forget(frames);
+    // SAFETY:
+    // - `root` is the physical address of the first table in `frames`, which
+    //   is the top-level table that `build` made. The borrow of the tables
+    //   ended with `build_in_frames`, and nothing frees the frames.
+    // - `build` checked every entry against the plan. `compare_with_active`
+    //   checked without the plan that everything that is in use now is mapped
+    //   at the same address, with the rights it needs: the whole image, which
+    //   has this code, the statics, the stack, the GDT, the TSS and the IDT,
+    //   all memory of the frame allocator and of the bootloader, and the
+    //   framebuffer. Only constants became read-only.
+    // - `CpuState::check` made sure that the CPU keeps no old translations.
+    unsafe { cpu::load_page_tables(root) };
+    assert_eq!(
+        cpu::page_table_root(),
+        root,
+        "the CPU does not use the new page tables"
+    );
+    edits.own_tables = true;
+    Ok(summary)
 }
 
 /// Builds the tables for `space` in frames, and returns the frames. The first
@@ -408,9 +450,14 @@ fn compare_with_active(
     };
     let memory = |addresses, usage| comparison.memory(addresses, usage, Cache::WriteBack);
 
-    // The code that runs now.
-    let function = check_new_tables as *const () as u64;
-    memory(function..function + 1, Use::Execute)?;
+    // The first instructions after the switch need these.
+    let functions = [
+        init as *const () as u64,
+        cpu::load_page_tables as *const () as u64,
+    ];
+    for function in functions {
+        memory(function..function + 1, Use::Execute)?;
+    }
     memory(stack::kernel_stack(), Use::Write)?;
     // `ltr` writes to the GDT, and the CPU writes to the exception stacks.
     for table_or_stack in cpu::gdt::memory_in_use() {
@@ -446,9 +493,24 @@ fn compare_with_active(
 /// Refused if 5-level paging is on or Limine gave no direct map.
 #[cfg(target_os = "none")]
 pub fn lookup(address: u64) -> Result<Option<MappedPage>, Error> {
-    let _edits = EDITS.lock();
-    let (tables, root) = DirectMapTables::active()?;
+    let edits = EDITS.lock();
+    let (tables, root) = DirectMapTables::active(&edits)?;
     Ok(find(&tables, root, address))
+}
+
+/// Calls `f` with every page that the active page tables map, from the lowest
+/// address up.
+///
+/// The page tables are locked while `f` runs. If `f` calls a function of this
+/// module that reads or changes them, the CPU core waits forever.
+///
+/// Refused if 5-level paging is on or Limine gave no direct map.
+#[cfg(target_os = "none")]
+pub fn for_each_page(mut f: impl FnMut(MappedPage)) -> Result<(), Error> {
+    let edits = EDITS.lock();
+    let (tables, root) = DirectMapTables::active(&edits)?;
+    visit(&tables, root, &mut f);
+    Ok(())
 }
 
 /// Checks that the memory map does not list the 4 KiB page at `physical` as
@@ -529,8 +591,10 @@ struct DirectMapTables {
 #[cfg(target_os = "none")]
 impl DirectMapTables {
     /// Returns access to the tables, and the physical address of the top-level
-    /// table that the CPU uses.
-    fn active() -> Result<(Self, u64), Error> {
+    /// table that the CPU uses. It needs the lock of `EDITS`, because [`init`]
+    /// changes that table. The lock must be held until the last use of the
+    /// tables.
+    fn active(_edits: &SpinLockGuard<'_, Edits>) -> Result<(Self, u64), Error> {
         if cpu::five_level_paging() {
             return Err(Error::FiveLevelPaging);
         }
@@ -549,11 +613,11 @@ impl Tables for DirectMapTables {
     unsafe fn read(&self, table: u64, index: usize) -> u64 {
         // SAFETY: The caller guarantees that `table` is a page table and that
         // `index` is inside it. Limine's tables are in bootloader-reclaimable
-        // memory, the ones that `build_in_frames` made are in usable memory,
-        // and the device page table is in the kernel image. The direct map
-        // covers all of them, so the entry is mapped and 8-byte aligned. The
-        // read is volatile, because the CPU writes the accessed and dirty
-        // bits of entries.
+        // memory, Ferux's own are in usable memory, and the device page table
+        // is in the kernel image. The direct map covers all of them, in
+        // Limine's tables and in Ferux's, so the entry is mapped and 8-byte
+        // aligned. The read is volatile, because the CPU writes the accessed
+        // and dirty bits of entries.
         unsafe { ptr::read_volatile(self.entry(table, index)) }
     }
 }
@@ -602,14 +666,17 @@ struct Edits {
     slot: Option<Slot>,
     /// How many guard pages were unmapped.
     guard_pages: usize,
+    /// Whether the active tables are the ones that [`init`] built.
+    own_tables: bool,
 }
 
-/// Held during every edit and during [`check_new_tables`], so only one of them
-/// runs at a time.
+/// Held during every edit and during [`init`], so only one of them runs at a
+/// time.
 #[cfg(target_os = "none")]
 static EDITS: SpinLock<Edits> = SpinLock::new(Edits {
     slot: None,
     guard_pages: 0,
+    own_tables: false,
 });
 
 /// A mapped page of device registers. The mapping stays for the rest of the
@@ -680,6 +747,7 @@ impl DevicePage {
 ///
 /// The page goes in the 2 MiB slot right after the kernel image, which has
 /// room for 512 pages. The first call installs the page table for the slot.
+/// After it, [`init`] is refused.
 ///
 /// Refused, with nothing written, if:
 ///
@@ -707,9 +775,9 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
     if cpu::page_attribute_table().is_some_and(|pat| !Cache::Uncached.is_set_in(pat)) {
         return Err(Error::PatNotUncached);
     }
-    let (mut tables, root) = DirectMapTables::active()?;
 
     let mut edits = EDITS.lock();
+    let (mut tables, root) = DirectMapTables::active(&edits)?;
     if edits.slot.is_none() {
         let start = align_up(boot::kernel_image().end, LARGE_PAGE_SIZE);
         let table = DEVICE_TABLE.0.get() as u64;
@@ -718,8 +786,10 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
             .translate(table);
         // SAFETY: `table` is the physical address of `DEVICE_TABLE`. It
         // starts empty, and this is its only use, because `slot` is set
-        // right after and the table is never installed again. `active`
-        // returned `root` as the top-level table of `tables`.
+        // right after and the table is never installed again. `init` cannot
+        // replace the active tables after that either, because it refuses
+        // once `slot` is set. `active` returned `root` as the top-level table
+        // of `tables`.
         unsafe { install_table(&mut tables, root, start, table)? };
         edits.slot = Some(Slot {
             start,
@@ -785,8 +855,9 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
 #[repr(C, align(4096))]
 pub struct GuardPage(UnsafeCell<[u8; PAGE_SIZE as usize]>);
 
-// SAFETY: The contents are private, and no code reads or writes them. So
-// sharing a guard page between threads is sound.
+// SAFETY: The contents are private, and no code writes them. Only
+// `cpu::target`, in test kernels, reads one. So sharing a guard page between
+// threads is sound.
 unsafe impl Sync for GuardPage {}
 
 const _: () = assert!(size_of::<GuardPage>() == PAGE_SIZE as usize);
@@ -806,6 +877,9 @@ impl GuardPage {
 
 /// Marks a guard page as not present, and flushes it from the TLB.
 ///
+/// If it runs before [`init`], the new tables leave the page out, also in the
+/// direct map. If it runs after [`init`], the direct map keeps the page.
+///
 /// Refused, with nothing written, if the page is not in the kernel image, is
 /// already unmapped, is mapped as part of a larger page, or if 5-level
 /// paging is on or Limine gave no direct map.
@@ -815,13 +889,15 @@ pub fn unmap_guard_page(page: &'static GuardPage) -> Result<(), Error> {
     if !boot::kernel_image().contains(&address) {
         return Err(Error::OutsideKernelImage);
     }
-    let (mut tables, root) = DirectMapTables::active()?;
     let mut edits = EDITS.lock();
-    // SAFETY: The contents of a `GuardPage` are private, and no code reads
-    // or writes them. The page holds nothing else: a `GuardPage` is
-    // page-aligned and one page large, and its `UnsafeCell` keeps the
-    // compiler from placing it in the same memory as a constant. `active`
-    // returned `root` as the top-level table of `tables`.
+    let (mut tables, root) = DirectMapTables::active(&edits)?;
+    // SAFETY: The contents of a `GuardPage` are private, and no Rust code
+    // reads or writes them. Only `cpu::target`, in test kernels, reads one
+    // with `asm!`, and expects the page fault that it gets after this. The
+    // page holds nothing else: a `GuardPage` is page-aligned and one page
+    // large, and its `UnsafeCell` keeps the compiler from placing it in the
+    // same memory as a constant. `active` returned `root` as the top-level
+    // table of `tables`.
     unsafe { unmap(&mut tables, root, address)? };
     cpu::flush_page(address);
     edits.guard_pages += 1;

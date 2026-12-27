@@ -1,9 +1,10 @@
 //! Test kernel: map a page of device registers.
 //!
-//! Maps the local APIC registers, reads the version register, and checks how
-//! the page is mapped. Also checks that pages the memory map lists as memory,
-//! and addresses that are not page-aligned, are refused. Logs each check, then
-//! reports the result to QEMU.
+//! Switches to Ferux's own page tables, maps the local APIC registers, reads
+//! the version register, and checks how the page is mapped. Also checks that
+//! pages the memory map lists as memory, and addresses that are not
+//! page-aligned, are refused. Logs each check, then reports the result to
+//! QEMU.
 
 #![no_std]
 #![no_main]
@@ -13,6 +14,7 @@ use core::panic::PanicInfo;
 
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{self, gdt, idt};
+use ferux_core::frames;
 use ferux_core::paging::{self, Error, PAGE_SIZE};
 use ferux_core::qemu::{self, Outcome};
 use kernel::{error, info, log};
@@ -26,6 +28,8 @@ fn main() -> ! {
     log::init();
     gdt::init().expect("the GDT is loaded only once, here");
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
+    frames::init().expect("the memory map has usable memory");
+    paging::init().expect("the page tables are switched only once, here");
 
     let usable = boot::memory_map()
         .expect("Limine provides a memory map")

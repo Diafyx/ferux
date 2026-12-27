@@ -1,4 +1,4 @@
-//! Ending a test run in QEMU.
+//! Ending a test run in QEMU, and checking what stopped a test kernel.
 //!
 //! QEMU's `isa-debug-exit` device stops QEMU when a value is written to its
 //! I/O port. The exit status of QEMU is then `(value << 1) | 1`. `cargo xtask
@@ -7,6 +7,9 @@
 //! Only test kernels use this module. It is behind the `qemu-exit` feature,
 //! so the Ferux kernel itself does not contain it, and never writes to port
 //! `0xF4`, which may belong to another device on real hardware.
+
+use core::fmt::{self, Write};
+use core::panic::PanicInfo;
 
 use crate::{cpu, port};
 
@@ -40,9 +43,97 @@ pub fn exit(outcome: Outcome) -> ! {
     cpu::halt_forever()
 }
 
+/// Whether a panic is the report of a page fault with this error code and
+/// this address in CR2.
+///
+/// If the error code says that the CPU was fetching an instruction, the
+/// instruction pointer must have the same address.
+pub fn is_page_fault(info: &PanicInfo<'_>, error_code: u64, address: u64) -> bool {
+    reports_page_fault(&info.message(), error_code, address)
+}
+
+fn reports_page_fault(report: &dyn fmt::Display, error_code: u64, address: u64) -> bool {
+    let mut actual = Start::new();
+    let mut expected = Start::new();
+    // `Start` never returns an error.
+    let _ = write!(actual, "{report}");
+    let _ = write!(
+        expected,
+        "CPU exception: page fault (vector 14), error code {error_code:#x}\n  \
+         CR2={address:#018x}\n  \
+         RIP="
+    );
+    // Bit 4: the CPU was fetching an instruction.
+    if error_code & (1 << 4) != 0 {
+        let _ = write!(expected, "{address:#018x} ");
+    }
+    actual.text().starts_with(expected.text())
+}
+
+/// Collects the start of a formatted text. The rest is dropped.
+struct Start {
+    bytes: [u8; 256],
+    len: usize,
+}
+
+impl Start {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 256],
+            len: 0,
+        }
+    }
+
+    fn text(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Write for Start {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let free = &mut self.bytes[self.len..];
+        let count = text.len().min(free.len());
+        free[..count].copy_from_slice(&text.as_bytes()[..count]);
+        self.len += count;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_fault_reports_are_recognized() {
+        let report = "CPU exception: page fault (vector 14), error code 0x11\n  \
+                      CR2=0xffffffff80012340\n  \
+                      RIP=0xffffffff80012340 CS=0x0000000000000008 RFLAGS=0x0000000000000086";
+        let address = 0xffff_ffff_8001_2340;
+        assert!(reports_page_fault(&report, 0x11, address));
+        assert!(!reports_page_fault(&report, 0x1, address));
+        assert!(!reports_page_fault(&report, 0x11, address + 1));
+
+        // The fetch was somewhere else.
+        let other = report.replace("RIP=0xffffffff8001", "RIP=0xffffffff8002");
+        assert!(!reports_page_fault(&other, 0x11, address));
+        // For other accesses, the instruction may be anywhere.
+        let write = other.replace("0x11", "0x3");
+        assert!(reports_page_fault(&write, 0x3, address));
+
+        assert!(!reports_page_fault(&"", 0x11, address));
+        let opcode = "CPU exception: invalid opcode (vector 6)\n  RIP=0xffffffff80012340";
+        assert!(!reports_page_fault(&opcode, 0x11, address));
+    }
+
+    #[test]
+    fn long_reports_are_cut() {
+        let mut start = Start::new();
+        for _ in 0..100 {
+            start.write_str("0123456789").unwrap();
+        }
+        assert_eq!(start.text().len(), 256);
+        assert!(start.text().ends_with(b"012345"));
+    }
 
     #[test]
     fn exit_statuses_follow_the_device() {

@@ -350,8 +350,9 @@ pub fn kernel_image() -> Range<u64> {
 pub(crate) fn image_headers() -> Result<&'static [u8], ImageError> {
     let start = (&raw const __executable_start).cast::<u8>();
     // SAFETY: The linker puts the ELF header at `__executable_start`, at the
-    // start of the first segment. Limine maps every segment readable. The
-    // header belongs to no Rust variable, and nothing writes to it.
+    // start of the first segment. Limine maps every segment readable, and
+    // Ferux's own page tables do too. The header belongs to no Rust variable,
+    // and nothing writes to it.
     let elf_header = unsafe { slice::from_raw_parts(start, image::ELF_HEADER_SIZE) };
     let len = image::headers_len(elf_header)?;
     // SAFETY: As above. `headers_len` returns where the program headers end,
@@ -474,11 +475,14 @@ fn copy_from_bootloader() {
 }
 
 /// Returns the offset of the higher-half direct map (HHDM), if Limine
-/// provided it. Limine maps physical memory at this virtual offset: physical
-/// address `p` is at virtual address `offset + p`. With base revision 6 this
-/// covers usable memory, bootloader-reclaimable memory such as the page
-/// tables, the kernel, the framebuffer, ACPI memory and reserved memory that
-/// the memory map marks as mapped. It does not cover device registers.
+/// provided it: physical address `p` is at virtual address `offset + p`.
+///
+/// In Limine's page tables, with base revision 6, the direct map covers
+/// usable memory, bootloader-reclaimable memory, the kernel, the framebuffer,
+/// ACPI memory and reserved memory that the memory map marks as mapped. In
+/// Ferux's own tables (see `paging::init`), the offset is the same, but ACPI
+/// memory and reserved memory are left out, and so are guard pages. Neither
+/// covers device registers.
 pub fn hhdm_offset() -> Option<u64> {
     BOOT_INFO.get()?.hhdm_offset
 }
@@ -604,11 +608,12 @@ pub fn take_framebuffer() -> Option<Framebuffer> {
     }
     // SAFETY: Limine maps the framebuffer at `address`, readable and
     // writable, for `pitch * height` bytes. That is `format.buffer_len()`,
-    // which `Format::new` checked is at most `isize::MAX`. The memory is of
-    // the framebuffer kind, which Ferux never uses for anything else, and
-    // every byte value is a valid `u8`. `FRAMEBUFFER_TAKEN` makes sure that
-    // this is the only reference to the memory, so it can be mutable and
-    // live for the rest of the run.
+    // which `Format::new` checked is at most `isize::MAX`. Ferux's own page
+    // tables map the same bytes at the same address, which `paging::init`
+    // checks. The memory is of the framebuffer kind, which Ferux never uses
+    // for anything else, and every byte value is a valid `u8`.
+    // `FRAMEBUFFER_TAKEN` makes sure that this is the only reference to the
+    // memory, so it can be mutable and live for the rest of the run.
     let buffer = unsafe { slice::from_raw_parts_mut(address.as_ptr(), format.buffer_len()) };
     Some(Framebuffer {
         buffer,

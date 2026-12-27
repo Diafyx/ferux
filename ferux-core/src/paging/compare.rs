@@ -1,9 +1,9 @@
 //! Comparing the new tables with the ones that the CPU uses.
 //!
-//! If the CPU used wrong tables, the machine would reset without a message.
-//! The tables are checked against the plan before, but the plan itself can be
-//! wrong: a segment that ends one page early, code that is not executable,
-//! memory that nobody thought of.
+//! This is the last check before the CPU gets the new tables. A mistake there
+//! resets the machine without a message. The tables are checked against the
+//! plan before, but the plan itself can be wrong: a segment that ends one page
+//! early, code that is not executable, memory that nobody thought of.
 //!
 //! So this check does not use the plan. It asks what the kernel can do now, on
 //! the tables that Limine built, and what the code that runs now needs. Do not

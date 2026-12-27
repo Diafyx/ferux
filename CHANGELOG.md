@@ -6,6 +6,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+Memory management. Ferux hands out physical memory, runs on its own page tables, and has a kernel heap.
+
+### Added
+
+- A physical frame allocator. Each allocated frame has one owner and starts filled with zeros. When memory runs out, the caller gets an error. The boot log shows how much memory is free.
+- Ferux's own page tables, in place of the bootloader's. They map only memory that Ferux uses. No page is both writable and executable, and the kernel's code and constants are read-only. Ferux checks the new tables before it switches to them, and stops with a panic report if a check fails or if the CPU does not have the memory protection that Ferux needs.
+- Kernel memory: pages in a row for the kernel, even if their frames are not, with an optional unmapped guard page on each side. Freed pages are unmapped before their memory is used again.
+- A kernel heap, so kernel code can use `Box`, `Vec` and `String`. If memory runs out, code can handle the error, or the kernel stops with a panic report. The heap reports how much memory it uses. The handlers of device interrupts must not use it, and an attempt causes a panic.
+- Reuse of the memory that the bootloader used. The boot log shows how much it is.
+- `paging::lookup` returns how an address is mapped: its physical address, access and caching type.
+- `cargo xtask test --release` runs the tests in QEMU with release builds. CI runs them on Linux too.
+- CI runs the unit tests under Miri, which finds undefined behavior, and checks the code documentation.
+- `cargo xtask check-image` boots the release image from a USB drive too, not only from a CD. CI builds the image twice and checks that both files are the same.
+- Test kernels for all of the memory features, for machine checks and for non-maskable interrupts, and a boot test on a CPU with every feature that QEMU has.
+- The documentation chapter Kernel heap. The chapter Memory mappings is now the chapter Memory, and also describes the frame allocator, the page tables and kernel memory.
+
+### Changed
+
+- The kernel copies what the bootloader reported before it uses it. There is room for 1024 memory regions. A longer memory map stops the boot with a panic report.
+- `paging::map_device_page` works only after the switch to Ferux's own page tables, and puts a guard page on each side of the device registers. It also refuses a page of the kernel image or of the framebuffer if the memory map does not list them.
+- The kernel no longer builds with SSE turned on, because the exception and interrupt handlers do not save the SSE registers.
+- The tests in QEMU check the order of the expected lines.
+- The sign-off check covers merge commits too. It skips commits by Dependabot only in a pull request that Dependabot opened.
+- Every commit on `main` gets a full CI run, also when another one follows quickly. The release workflow stops if CI has not passed on `main` for the commit of the tag.
+
+### Fixed
+
+- Only `ferux-core` can make requests to the bootloader. Before, a `static` with the right numbers in any crate was a request too, without any `unsafe` code, and the bootloader wrote into it. The `cargo xtask` commands that build the kernel now fail if the kernel file has such a request.
+- A machine check ends in a panic report. Before, the machine stopped or reset without one. This has been tested only in QEMU. On real hardware, it also depends on the firmware.
+- A panic report no longer has undefined behavior when the panic stops code that uses the serial port or the console, or when its message refers to a locked value.
+- The kernel sends the last pixels of a panic report to the screen before the CPU halts. Without this, the end of the report could be missing on real hardware. The fix has not been tested there.
+- A guard page has memory of its own. Before, it could share its memory with a constant, which was then unmapped too. The guard page below the kernel stack was not affected.
+- Interrupts stay off in handlers and while a lock is held. `cpu::enable_interrupts` returns an error inside a handler, and `cpu::wait_for` no longer turns interrupts on while it holds a lock for its caller. A handler that returns without releasing its lock causes a panic, instead of a wait without end later.
+- If the local APIC is in x2APIC mode, which Ferux does not support, the boot stops with a panic report that says so. Before, the kernel did not check the mode.
+- If the timer gives no interrupts, the kernel logs a warning and finishes the boot without a keyboard. Before, nothing noticed this, and the time limits of the keyboard setup did not work.
+- The keyboard works also if its controller does not pass its own tests. Some controllers fail them although the keyboard works. This has not been tested on real hardware.
+- A key no longer stays held after bytes from the keyboard were dropped in the middle of a scan code.
+- The self-test of the serial port waits until the test byte comes back. Before, it could report a real serial port as missing. Every wait for the port has a limit, so a broken serial port can delay the boot, but not stop it. This has not been tested on a real serial port.
+- QEMU no longer changes the folder that `cargo xtask` boots the kernel from. Before, it could damage the files in it, and for some sizes of the kernel file the boot failed.
+- A test in QEMU also fails if the machine resets shortly after the last expected line.
+- The tests that boot the Ferux kernel itself use the kernel from the boot directory, and not a build with test features.
+- The GDB command that `cargo xtask run --gdb` prints loads the kernel's symbols at the right address.
+- `FERUX_OVMF` and `FERUX_QEMU` accept relative paths.
+- The setup instructions name the linker and `curl`, which the build needs, and say how to add QEMU to the `PATH` on Windows.
+
 ## [0.2.0] - 2026-12-15
 
 CPU setup and interrupts. Ferux catches and reports CPU exceptions, detects kernel stack overflows, and has its first two interrupt-driven devices: a timer and a PS/2 keyboard.
@@ -46,6 +93,7 @@ The first release. Ferux boots on x86-64 in QEMU with UEFI firmware, writes its 
 - The technical documentation as an mdBook: architecture, building and running, boot and serial output, the framebuffer console, panic reports, testing and releases.
 - The project files: license, notice, contributing guide, code of conduct, security policy, issue forms and the pull request template.
 
-[Unreleased]: https://github.com/Diafyx/ferux/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Diafyx/ferux/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Diafyx/ferux/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Diafyx/ferux/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Diafyx/ferux/releases/tag/v0.1.0

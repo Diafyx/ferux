@@ -102,7 +102,7 @@ The kernel writes its log to the serial port and to the [screen](console.md). Ea
 All levels are written for now. A boot in QEMU looks like this, with the memory map shortened:
 
 ```text
-[INFO ] Ferux 0.2.0 booting
+[INFO ] Ferux 0.3.0 booting
 [INFO ] Limine base revision 6
 [INFO ] GDT and TSS loaded
 [INFO ] IDT loaded

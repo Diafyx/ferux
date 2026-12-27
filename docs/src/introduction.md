@@ -3,7 +3,7 @@
 Ferux is a general-purpose operating system written in Rust, engineered for safety and correctness. This book is its technical documentation. It explains how Ferux is designed, how its parts work, and why.
 
 > [!NOTE]
-> Ferux is pre-alpha. It boots on x86-64 in QEMU, writes a log to the serial port and the screen, starts a timer, and logs the keys typed on a PS/2 keyboard. This book describes only what exists today.
+> Ferux is pre-alpha. It boots on x86-64 in QEMU, runs on its own page tables, has a kernel heap, writes a log to the serial port and the screen, starts a timer, and logs the keys typed on a PS/2 keyboard. This book describes only what exists today.
 
 ## Chapters
 

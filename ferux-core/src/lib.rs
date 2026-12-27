@@ -23,8 +23,8 @@ pub mod frames;
 mod heap;
 pub mod keyboard;
 pub mod panic;
-// The page table edits need the kernel image, which only exists in kernel
-// builds. Host builds only compile it for its unit tests and doc tests.
+// The page tables map the kernel image, which only exists in kernel builds.
+// Host builds only compile this module for its unit tests and doc tests.
 #[cfg_attr(
     not(any(target_os = "none", test)),
     allow(dead_code, reason = "only kernel builds edit page tables")

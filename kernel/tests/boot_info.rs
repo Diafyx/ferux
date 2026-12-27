@@ -46,6 +46,10 @@ fn main() -> ! {
             direct_map >= 0xffff_8000_0000_0000 && direct_map.is_multiple_of(4096),
         ),
         (
+            "the kernel image is where Limine reports it",
+            boot::executable_address().is_some_and(|loaded| loaded.virtual_base == image.start),
+        ),
+        (
             "the memory map has usable and reclaimable memory",
             has(MemoryKind::Usable) && has(MemoryKind::BootloaderReclaimable),
         ),

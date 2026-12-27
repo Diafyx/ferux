@@ -1,13 +1,14 @@
-//! Reading page tables: where an address leads.
+//! Reading page tables: where an address leads, and which pages are mapped.
 //!
 //! The code works on every set of tables that implements [`Tables`]: the ones
-//! that the CPU uses, and the ones in unit tests.
+//! that the CPU uses, new ones that it does not use yet, and the ones in unit
+//! tests.
 
-use super::Error;
 use super::entry::{
     ADDRESS, LARGE, MappedPage, NO_EXECUTE, PAT_HIGH_SHIFT, PAT_HIGH_SHIFT_LARGE, PAT_LOW_SHIFT,
     PRESENT, USER, WRITABLE,
 };
+use super::{ENTRIES, Error};
 
 /// Reads page table entries, by the physical address of their table.
 pub(super) trait Tables {
@@ -105,6 +106,41 @@ pub(super) fn find(tables: &impl Tables, root: u64, address: u64) -> Option<Mapp
     }
 }
 
+/// Calls `f` with every page that is mapped, from the lowest address up.
+///
+/// `root` must be the top-level table of the hierarchy that `tables` reads.
+pub(super) fn visit(tables: &impl Tables, root: u64, f: &mut impl FnMut(MappedPage)) {
+    visit_table(tables, root, 4, 0, Rights::ALL, f);
+}
+
+/// Calls `f` with every page that is mapped through the table at `table`. The
+/// table is at `level` and covers the addresses from `start` on. `rights` are
+/// the rights of the entries that lead to it.
+fn visit_table(
+    tables: &impl Tables,
+    table: u64,
+    level: u32,
+    start: u64,
+    rights: Rights,
+    f: &mut impl FnMut(MappedPage),
+) {
+    for index in 0..ENTRIES {
+        // SAFETY: The caller passes the top-level table, or the address in a
+        // present entry that maps no page, which is the table one level down.
+        let entry = unsafe { tables.read(table, index) };
+        if entry & PRESENT == 0 || has_reserved_bits(entry, level) {
+            continue;
+        }
+        let address = canonical(start | (index as u64) << shift(level));
+        let rights = rights.and(entry);
+        if maps_page(entry, level) {
+            f(mapped_page(entry, level, address, rights));
+        } else {
+            visit_table(tables, entry & ADDRESS, level - 1, address, rights, f);
+        }
+    }
+}
+
 /// Whether a present entry at `level` maps a page, instead of pointing to a
 /// table.
 const fn maps_page(entry: u64, level: u32) -> bool {
@@ -177,8 +213,8 @@ impl Rights {
 
 #[cfg(test)]
 mod tests {
+    use super::super::PAGE_SIZE;
     use super::super::fixtures::{FakeTables, KERNEL, LEVEL_1, LEVEL_2, LEVEL_3, ROOT, hierarchy};
-    use super::super::{ENTRIES, PAGE_SIZE};
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -273,6 +309,9 @@ mod tests {
             let mut fake = hierarchy();
             table(&mut fake, address)[table_index(KERNEL, level)] = entry;
             assert_eq!(find(&fake, ROOT, KERNEL), None, "{level} {entry:#x}");
+            let mut pages = 0;
+            visit(&fake, ROOT, &mut |_| pages += 1);
+            assert_eq!(pages, 0, "{level} {entry:#x}");
         }
         // Bit 29 is a normal address bit in a 2 MiB page.
         let mut fake = hierarchy();
@@ -307,6 +346,30 @@ mod tests {
                 table(fake, address)[index] &= !(1 << 2);
             });
             assert_eq!(not_user, (true, true, false), "level {level}");
+        }
+    }
+
+    #[test]
+    fn visit_returns_every_page_once_in_order() {
+        let mut fake = hierarchy();
+        table(&mut fake, LEVEL_1)[511] = 0x5000 | PRESENT;
+        table(&mut fake, LEVEL_2)[1] = 0x20_0000 | LARGE | PRESENT;
+        table(&mut fake, LEVEL_3)[511] = 0x4000_0000 | LARGE | PRESENT;
+        // An address in the lower half, and an entry that is not present.
+        table(&mut fake, ROOT)[0] = LEVEL_3 | PRESENT;
+        table(&mut fake, LEVEL_1)[5] = 0x7000 | WRITABLE;
+
+        let mut pages = Vec::new();
+        visit(&fake, ROOT, &mut |page| pages.push(page));
+        let low = KERNEL & 0x7f_ffff_ffff;
+        let expected: Vec<u64> = [low, KERNEL]
+            .iter()
+            .flat_map(|start| [0, 0x1f_f000, 0x20_0000, GIB].map(|offset| start + offset))
+            .collect();
+        let addresses: Vec<u64> = pages.iter().map(|page| page.address).collect();
+        assert_eq!(addresses, expected);
+        for page in pages {
+            assert_eq!(find(&fake, ROOT, page.address), Some(page));
         }
     }
 }

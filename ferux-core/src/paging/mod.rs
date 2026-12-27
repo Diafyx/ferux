@@ -10,6 +10,13 @@
 //! Ferux runs on the page tables that Limine built. [`lookup`] says where an
 //! address leads in them.
 //!
+//! [`check_new_tables`] builds Ferux's own tables and checks them. The CPU does
+//! not use them yet. They map the kernel image, the memory that Ferux uses, and
+//! the framebuffer, and nothing else. No page is both writable and executable.
+//! If the CPU used tables with a mistake in them, the machine could reset
+//! without a message. So `build` checks the finished tables against the plan
+//! they were built from.
+//!
 //! Two small edits of the active tables are possible:
 //!
 //! - [`map_device_page`] maps one page of device registers, uncached, in the
@@ -24,24 +31,40 @@
 //! Ferux reaches the tables through the higher-half direct map (HHDM), which
 //! maps physical memory at a fixed offset.
 
+mod build;
 mod entry;
 #[cfg(test)]
 mod fixtures;
+pub(crate) mod image;
+mod space;
 mod walk;
 
 use core::cell::UnsafeCell;
+use core::fmt;
+use core::ops::Range;
 #[cfg(target_os = "none")]
 use core::ptr;
 
 use crate::boot::{MemoryKind, MemoryRegion};
 #[cfg(target_os = "none")]
-use crate::{boot, cpu, sync::SpinLock};
-use entry::{NO_EXECUTE, PRESENT, WRITABLE, table_entry};
+use crate::frames::{self, Frames};
+#[cfg(target_os = "none")]
+use crate::{boot, cpu, stack, sync::SpinLock};
+#[cfg(target_os = "none")]
+use build::{BuildError, build};
+#[cfg(target_os = "none")]
+use entry::{Access, Size, leaf};
+use entry::{Cache, PRESENT, table_entry};
+#[cfg(target_os = "none")]
+use image::Image;
+#[cfg(target_os = "none")]
+use space::AddressSpace;
 use walk::{EditTables, table_index, walk};
 #[cfg(target_os = "none")]
 use walk::{Tables, find};
 
 pub use entry::MappedPage;
+pub use image::ImageError;
 
 /// The size of a page.
 pub const PAGE_SIZE: u64 = 4096;
@@ -52,14 +75,12 @@ const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 /// The number of entries in a page table.
 const ENTRIES: usize = 512;
 
-/// Entry bit: write-through caching. With [`CACHE_DISABLE`], it selects PAT
-/// entry 3 for a 4 KiB page.
-const WRITE_THROUGH: u64 = 1 << 3;
-/// Entry bit: caching disabled.
-const CACHE_DISABLE: u64 = 1 << 4;
-
-/// The memory type value for uncached (UC) in the PAT.
-const PAT_UNCACHED: u64 = 0x00;
+/// How many tables [`check_new_tables`] makes room for at first. It
+/// takes twice as many until they are enough. The number is so small on
+/// purpose: every boot tries more than once, so the code for it is not used
+/// for the first time on a machine with much memory.
+#[cfg(target_os = "none")]
+const FIRST_TABLE_COUNT: usize = 8;
 
 /// Why a page table edit or a lookup was refused. Nothing was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +97,8 @@ pub enum Error {
     AddressTooHigh,
     /// The memory map lists the page as memory, not as device registers.
     NotDeviceMemory,
+    /// No-execute protection is off, so the mapping would be executable.
+    NoExecuteOff,
     /// PAT entry 3 does not mean uncached, so the mapping would be cached.
     PatNotUncached,
     /// Something is already mapped in the 2 MiB slot after the kernel image.
@@ -90,26 +113,256 @@ pub enum Error {
     OutsideKernelImage,
 }
 
+/// Why Ferux's own page tables could not be built, or are wrong. The active
+/// ones did not change, and no memory is lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitError {
+    /// The CPU has no no-execute protection.
+    NoExecuteUnsupported,
+    /// No-execute protection is off (EFER.NXE).
+    NoExecuteOff,
+    /// The kernel may write to read-only pages (CR0.WP is off).
+    WriteProtectOff,
+    /// 5-level paging is on. Ferux only supports 4-level paging.
+    FiveLevelPaging,
+    /// Global pages or process-context identifiers are on in this value of
+    /// CR4, so the CPU could keep old translations.
+    UnexpectedCr4(Hex),
+    /// The CPU has no page attribute table (PAT), so there is no caching type
+    /// for the framebuffer.
+    NoPat,
+    /// This value of the PAT does not have the types that Limine sets.
+    UnexpectedPat(Hex),
+    /// Limine did not report the offset of its higher-half direct map.
+    NoDirectMap,
+    /// There is no memory map. [`boot::memory_map`] says why.
+    NoMemoryMap,
+    /// Limine did not report where the kernel image is.
+    NoExecutableAddress,
+    /// Limine reports that the kernel image is at this virtual address, but it
+    /// runs at another one.
+    ImageMoved(Hex),
+    /// The ELF headers of the kernel image cannot be used.
+    BadImage(ImageError),
+    /// Pages of the kernel image are not mapped now, but they are not the
+    /// guard pages that Ferux unmapped.
+    ImageNotMapped {
+        /// How many pages are not mapped.
+        pages: usize,
+        /// How many guard pages Ferux unmapped.
+        guard_pages: usize,
+        /// The address of the first page that is not mapped, or 0.
+        first: Hex,
+    },
+    /// The framebuffer at this virtual address is not in the direct map.
+    UnexpectedFramebuffer(Hex),
+    /// The memory at this physical address does not start and end at a page.
+    UnalignedMemory(Hex),
+    /// The memory at this physical address is beyond what the CPU can address.
+    AddressTooHigh(Hex),
+    /// The direct map is not in its part of the address space, or too long
+    /// for it.
+    DirectMapOutOfRange,
+    /// Two ranges to map share the page at this virtual address.
+    MappedTwice(Hex),
+    /// There are not enough free frames in a row for the tables.
+    OutOfFrames,
+    /// The new tables are wrong at this virtual address.
+    CheckFailed(Hex),
+    /// The new tables map this many bytes that nothing asked for.
+    UnexpectedPages(Hex),
+}
+
+/// A number that an error message shows in hexadecimal, such as an address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Hex(pub u64);
+
+impl fmt::Debug for Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}", self.0)
+    }
+}
+
 /// Returns `value` rounded up to a multiple of `align`, a power of two.
 const fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
 }
 
-/// The page table entry for one page of device registers at `physical`:
-/// present, writable and uncached. With `no_execute`, instructions may not
-/// run from it.
-const fn device_entry(physical: u64, no_execute: bool) -> u64 {
-    let entry = physical | PRESENT | WRITABLE | WRITE_THROUGH | CACHE_DISABLE;
-    if no_execute {
-        entry | NO_EXECUTE
-    } else {
-        entry
+/// The registers that decide what page table entries mean.
+struct CpuState {
+    cr0: u64,
+    cr4: u64,
+    /// The extended feature enable register.
+    efer: u64,
+    /// Whether the CPU has no-execute protection.
+    has_no_execute: bool,
+    /// The page attribute table, if the CPU has one.
+    pat: Option<u64>,
+}
+
+impl CpuState {
+    /// CR0.WP: read-only pages are read-only for the kernel too.
+    const WRITE_PROTECT: u64 = 1 << 16;
+    /// CR4.PGE: global pages stay in the TLB when CR3 changes.
+    const GLOBAL_PAGES: u64 = 1 << 7;
+    /// CR4.LA57: 5-level paging.
+    const FIVE_LEVELS: u64 = 1 << 12;
+    /// CR4.PCIDE: process-context identifiers. With them, translations can
+    /// stay in the TLB when CR3 changes.
+    const CONTEXT_IDS: u64 = 1 << 17;
+    /// EFER.NXE: the no-execute bit in entries works. Without it, the bit is
+    /// reserved, and every access through such an entry faults.
+    const NO_EXECUTE_ENABLE: u64 = 1 << 11;
+
+    /// Reads the registers.
+    #[cfg(target_os = "none")]
+    fn read() -> Self {
+        Self {
+            cr0: cpu::cr0(),
+            cr4: cpu::cr4(),
+            efer: cpu::efer(),
+            has_no_execute: cpu::has_no_execute(),
+            pat: cpu::page_attribute_table(),
+        }
+    }
+
+    /// Checks that the CPU will read the new tables as they are meant. The
+    /// Limine protocol guarantees every value on a CPU that has no-execute
+    /// protection and a PAT, so Ferux changes none of them.
+    fn check(&self) -> Result<(), InitError> {
+        if !self.has_no_execute {
+            return Err(InitError::NoExecuteUnsupported);
+        }
+        if self.efer & Self::NO_EXECUTE_ENABLE == 0 {
+            return Err(InitError::NoExecuteOff);
+        }
+        if self.cr0 & Self::WRITE_PROTECT == 0 {
+            return Err(InitError::WriteProtectOff);
+        }
+        if self.cr4 & Self::FIVE_LEVELS != 0 {
+            return Err(InitError::FiveLevelPaging);
+        }
+        if self.cr4 & (Self::GLOBAL_PAGES | Self::CONTEXT_IDS) != 0 {
+            return Err(InitError::UnexpectedCr4(Hex(self.cr4)));
+        }
+        let pat = self.pat.ok_or(InitError::NoPat)?;
+        if !Cache::ALL.iter().all(|cache| cache.is_set_in(pat)) {
+            return Err(InitError::UnexpectedPat(Hex(pat)));
+        }
+        Ok(())
     }
 }
 
-/// Whether PAT entry 3, which [`device_entry`] selects, means uncached.
-const fn pat_entry_3_is_uncached(pat: u64) -> bool {
-    (pat >> 24) & 0x7 == PAT_UNCACHED
+/// Checks that the image pages in `absent`, which the active tables do not
+/// map, are the guard pages that Ferux unmapped.
+///
+/// The new tables leave out the same pages. If a mistake made mapped pages
+/// look like absent ones, the kernel would be missing in the new tables.
+fn check_absent_pages(
+    absent: impl Iterator<Item = u64>,
+    guard_pages: usize,
+) -> Result<(), InitError> {
+    let mut absent = absent.peekable();
+    let first = Hex(absent.peek().copied().unwrap_or(0));
+    let pages = absent.count();
+    if pages != guard_pages {
+        return Err(InitError::ImageNotMapped {
+            pages,
+            guard_pages,
+            first,
+        });
+    }
+    Ok(())
+}
+
+/// Returns the physical pages that hold `addresses`, a range in the direct map
+/// at `direct_map`, or `None` if it is below the direct map.
+fn physical_pages(addresses: &Range<u64>, direct_map: u64) -> Option<Range<u64>> {
+    let start = addresses.start.checked_sub(direct_map)?;
+    let end = addresses.end.checked_sub(direct_map)?;
+    Some(start - start % PAGE_SIZE..end.checked_next_multiple_of(PAGE_SIZE)?)
+}
+
+/// What [`check_new_tables`] built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// The number of page tables, each one frame.
+    pub tables: usize,
+}
+
+/// Builds Ferux's own page tables and checks them. The CPU does not use them
+/// yet, and their frames are given back at the end.
+///
+/// Call it at boot, after [`frames::init`]. On an error, nothing changed.
+#[cfg(target_os = "none")]
+pub fn check_new_tables() -> Result<Summary, InitError> {
+    // Held until the end, so no edit changes the active tables meanwhile.
+    let edits = EDITS.lock();
+    CpuState::read().check()?;
+
+    let direct_map = boot::hhdm_offset().ok_or(InitError::NoDirectMap)?;
+    let regions = boot::memory_map().map_err(|_| InitError::NoMemoryMap)?;
+    let loaded = boot::executable_address().ok_or(InitError::NoExecutableAddress)?;
+    let image_addresses = boot::kernel_image();
+    if loaded.virtual_base != image_addresses.start {
+        return Err(InitError::ImageMoved(Hex(loaded.virtual_base)));
+    }
+    let headers = boot::image_headers().map_err(InitError::BadImage)?;
+    let image = Image::parse(headers, image_addresses.clone()).map_err(InitError::BadImage)?;
+    let framebuffer = boot::framebuffer_range();
+    let framebuffer_pages = match &framebuffer {
+        Some(addresses) => Some(
+            physical_pages(addresses, direct_map)
+                .ok_or(InitError::UnexpectedFramebuffer(Hex(addresses.start)))?,
+        ),
+        None => None,
+    };
+
+    let tables = DirectMapTables { direct_map };
+    let old_root = cpu::page_table_root();
+    let is_absent = |address: u64| find(&tables, old_root, address).is_none();
+    let absent = image.pages().map(|(address, _)| address);
+    check_absent_pages(absent.filter(|&page| is_absent(page)), edits.guard_pages)?;
+
+    let stack_guard = stack::guard_page().start;
+    let left_out = |address: u64| address == stack_guard || is_absent(address);
+    let space = AddressSpace {
+        regions,
+        direct_map,
+        image: &image,
+        image_start: image_addresses.start,
+        image_physical: loaded.physical_base,
+        framebuffer: framebuffer_pages,
+        left_out: &left_out,
+    };
+    space.validate(cpu::physical_address_bits())?;
+    let frames = build_in_frames(&space)?;
+    Ok(Summary {
+        tables: frames.count(),
+    })
+}
+
+/// Builds the tables for `space` in frames, and returns the frames. The first
+/// one is the top-level table.
+#[cfg(target_os = "none")]
+fn build_in_frames(
+    space: &AddressSpace<'_, impl Iterator<Item = MemoryRegion> + Clone>,
+) -> Result<Frames<'static>, InitError> {
+    let mut count = FIRST_TABLE_COUNT;
+    loop {
+        let mut frames =
+            frames::allocate_contiguous(count, 1).map_err(|_| InitError::OutOfFrames)?;
+        let start = frames.physical_address();
+        match build(space, frames.tables_mut(), start) {
+            Ok(used) => {
+                frames.truncate(used);
+                return Ok(frames);
+            }
+            // The frames are given back before the next try.
+            Err(BuildError::OutOfTables) => count *= 2,
+            Err(BuildError::Failed(error)) => return Err(error),
+        }
+    }
 }
 
 /// Returns the page that `address` is in, or `None` if it is not mapped. The
@@ -265,9 +518,22 @@ struct Slot {
     used: usize,
 }
 
-/// Held during every edit, so only one edit runs at a time.
+/// What has changed in the active page tables since the start.
 #[cfg(target_os = "none")]
-static EDITS: SpinLock<Option<Slot>> = SpinLock::new(None);
+struct Edits {
+    /// `None` until the first device page is mapped.
+    slot: Option<Slot>,
+    /// How many guard pages were unmapped.
+    guard_pages: usize,
+}
+
+/// Held during every edit and during [`check_new_tables`], so only one of them
+/// runs at a time.
+#[cfg(target_os = "none")]
+static EDITS: SpinLock<Edits> = SpinLock::new(Edits {
+    slot: None,
+    guard_pages: 0,
+});
 
 /// A mapped page of device registers. The mapping stays for the rest of the
 /// run.
@@ -344,7 +610,7 @@ impl DevicePage {
 /// - the memory map lists the page as anything but reserved, because then it
 ///   may be memory that Rust code uses, or that the direct map already maps
 ///   with a different caching type;
-/// - PAT entry 3 does not mean uncached;
+/// - no-execute protection is off, or PAT entry 3 does not mean uncached;
 /// - 5-level paging is on, or there is no direct map or memory map;
 /// - the slot is in use by another mapping, or full.
 #[cfg(target_os = "none")]
@@ -357,14 +623,17 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
     }
     let regions = boot::memory_map().map_err(|_| Error::NoMemoryMap)?;
     check_device_page(regions, physical)?;
+    if !cpu::no_execute_enabled() {
+        return Err(Error::NoExecuteOff);
+    }
     // Without a PAT, the two cache bits mean uncached by themselves.
-    if cpu::page_attribute_table().is_some_and(|pat| !pat_entry_3_is_uncached(pat)) {
+    if cpu::page_attribute_table().is_some_and(|pat| !Cache::Uncached.is_set_in(pat)) {
         return Err(Error::PatNotUncached);
     }
     let (mut tables, root) = DirectMapTables::active()?;
 
-    let mut slot = EDITS.lock();
-    if slot.is_none() {
+    let mut edits = EDITS.lock();
+    if edits.slot.is_none() {
         let start = align_up(boot::kernel_image().end, LARGE_PAGE_SIZE);
         let table = DEVICE_TABLE.0.get() as u64;
         let table = find(&tables, root, table)
@@ -375,13 +644,13 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
         // right after and the table is never installed again. `active`
         // returned `root` as the top-level table of `tables`.
         unsafe { install_table(&mut tables, root, start, table)? };
-        *slot = Some(Slot {
+        edits.slot = Some(Slot {
             start,
             table,
             used: 0,
         });
     }
-    let Some(slot) = slot.as_mut() else {
+    let Some(slot) = edits.slot.as_mut() else {
         unreachable!("the slot was set up above");
     };
     if slot.used == ENTRIES {
@@ -394,7 +663,7 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
     if unsafe { tables.read(slot.table, index) } != 0 {
         return Err(Error::SlotInUse);
     }
-    let entry = device_entry(physical, cpu::no_execute_enabled());
+    let entry = leaf(physical, Access::Writable, Cache::Uncached, Size::Small);
     // SAFETY: As above. The entry was empty. The new entry maps a page that
     // the memory map lists as reserved or not at all, so it cannot point at
     // memory that Rust code uses. The direct map leaves such pages out, so
@@ -470,7 +739,7 @@ pub fn unmap_guard_page(page: &'static GuardPage) -> Result<(), Error> {
         return Err(Error::OutsideKernelImage);
     }
     let (mut tables, root) = DirectMapTables::active()?;
-    let _edits = EDITS.lock();
+    let mut edits = EDITS.lock();
     // SAFETY: The contents of a `GuardPage` are private, and no code reads
     // or writes them. The page holds nothing else: a `GuardPage` is
     // page-aligned and one page large, and its `UnsafeCell` keeps the
@@ -478,32 +747,101 @@ pub fn unmap_guard_page(page: &'static GuardPage) -> Result<(), Error> {
     // returned `root` as the top-level table of `tables`.
     unsafe { unmap(&mut tables, root, address)? };
     cpu::flush_page(address);
+    edits.guard_pages += 1;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::entry::LARGE;
+    use super::entry::{LARGE, WRITABLE};
     use super::fixtures::{
         FakeTables, KERNEL, LEVEL_1, LEVEL_2, LEVEL_3, ROOT, SLOT, hierarchy, region,
     };
     use super::*;
 
-    #[test]
-    fn device_entries_are_uncached_and_not_executable() {
-        assert_eq!(device_entry(0xfee0_0000, true), 0x8000_0000_fee0_001b);
-        assert_eq!(device_entry(0xfee0_0000, false), 0xfee0_001b);
-        assert_eq!(table_entry(0x4000), 0x4003);
+    /// The registers of QEMU's default CPU when Limine starts the kernel.
+    fn qemu_cpu() -> CpuState {
+        CpuState {
+            cr0: 0x8001_0011,
+            cr4: 0x20,
+            efer: 0xd00,
+            has_no_execute: true,
+            pat: Some(0x0000_0105_0007_0406),
+        }
     }
 
     #[test]
-    fn pat_entry_3_must_be_uncached() {
-        // Limine's layout: WB, WT, UC-, UC, WP, WC.
-        assert!(pat_entry_3_is_uncached(0x0000_0105_0007_0406));
-        // The power-on layout: WB, WT, UC-, UC, repeated.
-        assert!(pat_entry_3_is_uncached(0x0007_0406_0007_0406));
-        // Entry 3 set to write-back.
-        assert!(!pat_entry_3_is_uncached(0x0000_0105_0607_0406));
+    fn the_cpu_state_that_limine_sets_up_is_accepted() {
+        assert_eq!(qemu_cpu().check(), Ok(()));
+    }
+
+    #[test]
+    fn every_unexpected_cpu_state_is_refused() {
+        type Change = fn(&mut CpuState);
+        let changes: [(Change, InitError); 9] = [
+            (
+                |cpu| cpu.has_no_execute = false,
+                InitError::NoExecuteUnsupported,
+            ),
+            (|cpu| cpu.efer = 0x500, InitError::NoExecuteOff),
+            (|cpu| cpu.cr0 = 0x8000_0011, InitError::WriteProtectOff),
+            (|cpu| cpu.cr4 = 0x1020, InitError::FiveLevelPaging),
+            (|cpu| cpu.cr4 = 0xa0, InitError::UnexpectedCr4(Hex(0xa0))),
+            (
+                |cpu| cpu.cr4 = 0x2_0020,
+                InitError::UnexpectedCr4(Hex(0x2_0020)),
+            ),
+            (|cpu| cpu.pat = None, InitError::NoPat),
+            // The power-on layout, without write-combining in entry 5.
+            (
+                |cpu| cpu.pat = Some(0x0007_0406_0007_0406),
+                InitError::UnexpectedPat(Hex(0x0007_0406_0007_0406)),
+            ),
+            (|cpu| cpu.pat = Some(0), InitError::UnexpectedPat(Hex(0))),
+        ];
+        for (change, error) in changes {
+            let mut cpu = qemu_cpu();
+            change(&mut cpu);
+            assert_eq!(cpu.check(), Err(error));
+        }
+    }
+
+    #[test]
+    fn errors_show_addresses_in_hexadecimal() {
+        let error = InitError::CheckFailed(Hex(0xffff_ffff_8000_1000));
+        assert_eq!(format!("{error:?}"), "CheckFailed(0xffffffff80001000)");
+    }
+
+    #[test]
+    fn absent_image_pages_must_be_guard_pages() {
+        let check =
+            |pages: &[u64], guard_pages| check_absent_pages(pages.iter().copied(), guard_pages);
+        assert_eq!(check(&[], 0), Ok(()));
+        assert_eq!(check(&[0x5000], 1), Ok(()));
+        assert_eq!(check(&[0x5000, 0x9000], 2), Ok(()));
+        let refused = |pages, guard_pages, first| {
+            Err(InitError::ImageNotMapped {
+                pages,
+                guard_pages,
+                first: Hex(first),
+            })
+        };
+        assert_eq!(check(&[0x5000], 0), refused(1, 0, 0x5000));
+        assert_eq!(check(&[0x5000, 0x9000], 1), refused(2, 1, 0x5000));
+        assert_eq!(check(&[], 1), refused(0, 1, 0));
+    }
+
+    #[test]
+    fn physical_pages_round_out() {
+        let direct_map = 0xffff_8000_0000_0000;
+        let pages = |start, end| {
+            let addresses = direct_map + start..direct_map + end;
+            physical_pages(&addresses, direct_map)
+        };
+        let framebuffer = 0x8000_0000..0x803e_8000;
+        assert_eq!(pages(0x8000_0000, 0x803e_8000), Some(framebuffer));
+        assert_eq!(pages(0x1fff, 0x3001), Some(0x1000..0x4000));
+        assert_eq!(physical_pages(&(0x1000..0x2000), direct_map), None);
     }
 
     #[test]

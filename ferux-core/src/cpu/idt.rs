@@ -34,6 +34,8 @@ use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::mem::{offset_of, size_of};
+#[cfg(target_os = "none")]
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
@@ -153,8 +155,26 @@ pub enum InitError {
 
 /// Whether [`init`] has run.
 #[cfg(target_os = "none")]
-pub(super) fn is_loaded() -> bool {
+pub(crate) fn is_loaded() -> bool {
     LOADED.load(Ordering::Acquire)
+}
+
+/// Returns the addresses of the IDT that the CPU uses, as the CPU reports
+/// them.
+#[cfg(target_os = "none")]
+pub(crate) fn memory_in_use() -> Range<u64> {
+    let mut pointer = DescriptorTablePointer { limit: 0, base: 0 };
+    // SAFETY: `sidt` writes 10 bytes to `pointer`, which is a local of that
+    // size. It does not change the CPU state.
+    unsafe {
+        asm!(
+            "sidt [{pointer}]",
+            pointer = in(reg) &raw mut pointer,
+            options(nostack, preserves_flags),
+        );
+    }
+    let start = pointer.base;
+    start..start + u64::from(pointer.limit) + 1
 }
 
 /// Builds the IDT, with an entry stub for every vector, and loads it. Then

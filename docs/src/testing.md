@@ -101,7 +101,16 @@ cargo xtask image
 cargo xtask check-image target/image/ferux-x86_64.iso
 ```
 
-`cargo xtask image` builds the [release image](releases.md). `cargo xtask check-image` boots an ISO image from a CD drive in QEMU and checks it like the `boot` case. CI runs both on every pull request on Linux, and the release workflow boots the exact file that it then publishes.
+`cargo xtask image` builds the [release image](releases.md). `cargo xtask check-image` boots an ISO image in QEMU and checks it like the `boot` case. CI runs both on every pull request on Linux, and the release workflow checks the exact file that it then publishes.
+
+The image boots twice:
+
+| Case | Drive | What the firmware uses |
+|---|---|---|
+| `image_cd` | A CD drive | The boot entry for CDs (El Torito) |
+| `image_usb` | A read-only USB drive on an xHCI controller | The EFI system partition in the partition table (GPT) |
+
+OVMF, the firmware in QEMU, also uses the entry for CDs on a USB drive if it finds no GPT. A missing partition could then go unnoticed. So `image_usb` boots a copy of the image, `target/image-usb.iso`, in which the name of this entry is overwritten with zeros. Nothing else is different.
 
 ## Test kernels
 

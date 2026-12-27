@@ -114,7 +114,7 @@ The entry routine then:
 3. Aligns the stack to 16 bytes, as the calling convention requires, and calls `dispatch` in Rust with the address of the frame.
 4. When `dispatch` returns, restores the registers, drops the vector and the error code, and returns to the interrupted code with `iretq`.
 
-The routine does not save the SSE registers. The kernel is built for a target that uses no SSE registers, and that target has no *red zone*, an area below the stack pointer that functions may use without moving it. So the handler cannot overwrite anything that the interrupted code still needs.
+The routine does not save the SSE registers. The kernel is built for a target that uses no SSE registers, and that target has no *red zone*, an area below the stack pointer that functions may use without moving it. So the handler cannot overwrite anything that the interrupted code still needs. If SSE is turned on for the whole kernel, for example with `-C target-feature=+sse`, the build fails.
 
 ## Exception reports
 
@@ -130,7 +130,7 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
   RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999
   R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc
   R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff
-  at ferux-core/src/cpu/idt.rs:468:5
+  at ferux-core/src/cpu/idt.rs:476:5
 ```
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.

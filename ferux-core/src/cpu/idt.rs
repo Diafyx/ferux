@@ -33,7 +33,7 @@
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::fmt;
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
@@ -109,6 +109,14 @@ pub struct Frame {
 /// routine has pushed the rest, the stack is still aligned.
 const _: () = assert!(size_of::<Frame>() == 22 * 8 && size_of::<Frame>().is_multiple_of(16));
 
+/// The entry routine does not save the SSE registers, so the kernel must be
+/// built without them.
+#[cfg(target_os = "none")]
+const _: () = assert!(
+    !cfg!(target_feature = "sse"),
+    "the entry routine does not save the SSE registers"
+);
+
 /// The IDT and the breakpoint function.
 #[repr(C, align(16))]
 struct State {
@@ -122,7 +130,7 @@ struct StateCell(UnsafeCell<State>);
 // It writes everything before `lidt`, and no handler runs before `lidt`.
 // After that, the CPU reads the IDT and `dispatch` reads the breakpoint
 // function, and nothing writes either again. Rust code never creates a
-// reference to the state, so sharing the cell between threads is sound.
+// reference to the contents, so sharing the cell between threads is sound.
 unsafe impl Sync for StateCell {}
 
 static STATE: StateCell = StateCell(UnsafeCell::new(State {
@@ -170,20 +178,20 @@ pub fn init(breakpoint: fn(&Frame)) -> Result<(), InitError> {
     }
 
     let state = STATE.0.get();
-    // SAFETY: `state` points to a static, so it is valid. `LOADED` was
-    // false, so this is the only call that gets here. The CPU does not use
-    // the IDT yet, and Rust code never creates a reference to the state, so
-    // nothing else reads or writes it now. The assignments write through the
-    // pointer, without creating references.
-    let pointer = unsafe {
-        for (vector, stub) in STUBS.iter().flatten().enumerate() {
-            (*state).idt[vector] = gate(*stub as usize as u64, ist_stack(vector));
-        }
-        (*state).breakpoint = Some(breakpoint);
-        DescriptorTablePointer {
-            limit: (size_of::<[[u64; 2]; VECTORS]>() - 1) as u16,
-            base: &raw const (*state).idt as u64,
-        }
+    for (vector, stub) in STUBS.iter().flatten().enumerate() {
+        let entry = gate(*stub as usize as u64, ist_stack(vector));
+        // SAFETY: `state` points to a static, so it is valid. `LOADED` was
+        // false, so this is the only call that gets here. The CPU does not
+        // use the IDT yet, and Rust code never creates a reference to the
+        // state, so nothing else reads or writes it now. The assignment writes
+        // through the pointer, without creating a reference.
+        unsafe { (*state).idt[vector] = entry };
+    }
+    // SAFETY: As for the entries.
+    unsafe { (*state).breakpoint = Some(breakpoint) };
+    let pointer = DescriptorTablePointer {
+        limit: (size_of::<[[u64; 2]; VECTORS]>() - 1) as u16,
+        base: state as u64 + offset_of!(State, idt) as u64,
     };
 
     // SAFETY: The IDT is in a static, so it stays valid for the rest of the

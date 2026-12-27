@@ -28,7 +28,7 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The selector of the 64-bit kernel code segment.
@@ -117,8 +117,9 @@ struct Tables {
 struct TablesCell(UnsafeCell<Tables>);
 
 // SAFETY: Only `init` writes the tables, and `LOADED` lets it run only once.
-// After that, only the CPU uses them. Rust code never creates a reference to
-// them, so sharing the cell between threads is sound.
+// After that, only the CPU writes them, in `ltr`, and `active` reads the GDT
+// through a raw pointer. Rust code never creates a reference to the contents,
+// so sharing the cell between threads is sound.
 unsafe impl Sync for TablesCell {}
 
 static TABLES: TablesCell = TablesCell(UnsafeCell::new(Tables {
@@ -126,13 +127,16 @@ static TABLES: TablesCell = TablesCell(UnsafeCell::new(Tables {
     tss: TaskStateSegment::new([0; 7]),
 }));
 
-/// One IST stack. Rust code never reads or writes it. Only the CPU uses it,
-/// as a stack.
+/// One IST stack. Only the CPU and the handler that runs on it use it, as a
+/// stack.
 #[repr(C, align(16))]
 struct Stack(UnsafeCell<[u8; IST_STACK_SIZE]>);
 
-// SAFETY: Rust code never creates a reference to the stack memory. Only the
-// CPU uses it, so sharing it between threads is sound.
+// SAFETY: Code uses this memory only as its stack, and Ferux runs on one CPU
+// core. The handlers of the exceptions that use these stacks never return. So
+// if a second one starts on the same stack, the first one never runs again. No
+// two threads use the memory at the same time, so sharing it between them is
+// sound.
 unsafe impl Sync for Stack {}
 
 static IST_STACKS: [Stack; IST_STACK_COUNT] =
@@ -176,25 +180,26 @@ pub fn init() -> Result<(), AlreadyLoaded> {
     }
 
     let tables = TABLES.0.get();
-    // SAFETY: `tables` points to a static, so it is valid. `LOADED` was
-    // false, so this is the only call that gets here. The CPU does not use
-    // the tables yet, and Rust code never creates a reference to them, so
-    // nothing else reads or writes them now. The assignments write through
-    // the pointer, without creating references.
-    let pointer = unsafe {
-        (*tables).tss = TaskStateSegment::new(ist);
-        let [tss_low, tss_high] = tss_descriptor(&raw const (*tables).tss as u64);
-        (*tables).gdt = [
+    let gdt = tables as u64 + offset_of!(Tables, gdt) as u64;
+    let [tss_low, tss_high] = tss_descriptor(tables as u64 + offset_of!(Tables, tss) as u64);
+    let contents = Tables {
+        gdt: [
             0,
             KERNEL_CODE_DESCRIPTOR,
             KERNEL_DATA_DESCRIPTOR,
             tss_low,
             tss_high,
-        ];
-        DescriptorTablePointer {
-            limit: (size_of::<[u64; 5]>() - 1) as u16,
-            base: &raw const (*tables).gdt as u64,
-        }
+        ],
+        tss: TaskStateSegment::new(ist),
+    };
+    // SAFETY: `tables` points to a static, so it is valid. `LOADED` was
+    // false, so this is the only call that gets here. The CPU does not use
+    // the tables yet, and Rust code never creates a reference to them, so
+    // nothing else reads or writes them now.
+    unsafe { tables.write(contents) };
+    let pointer = DescriptorTablePointer {
+        limit: (size_of::<[u64; 5]>() - 1) as u16,
+        base: gdt,
     };
 
     // SAFETY:
@@ -283,7 +288,9 @@ pub fn active() -> Active {
         let entry = (base + offset) as *const u64;
         // SAFETY: The CPU uses this GDT, so all of it, up to its limit, is
         // mapped, and the check above keeps both entries inside the limit.
-        // The table need not be 8-byte aligned, so the reads are unaligned.
+        // Nothing writes to it now: only `ltr` in `init` changes a GDT that is
+        // in use. The table need not be 8-byte aligned, so the reads are
+        // unaligned.
         let (low, high) = unsafe { (entry.read_unaligned(), entry.add(1).read_unaligned()) };
         tss_base(low, high)
     });

@@ -20,10 +20,11 @@ The handler does only the short part of the work, so it keeps interrupts off for
 The PS/2 controller, the i8042, has a data port at `0x60`, and a port at `0x64` that returns its status and takes its commands. `keyboard::init` sets it up:
 
 1. Turn off the keyboard port and the mouse port, and throw away old bytes.
-2. Run the self-test of the controller, then the test of the keyboard port.
-3. Write the configuration: keyboard port on, mouse port off, no interrupts, and *translation* on. Keyboards send scan code set 2 by default, and the controller translates it to set 1. Ferux reads the configuration back, to check that translation is on.
-4. Reset the keyboard and wait for the result of its self-test, then tell it to send scan codes.
-5. Turn on the keyboard interrupt in the controller, and unmask line 1 of the PIC.
+2. Write the configuration: keyboard port on, mouse port off, no interrupts, and *translation* on. Keyboards send scan code set 2 by default, and the controller translates it to set 1. Ferux reads the configuration back, to check that translation is on.
+3. Reset the keyboard and wait for the result of its self-test, then tell it to send scan codes.
+4. Turn on the keyboard interrupt in the controller, and unmask line 1 of the PIC.
+
+The controller can also test itself and its keyboard port. Ferux runs neither test, because on some machines they fail or cause problems, although the keyboard works. The steps above check what Ferux needs: the controller answers, translation is on, and the keyboard passes its own test. Unit tests run these steps on a model of a controller, because the controller in QEMU always passes both tests.
 
 Every wait has a time limit, so a missing or broken controller or keyboard cannot stop the boot. The limits are counted in timer ticks: the CPU core checks the status, sleeps until the next interrupt, and checks again. This works only if ticks arrive. So `keyboard::init` first waits for one tick with [`timer::wait_for_tick`](interrupts.md#a-timer-that-gives-no-interrupts), which has a time limit of its own that needs no ticks. If no tick arrives, `keyboard::init` returns the error `NoTicks` and does not touch the controller.
 

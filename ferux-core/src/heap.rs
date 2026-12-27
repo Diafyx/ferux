@@ -1,15 +1,18 @@
 //! The kernel heap, which gives memory to the types in Rust's `alloc` library,
 //! such as `Box`, `Vec` and `String`.
 //!
-//! A request gets a *block*. Block sizes are powers of two, from 8 bytes to a
-//! whole frame, and a request gets the smallest block that it fits in. Each
-//! block size is a *class* with its own list of free blocks. When a list is
-//! empty, the heap takes one frame and splits it into blocks of that size. The
-//! list is inside the free blocks: each one holds the address of the next.
+//! A small request gets a *block*. Block sizes are powers of two, from 8 bytes
+//! to a whole frame, and a request gets the smallest block that it fits in.
+//! Each block size is a *class* with its own list of free blocks. When a list
+//! is empty, the heap takes one frame and splits it into blocks of that size.
+//! The list is inside the free blocks: each one holds the address of the next.
 //!
 //! A frame starts at a multiple of its size, so a block does too. That gives
 //! every alignment up to a frame. Larger alignments are refused as out of
 //! memory.
+//!
+//! A request larger than a frame gets pages of its own, and freeing it gives
+//! them back.
 //!
 //! When there is no memory, the heap returns an error and changes nothing.
 //! It keeps the frames that it took for blocks, also when all of their blocks
@@ -58,9 +61,64 @@ pub struct Usage {
 /// - Every pointer from `frame` may access the memory of all frames that
 ///   `frame` returns, not only of its own. In terms of the Rust language, all
 ///   of them have the same provenance.
+/// - `pages` returns the start of `count * FRAME_SIZE` bytes, aligned to
+///   [`FRAME_SIZE`]. They are valid to read and write, and nothing else uses
+///   them, until they are given to `free_pages`.
+/// - `pages_at` returns a pointer to `address` that may access all of the
+///   pages that start there, like the pointer that `pages` returned.
+///
+/// The heap gives pages back by their address, not by the pointer of its
+/// caller. That pointer may only be allowed to access a part of them.
 unsafe trait Machine {
     /// Takes one frame, for good.
     fn frame(&self) -> Option<NonNull<u8>>;
+
+    /// Takes `count` pages in a row. `count` is not 0.
+    fn pages(&self, count: usize) -> Option<NonNull<u8>>;
+
+    /// Returns a pointer to the pages at `address`, which must be the start of
+    /// pages from one call of `pages` that were not given back yet.
+    fn pages_at(&self, address: usize) -> *mut u8;
+
+    /// Gives pages back.
+    ///
+    /// # Safety
+    ///
+    /// `address` must be the start of `count` pages from one call of `pages`
+    /// that were not given back yet, and nothing may use them any more.
+    unsafe fn free_pages(&self, address: usize, count: usize);
+}
+
+/// Which memory a request gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// A block of this class.
+    Block(usize),
+    /// This number of whole pages.
+    Pages(usize),
+}
+
+impl Place {
+    /// Returns the memory for a request, or `None` if the heap does not
+    /// support its alignment.
+    fn of(layout: Layout) -> Option<Self> {
+        if let Some(class) = class_of(layout) {
+            return Some(Self::Block(class));
+        }
+        if layout.align() > FRAME_SIZE {
+            return None;
+        }
+        // No block is large enough, so this is more than one page.
+        Some(Self::Pages(layout.size().div_ceil(FRAME_SIZE)))
+    }
+
+    /// The size of this memory in bytes.
+    const fn size(self) -> usize {
+        match self {
+            Self::Block(class) => block_size(class),
+            Self::Pages(count) => count * FRAME_SIZE,
+        }
+    }
 }
 
 /// Returns the class of the smallest block for a request, or `None` if no
@@ -142,6 +200,44 @@ impl<M: Machine> Heap<M> {
         // nothing else uses it, and that its pointer may access every frame.
         unsafe { state.add_frame(class, frame.as_ptr()) };
         state.pop(class)
+    }
+
+    /// Returns the start of `count` pages, or null if there is no memory.
+    fn allocate_pages(&self, count: usize) -> *mut u8 {
+        // The lock is free here too, because this takes a while.
+        let Some(start) = self.machine.pages(count) else {
+            return ptr::null_mut();
+        };
+        let size = Place::Pages(count).size();
+        let mut state = self.state.lock();
+        state.usage.used += size;
+        state.usage.taken += size;
+        start.as_ptr()
+    }
+
+    /// Gives back pages from `allocate_pages`.
+    ///
+    /// # Safety
+    ///
+    /// `address` must be the start of `count` pages from one call of
+    /// `allocate_pages` that were not given back yet, and nothing may use them
+    /// any more.
+    unsafe fn free_pages(&self, address: usize, count: usize) {
+        // SAFETY: The caller guarantees the same conditions.
+        unsafe { self.machine.free_pages(address, count) };
+        let size = Place::Pages(count).size();
+        let mut state = self.state.lock();
+        state.usage.used -= size;
+        state.usage.taken -= size;
+    }
+
+    /// Returns the heap's own pointer to memory that is in use. It may access
+    /// all of the block or the pages.
+    fn pointer_to(&self, place: Place, address: usize) -> *mut u8 {
+        match place {
+            Place::Block(_) => self.state.lock().base.with_addr(address),
+            Place::Pages(_) => self.machine.pages_at(address),
+        }
     }
 }
 
@@ -235,41 +331,52 @@ impl State {
 }
 
 // SAFETY: `alloc` returns null or memory that is valid for at least the size
-// of the layout and aligned to at least its alignment, because `class_of`
+// of the layout and aligned to at least its alignment, because `Place::of`
 // takes both into account. Nothing else uses that memory until `dealloc` gets
-// it back, because a block is in no list while it is in use. `realloc` keeps
-// the contents, and frees the old memory only if it returns new memory. Every
-// pointer that it returns may access the whole new size, also when the memory
-// stays where it is. In the kernel, a panic does not unwind, because code for
-// its target never does. In the unit tests it does, but there the heap is not
-// the global allocator.
+// it back: a block is in no list while it is in use, and `Machine` guarantees
+// the same for pages. `realloc` keeps the contents, and frees the old memory
+// only if it returns new memory. Every pointer that it returns may access the
+// whole new size, also when the memory stays where it is. In the kernel, a
+// panic does not unwind, because code for its target never does. In the unit
+// tests it does, but there the heap is not the global allocator.
 unsafe impl<M: Machine> GlobalAlloc for Heap<M> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        match class_of(layout) {
-            Some(class) => self.allocate_block(class),
+        match Place::of(layout) {
+            Some(Place::Block(class)) => self.allocate_block(class),
+            Some(Place::Pages(count)) => self.allocate_pages(count),
             None => ptr::null_mut(),
         }
     }
 
     unsafe fn dealloc(&self, start: *mut u8, layout: Layout) {
-        let class = class_of(layout).expect("the heap never returned memory for this layout");
-        let mut state = self.state.lock();
-        // SAFETY: The caller guarantees that `alloc` or `realloc` returned this
-        // memory for the same layout, so it is a block of this class, and that
-        // nothing uses it any more.
-        unsafe { state.free_block(class, start.addr(), self.fill_freed) };
+        let address = start.addr();
+        match Place::of(layout).expect("the heap never returned memory for this layout") {
+            Place::Block(class) => {
+                let mut state = self.state.lock();
+                // SAFETY: The caller guarantees that `alloc` or `realloc`
+                // returned this memory for the same layout, so it is a block
+                // of this class, and that nothing uses it any more.
+                unsafe { state.free_block(class, address, self.fill_freed) };
+            }
+            Place::Pages(count) => {
+                // SAFETY: As above, so these are pages from `allocate_pages`
+                // with the same count.
+                unsafe { self.free_pages(address, count) };
+            }
+        }
     }
 
     unsafe fn realloc(&self, start: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: The alignment is from a valid layout. The caller guarantees
         // that the new size, rounded up to it, is at most `isize::MAX`.
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        let class = class_of(new_layout);
-        if class.is_some() && class == class_of(layout) {
+        if let Some(place) = Place::of(new_layout)
+            && Place::of(layout) == Some(place)
+        {
             // The memory stays where it is. `start` may only be allowed to
             // access the old size: a `Vec` made from a `Box<[u8]>` has such a
             // pointer. The new owner needs one that may access all of it.
-            return self.state.lock().base.with_addr(start.addr());
+            return self.pointer_to(place, start.addr());
         }
         // SAFETY: The caller guarantees that the new size is not 0.
         let new_start = unsafe { self.alloc(new_layout) };
@@ -292,6 +399,8 @@ mod tests {
     use core::ops::Range;
     use core::slice;
     use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
     #[derive(Clone)]
     #[repr(align(4096))]
@@ -302,6 +411,9 @@ mod tests {
     /// The contents of every byte that no test has changed.
     const OLD: u8 = 0xaa;
 
+    /// The number of pages that a [`TestMachine`] has for large requests.
+    const LARGE_PAGES: usize = 64;
+
     /// A machine with a fixed number of frames.
     struct TestMachine {
         /// The first frame. The type is atomic only so that threads can share
@@ -309,6 +421,9 @@ mod tests {
         start: AtomicPtr<u8>,
         /// How often `frame` was called.
         requests: AtomicUsize,
+        /// The pages in use for large requests: their address, the pointer to
+        /// them, and how many there are. They do not come from the frames.
+        large: Mutex<BTreeMap<usize, (AtomicPtr<u8>, usize)>>,
         // The heap uses these pages through `start`.
         pages: Vec<Page>,
     }
@@ -322,6 +437,7 @@ mod tests {
             Self {
                 start: AtomicPtr::new(pages.as_mut_ptr().cast()),
                 requests: AtomicUsize::new(0),
+                large: Mutex::new(BTreeMap::new()),
                 pages,
             }
         }
@@ -329,7 +445,8 @@ mod tests {
 
     // SAFETY: `frame` returns each page once, with a pointer to all of them.
     // The pages live as long as the machine, and are used only through these
-    // pointers.
+    // pointers. `pages` returns memory of the standard library, which stays
+    // valid until `free_pages`, and `pages_at` returns the same pointer again.
     unsafe impl Machine for TestMachine {
         fn frame(&self) -> Option<NonNull<u8>> {
             let index = self.requests.fetch_add(1, Ordering::Relaxed);
@@ -339,6 +456,37 @@ mod tests {
             let start = self.start.load(Ordering::Relaxed);
             NonNull::new(start.wrapping_add(index * FRAME_SIZE))
         }
+
+        fn pages(&self, count: usize) -> Option<NonNull<u8>> {
+            let mut large = self.large.lock().unwrap();
+            let used: usize = large.values().map(|(_, count)| count).sum();
+            if count > LARGE_PAGES - used {
+                return None;
+            }
+            // SAFETY: The heap asks for at least one page, so the size is not
+            // 0.
+            let start = unsafe { std::alloc::alloc(layout(count * FRAME_SIZE, FRAME_SIZE)) };
+            let start = NonNull::new(start)?;
+            let pointer = AtomicPtr::new(start.as_ptr());
+            large.insert(start.addr().get(), (pointer, count));
+            Some(start)
+        }
+
+        fn pages_at(&self, address: usize) -> *mut u8 {
+            let large = self.large.lock().unwrap();
+            let (start, _) = &large[&address];
+            start.load(Ordering::Relaxed)
+        }
+
+        unsafe fn free_pages(&self, address: usize, count: usize) {
+            let removed = self.large.lock().unwrap().remove(&address);
+            let (start, pages) = removed.expect("the pages are in use");
+            assert_eq!(count, pages, "all pages are given back");
+            let layout = layout(count * FRAME_SIZE, FRAME_SIZE);
+            // SAFETY: The pages are from `pages` with this count, which used
+            // the same layout. The caller guarantees that nothing uses them.
+            unsafe { std::alloc::dealloc(start.into_inner(), layout) };
+        }
     }
 
     fn layout(size: usize, align: usize) -> Layout {
@@ -347,7 +495,7 @@ mod tests {
 
     /// The size of the memory that the heap uses for a request.
     fn full_size(layout: Layout) -> usize {
-        block_size(class_of(layout).unwrap())
+        Place::of(layout).unwrap().size()
     }
 
     /// A heap with `frames` frames for blocks.
@@ -499,6 +647,20 @@ mod tests {
     }
 
     #[test]
+    fn requests_larger_than_a_block_get_whole_pages() {
+        let place = |size, align| Place::of(layout(size, align));
+        assert_eq!(place(0, 1), Some(Place::Block(0)));
+        assert_eq!(place(4096, 1), Some(Place::Block(CLASSES - 1)));
+        assert_eq!(place(4097, 1), Some(Place::Pages(2)));
+        assert_eq!(place(8192, 4096), Some(Place::Pages(2)));
+        assert_eq!(place(8193, 8), Some(Place::Pages(3)));
+        assert_eq!(place(isize::MAX as usize, 1), Some(Place::Pages(1 << 51)));
+        assert_eq!(place(1, 8192), None);
+        assert_eq!(place(1 << 21, 1 << 21), None);
+        assert_eq!(Place::Pages(3).size(), 3 * FRAME_SIZE);
+    }
+
+    #[test]
     fn every_class_uses_whole_frames_without_gaps() {
         for size in (0..CLASSES).map(block_size) {
             let heap = heap_with(2);
@@ -535,7 +697,7 @@ mod tests {
     fn every_alignment_up_to_a_frame_works() {
         let heap = heap_with(CLASSES);
         for align in (0..=12).map(|power| 1 << power) {
-            for size in [1, align] {
+            for size in [1, align, align + 1] {
                 let memory = Owned::new(&heap, size, align, 1).unwrap();
                 assert!(memory.is_separate(&[]), "{size} bytes, aligned to {align}");
             }
@@ -566,7 +728,7 @@ mod tests {
     #[test]
     fn zeroed_memory_is_zeroed_every_time() {
         let heap = heap_with(2);
-        for size in [24, FRAME_SIZE] {
+        for size in [24, FRAME_SIZE, FRAME_SIZE + 1] {
             for _ in 0..2 {
                 assert!(Owned::zeroed(&heap, size, 8).unwrap().is_intact());
                 drop(Owned::new(&heap, size, 8, 0xff));
@@ -584,6 +746,10 @@ mod tests {
             (129, true),
             (64, true),
             (FRAME_SIZE, true),
+            (FRAME_SIZE + 1, true),
+            (2 * FRAME_SIZE, false),
+            (3 * FRAME_SIZE, true),
+            (2 * FRAME_SIZE + 1, false),
             (10, true),
         ] {
             let before = memory.start;
@@ -599,7 +765,7 @@ mod tests {
     #[test]
     fn a_pointer_to_only_the_requested_bytes_is_enough() {
         let heap = heap_with(4);
-        for (size, whole) in [(1, 8), (100, 128)] {
+        for (size, whole) in [(1, 8), (100, 128), (FRAME_SIZE + 1, 2 * FRAME_SIZE)] {
             let mut memory = Owned::new(&heap, size, 1, 1).unwrap();
             memory.narrow();
             // Stays where it is, and writes the rest of the memory.
@@ -615,6 +781,24 @@ mod tests {
             drop(memory);
             assert!(Owned::new(&heap, whole, 1, 3).unwrap().is_intact());
         }
+    }
+
+    #[test]
+    fn large_requests_get_pages_and_give_them_back() {
+        let heap = heap_with(0);
+        let memory = Owned::new(&heap, FRAME_SIZE + 1, 8, 1).unwrap();
+        let pages = Usage {
+            used: 2 * FRAME_SIZE,
+            taken: 2 * FRAME_SIZE,
+        };
+        assert_eq!(heap.usage(), pages);
+        assert!(Owned::new(&heap, LARGE_PAGES * FRAME_SIZE, 8, 1).is_none());
+        assert!(Owned::new(&heap, isize::MAX as usize, 1, 1).is_none());
+        assert_eq!(heap.usage(), pages);
+        assert!(memory.is_intact());
+        drop(memory);
+        assert_eq!(heap.usage(), Usage::default());
+        assert!(Owned::new(&heap, LARGE_PAGES * FRAME_SIZE, 8, 1).is_some());
     }
 
     #[test]
@@ -641,6 +825,13 @@ mod tests {
         assert!(!memory.resize(FRAME_SIZE), "no frame for this class");
         assert!(!memory.resize(10), "a smaller class needs a frame too");
         assert!(!memory.resize(isize::MAX as usize - 7), "too large");
+        assert!(memory.is_intact());
+        assert_eq!((memory.start, heap.usage()), (start, usage));
+
+        let mut memory = Owned::new(&heap, 2 * FRAME_SIZE, 8, 2).unwrap();
+        let (start, usage) = (memory.start, heap.usage());
+        assert!(!memory.resize(10), "no frame for the block");
+        assert!(!memory.resize((LARGE_PAGES + 1) * FRAME_SIZE));
         assert!(memory.is_intact());
         assert_eq!((memory.start, heap.usage()), (start, usage));
     }
@@ -695,8 +886,8 @@ mod tests {
             (seed >> 33) as usize % limit
         };
         for round in 0..ROUNDS {
-            // Small sizes are as likely as large ones.
-            let limit = 1 << random(13);
+            // Small sizes are as likely as large ones, up to two pages.
+            let limit = 1 << random(14);
             let size = 1 + random(limit);
             match random(3) {
                 0 if !held.is_empty() => {
@@ -744,7 +935,7 @@ mod tests {
                     // threads have time to break it.
                     let mut previous: Option<Owned> = None;
                     for round in 0..ROUNDS {
-                        let size = 1 << (round % 13);
+                        let size = 1 << (round % 14);
                         let memory = Owned::new(heap, size, 1, thread as u8).unwrap();
                         assert!(previous.as_ref().is_none_or(Owned::is_intact));
                         previous = Some(memory);

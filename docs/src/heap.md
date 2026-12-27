@@ -6,7 +6,7 @@ The kernel does not use the heap yet. The unit tests do.
 
 ## Blocks
 
-A request gets a *block*. Block sizes are powers of two, and a request gets the smallest block that it fits in. Each size is a *class*:
+A request for up to 4096 bytes gets a *block*. Block sizes are powers of two, and a request gets the smallest block that it fits in. Each size is a *class*:
 
 | Block size in bytes | Blocks in one frame |
 |---:|---:|
@@ -33,15 +33,19 @@ A frame starts at a multiple of 4096, and its size is a multiple of every block 
 
 An alignment above 4096 is refused as out of memory.
 
-### Changing the size
+## Large requests
 
-A list that grows asks the heap for a larger size. If the new size fits in the same block, the memory stays where it is. Otherwise the heap allocates new memory, copies the contents and frees the old memory. If there is no new memory, the old memory stays valid and unchanged.
+A request for more than 4096 bytes gets pages of its own, as many as it needs. They are in a row for the kernel, but the physical frames behind them may be anywhere. When the request is freed, its pages are given back.
 
-A smaller size can need new memory too, because the data moves to a smaller block. So methods such as `Vec::shrink_to_fit` and `Vec::into_boxed_slice` can also run out of memory.
+## Changing the size
+
+A list that grows asks the heap for a larger size. If the new size fits in the same block, or in the same number of pages, the memory stays where it is. Otherwise the heap allocates new memory, copies the contents and frees the old memory. If there is no new memory, the old memory stays valid and unchanged.
+
+A smaller size can need new memory too, because the data moves to a smaller block or to fewer pages. So methods such as `Vec::shrink_to_fit` and `Vec::into_boxed_slice` can also run out of memory.
 
 ## Running out of memory
 
-When a request needs a new frame and none is free, the heap returns an error and changes nothing. A free block of another size does not help, because blocks never change their size.
+When a request needs new memory and there is not enough, the heap returns an error and changes nothing. A free block of another size does not help, because blocks never change their size.
 
 ## How much memory the heap uses
 
@@ -49,10 +53,10 @@ The heap counts two numbers, in bytes:
 
 | Number | Meaning |
 |---|---|
-| `used` | The blocks in use now. They count with their full size. |
+| `used` | The blocks and pages in use now. They count with their full size. |
 | `taken` | The memory that the heap has taken, which includes free blocks. |
 
-The heap keeps the frames that it took for blocks, even when all blocks in them are free. They stay in the same class. So the memory for blocks never shrinks, and memory that was used for blocks of one size cannot be used for another size later.
+The heap keeps the frames that it took for blocks, even when all blocks in them are free. They stay in the same class. So the memory for blocks never shrinks, and memory that was used for blocks of one size cannot be used for another size later. Pages for large requests are given back, and `taken` goes down again.
 
 ## Checks
 
@@ -61,15 +65,14 @@ The heap keeps the frames that it took for blocks, even when all blocks in them 
 
 ## Locks
 
-One lock protects the heap. It is not held while the heap takes a frame, so interrupts are not off while the frame is filled with zeros.
+One lock protects the heap. It is not held while the heap takes a frame, or takes or gives back pages, because this takes longer. So interrupts are not off during that time.
 
 ## Not supported yet
 
-- Requests for more than 4096 bytes are refused.
 - Free frames in the heap are not given back to the frame allocator.
 - All CPU cores will share one lock. Ferux runs on one core for now.
 - Alignments above 4096 are refused.
 
 ## Testing
 
-The unit tests use ordinary memory in place of frames. They cover every block size and every alignment, requests that change their size, running out of memory at every step, a block that is freed twice, and the counters. One test makes about 20,000 requests in an order that looks random but is the same in every run. It checks that no two requests share memory and that none loses its contents. Another test allocates and frees from four threads. All of them also run [under Miri](testing.md#unit-tests-under-miri), two of them with fewer rounds. One of them needs Miri: it checks that the heap never relies on what the pointer of its caller may access.
+The unit tests use ordinary memory in place of frames. They cover every block size and every alignment, large requests, requests that change their size, running out of memory at every step, a block that is freed twice, and the counters. One test makes about 20,000 requests in an order that looks random but is the same in every run. It checks that no two requests share memory and that none loses its contents. Another test allocates and frees from four threads. All of them also run [under Miri](testing.md#unit-tests-under-miri), two of them with fewer rounds. One of them needs Miri: it checks that the heap never relies on what the pointer of its caller may access.

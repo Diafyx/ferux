@@ -1,9 +1,9 @@
 //! Comparing the new tables with the ones that the CPU uses.
 //!
 //! This is the last check before the CPU gets the new tables. A mistake there
-//! resets the machine without a message. The tables are checked against the
-//! plan before, but the plan itself can be wrong: a segment that ends one page
-//! early, code that is not executable, memory that nobody thought of.
+//! can reset the machine without a message. The tables are checked against
+//! the plan before, but the plan itself can be wrong: a segment that ends one
+//! page early, code that is not executable, memory that nobody thought of.
 //!
 //! So this check does not use the plan. It asks what the kernel can do now, on
 //! the tables that Limine built, and what the code that runs now needs. Do not
@@ -169,7 +169,7 @@ fn relro_pages(headers: &[u8], image_start: u64) -> Option<Range<u64>> {
 #[cfg(test)]
 mod tests {
     use super::super::LARGE_PAGE_SIZE;
-    use super::super::entry::{Access, NO_EXECUTE, PRESENT, WRITABLE};
+    use super::super::entry::{Access, NO_EXECUTE, PRESENT, USER, WRITABLE};
     use super::super::fixtures::{
         Built, DIRECT_MAP, FRAMEBUFFER, IMAGE, IMAGE_PHYSICAL, Plan, ProgramHeader, STACK_GUARD,
         elf_headers, region, release_program_headers, small_memory_map,
@@ -356,6 +356,36 @@ mod tests {
             let result = comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD);
             assert_eq!(result, Err(second), "change {number}");
         }
+    }
+
+    #[test]
+    fn a_page_that_ring_3_can_use_is_found() {
+        let old = limine_tables();
+        let headers = elf_headers(&release_program_headers());
+        let tables_with = |page| {
+            let mut new = Plan::new(small_memory_map()).build().unwrap();
+            // Ring 3 can use a page only if every level allows it.
+            for level in 1..=4 {
+                *new.entry_mut(page, level) |= USER;
+            }
+            new
+        };
+
+        // A page of the image, at each of its two addresses.
+        let data = IMAGE.start + 0x1_3000;
+        let second = DIRECT_MAP + IMAGE_PHYSICAL + 0x1_3000;
+        for page in [data, second] {
+            let new = tables_with(page);
+            let result = comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD);
+            assert_eq!(result, Err(page), "{page:#x}");
+        }
+
+        // The second of three pages of other memory.
+        let memory = DIRECT_MAP + 0x90_0000..DIRECT_MAP + 0x90_3000;
+        let page = memory.start + PAGE_SIZE;
+        let new = tables_with(page);
+        let result = comparison(&old, &new).memory(memory, Use::Read, Cache::WriteBack);
+        assert_eq!(result, Err(page));
     }
 
     #[test]

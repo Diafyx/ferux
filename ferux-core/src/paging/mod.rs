@@ -10,7 +10,7 @@
 //! [`init`] builds Ferux's own tables and switches to them. They map the
 //! kernel image, the memory that Ferux uses, and the framebuffer, and nothing
 //! else. No page is both writable and executable. The new tables are built and
-//! checked before the switch, because a mistake in them would reset the
+//! checked before the switch, because a mistake in them could reset the
 //! machine without a message:
 //!
 //! 1. `build` checks the finished tables against the plan they were built

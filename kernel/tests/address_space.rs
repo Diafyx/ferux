@@ -46,11 +46,13 @@ static VARIABLE: AtomicU64 = AtomicU64::new(1);
 fn main() -> ! {
     log::init();
     gdt::init().expect("the GDT is loaded only once, here");
+    let early_init = paging::init();
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
     stack::protect().expect("the kernel stack guard page is unmapped only once, here");
     frames::init().expect("the memory map has usable memory");
     let first_init = paging::init();
     let second_init = paging::init();
+    info!("init before the IDT is loaded: {early_init:?}");
     info!("first init: {first_init:?}, second init: {second_init:?}");
     timer::init(None).expect("the timer is started only once, here");
 
@@ -63,6 +65,10 @@ fn main() -> ! {
             passed = false;
         }
     };
+    check(
+        "init is refused before the IDT is loaded",
+        early_init == Err(InitError::IdtNotLoaded),
+    );
     check("init succeeds", first_init.is_ok());
     check(
         "a second init is refused",

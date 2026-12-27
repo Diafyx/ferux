@@ -17,10 +17,11 @@
 //! A case can also press keys or raise a machine check, through QEMU's monitor
 //! (see [`Setup::Monitor`]).
 //!
-//! `cargo xtask check-image` uses the same runner to boot an ISO image and
-//! check it like the `boot` case.
+//! `cargo xtask check-image` uses the same runner to boot an ISO image, once
+//! from a CD and once from a USB drive, and check it like the `boot` case.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::qemu::{self, Drive};
-use crate::{Layout, cargo, make_boot_dir, requests};
+use crate::{Layout, cargo, io_error, make_boot_dir, requests};
 
 /// How long one test case may run. The boot takes a few seconds, so this
 /// leaves room for slow machines without hardware acceleration.
@@ -52,6 +53,15 @@ const QEMU_TEST_ARGS: &[&str] = &[
     "-device",
     "isa-debug-exit,iobase=0xf4,iosize=0x01",
 ];
+
+/// The copy of an ISO image that boots from a USB drive, relative to the
+/// target directory.
+const USB_IMAGE: &str = "image-usb.iso";
+
+/// The name in the boot entry for CDs, and where it is in an ISO image. The
+/// entry must be in sector 17, and a CD sector has 2048 bytes.
+const CD_ENTRY_NAME: &[u8] = b"EL TORITO SPECIFICATION";
+const CD_ENTRY_NAME_START: usize = 17 * 2048 + 7;
 
 /// The kernel that a test case boots.
 #[derive(Clone, Copy, Debug)]
@@ -539,8 +549,13 @@ fn run_cases(
     }
 }
 
-/// Boots the ISO image `image` and checks that the kernel boots as in the
-/// `boot` test case.
+/// Boots the ISO image `image`, once from a CD and once from a USB drive, and
+/// checks that the kernel boots as in the `boot` test case.
+///
+/// The USB drive holds a copy without the boot entry for CDs. UEFI firmware
+/// starts Limine from a partition there, but OVMF also uses the entry for CDs
+/// if it finds no GPT, the partition table. Without the copy, a missing
+/// partition could go unnoticed.
 pub fn check_image(layout: &Layout, image: &Path) -> Result<ExitCode, String> {
     if !image.is_file() {
         return Err(format!("the image {} does not exist", image.display()));
@@ -548,11 +563,32 @@ pub fn check_image(layout: &Layout, image: &Path) -> Result<ExitCode, String> {
     println!("Booting {} in QEMU", image.display());
     let started = Instant::now();
     let run = run_case(layout, Setup::Plain, BOOT, &Drive::Cdrom(image))?;
-    Ok(if report("image", BOOT, &run, started) {
+    let cd_passed = report("image_cd", BOOT, &run, started);
+
+    let mut contents = fs::read(image).map_err(|e| io_error("read", image, &e))?;
+    remove_cd_entry(&mut contents)?;
+    let copy = layout.target.join(USB_IMAGE);
+    fs::write(&copy, contents).map_err(|e| io_error("write", &copy, &e))?;
+    let started = Instant::now();
+    let run = run_case(layout, Setup::Plain, BOOT, &Drive::Usb(&copy))?;
+    let usb_passed = report("image_usb", BOOT, &run, started);
+
+    Ok(if cd_passed && usb_passed {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Removes the name of the boot entry for CDs from the ISO image `image`, so
+/// firmware does not recognize the entry any more.
+fn remove_cd_entry(image: &mut [u8]) -> Result<(), String> {
+    image
+        .get_mut(CD_ENTRY_NAME_START..CD_ENTRY_NAME_START + CD_ENTRY_NAME.len())
+        .filter(|name| *name == CD_ENTRY_NAME)
+        .ok_or("the image has no boot entry for CDs")?
+        .fill(0);
+    Ok(())
 }
 
 /// Prints the result of a test case that started at `started`. On a failure,
@@ -924,6 +960,23 @@ mod tests {
             status,
             ..Run::default()
         }
+    }
+
+    #[test]
+    fn only_the_name_of_the_cd_entry_is_removed() {
+        let name = CD_ENTRY_NAME_START..CD_ENTRY_NAME_START + CD_ENTRY_NAME.len();
+        let mut image = vec![1; name.end + 100];
+        image[name.clone()].copy_from_slice(CD_ENTRY_NAME);
+        remove_cd_entry(&mut image).unwrap();
+        for (at, byte) in image.iter().enumerate() {
+            assert_eq!(*byte, u8::from(!name.contains(&at)), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_cd_entry_is_an_error() {
+        assert!(remove_cd_entry(&mut [0; 100]).is_err());
+        assert!(remove_cd_entry(&mut vec![0; 40 * 1024]).is_err());
     }
 
     #[test]

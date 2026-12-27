@@ -21,7 +21,8 @@ Commands:
   run                Build, then boot Ferux in QEMU
   test               Build, then run the boot tests and the test kernels in QEMU
   image              Build a release kernel and a bootable ISO image
-  check-image <iso>  Boot an ISO image in QEMU and check that Ferux starts
+  check-image <iso>  Boot an ISO image in QEMU, from a CD and from a USB drive,
+                     and check that Ferux starts
   help               Print this help
 
 Options for test:

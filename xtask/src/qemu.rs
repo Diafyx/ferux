@@ -94,6 +94,8 @@ pub enum Drive<'a> {
     BootDir(&'a str),
     /// An ISO image, as a CD.
     Cdrom(&'a Path),
+    /// An ISO image, as a read-only USB drive.
+    Usb(&'a Path),
 }
 
 /// Returns the QEMU command that boots `drive`, and the firmware file it
@@ -117,6 +119,11 @@ pub fn command(layout: &Layout, drive: &Drive<'_>) -> Result<(Command, PathBuf),
         .arg("-drive")
         .arg(drive_option(drive)?)
         .args(["-serial", "stdio", "-no-reboot"]);
+    if matches!(drive, Drive::Usb(_)) {
+        // The machine has no USB controller of its own.
+        command.args(["-device", "qemu-xhci"]);
+        command.args(["-device", "usb-storage,drive=usb"]);
+    }
     Ok((command, firmware))
 }
 
@@ -140,6 +147,11 @@ fn drive_option(drive: &Drive<'_>) -> Result<String, String> {
         // does not have to guess it.
         Drive::Cdrom(image) => format!(
             "format=raw,media=cdrom,index=2,file={}",
+            escape_option(&absolute(image)?)?
+        ),
+        // `if=none` leaves the drive for the `usb-storage` device.
+        Drive::Usb(image) => format!(
+            "if=none,id=usb,format=raw,readonly=on,file={}",
             escape_option(&absolute(image)?)?
         ),
     })
@@ -269,6 +281,12 @@ mod tests {
             drive_option(&Drive::BootDir("test-boot/a,b")).unwrap(),
             "format=raw,snapshot=on,file=fat:test-boot/a,,b"
         );
+    }
+
+    #[test]
+    fn a_usb_drive_is_read_only() {
+        let option = drive_option(&Drive::Usb(Path::new("ferux.iso"))).unwrap();
+        assert!(option.starts_with("if=none,id=usb,format=raw,readonly=on,file="));
     }
 
     #[test]

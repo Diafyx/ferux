@@ -70,7 +70,7 @@ Release images are built by the release workflow, `.github/workflows/release.yml
 
 1. A pull request sets the new version in `Cargo.toml` and adds its section to `CHANGELOG.md`.
 2. After it is merged and CI passes on `main`, a maintainer creates a signed, annotated tag `vX.Y.Z` on that commit and pushes it. Release tags can only be created by maintainers, and they cannot be moved or deleted.
-3. The workflow checks that the tag matches the version in `Cargo.toml` and points to a commit on `main`, and that CI passed on this commit. It builds the image, boots it in QEMU, and adds the checksum. The build job can only read the repository.
+3. The workflow checks that the tag matches the version in `Cargo.toml` and points to a commit on `main`, and that CI passed on this commit. It builds the image, boots it in QEMU from a CD drive and from a USB drive, and adds the checksum. The build job can only read the repository.
 4. A maintainer approves the `release` environment. Only then does the second job start. It creates the attestation and a draft release with the image and its checksum. This is the only job with write permissions, and it does not check out or build any code.
 5. The maintainer verifies the image from the draft as described above, then publishes the release.
 

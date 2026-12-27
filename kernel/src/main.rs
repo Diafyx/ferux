@@ -4,8 +4,9 @@
 //! [`ferux_core::entry_point!`] defines, which switches to the kernel stack.
 //! The kernel then sets up the serial port and the screen, loads its own GDT,
 //! TSS and IDT, unmaps the guard page below the kernel stack, logs what the
-//! bootloader reports, sets up the frame allocator, starts the timer, turns
-//! interrupts on, sets up the keyboard, and logs each key press.
+//! bootloader reports, sets up the frame allocator, builds and checks its own
+//! page tables, starts the timer, turns interrupts on, sets up the keyboard,
+//! and logs each key press.
 
 #![no_std]
 #![no_main]
@@ -16,7 +17,7 @@ use core::panic::PanicInfo;
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{self, gdt, idt};
 use ferux_core::keyboard::{self, Input};
-use ferux_core::{frames, stack, timer};
+use ferux_core::{frames, paging, stack, timer};
 use kernel::keyboard::{Action, Decoder};
 use kernel::{debug, error, info, log, warning};
 
@@ -84,6 +85,14 @@ fn kernel_main() -> ! {
         counts.free * frames::FRAME_SIZE / (1024 * 1024),
         counts.free,
         frames::FRAME_SIZE / 1024
+    );
+    // The CPU does not use the new page tables yet. A mistake in them is still
+    // a bug, so it stops the boot.
+    let page_tables =
+        paging::check_new_tables().expect("could not build and check Ferux's own page tables");
+    info!(
+        "Page tables: {} new tables checked, not in use yet",
+        page_tables.tables
     );
 
     // Without a way for interrupts to reach the CPU core, a failure stops the

@@ -1,9 +1,10 @@
 //! Test kernel: allocate every frame of physical memory.
 //!
 //! Takes every frame, writes to each one, checks the contents, and gives them
-//! all back, twice. Also checks several frames in a row, and that nothing
-//! works before the allocator is set up or sets it up again. Logs each check,
-//! then reports the result to QEMU.
+//! all back, twice. Also checks several frames in a row, that nothing works
+//! before the allocator is set up or sets it up again, and that the check of
+//! the new page tables gives its frames back. Logs each check, then reports
+//! the result to QEMU.
 
 #![no_std]
 #![no_main]
@@ -14,6 +15,7 @@ use core::panic::PanicInfo;
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{gdt, idt};
 use ferux_core::frames::{self, Counts, FRAME_SIZE, Frames, InitError, OutOfFrames};
+use ferux_core::paging;
 use ferux_core::qemu::{self, Outcome};
 use ferux_core::sync::SpinLock;
 use kernel::{error, info, log};
@@ -38,7 +40,10 @@ fn main() -> ! {
     let first_init = frames::init();
     let second_init = frames::init();
     let start = frames::counts();
+    let new_tables = paging::check_new_tables();
+    let after_tables = frames::counts();
     info!("first init: {first_init:?}, second init: {second_init:?}, {start:?}");
+    info!("new page tables: {new_tables:?}, {after_tables:?}");
 
     let mut passed = true;
     let mut check = |name: &str, ok: bool| {
@@ -58,6 +63,8 @@ fn main() -> ! {
         "a second init is refused",
         second_init == Err(InitError::AlreadyInitialized),
     );
+    check("the new page tables pass their checks", new_tables.is_ok());
+    check("their frames are given back", after_tables == start);
     check(
         "the counts match the memory map",
         start.free > 0 && start.free + start.used == usable_frames(),

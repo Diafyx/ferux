@@ -12,7 +12,8 @@ This chapter describes how Ferux starts and how it writes its first output.
 6. `_start` checks the base revision, copies what Limine reported into the kernel image, switches to the [kernel stack](cpu.md#the-kernel-stack), then calls the kernel's main function.
 7. The kernel sets up the serial port and the [screen](console.md), loads its own GDT, TSS and IDT, unmaps the guard page below the kernel stack (see [CPU setup](cpu.md)), and logs what the bootloader reported.
 8. The kernel sets up the [frame allocator](memory.md#the-frame-allocator). If that fails, the boot stops with a panic report.
-9. The kernel starts the [timer](interrupts.md), turns interrupts on, and sets up the [keyboard](keyboard.md). Then it waits for interrupts, and logs each key press.
+9. The kernel builds its own [page tables](memory.md#building-the-page-tables) and checks them. The CPU does not use them yet. If a check fails, the boot stops with a panic report.
+10. The kernel starts the [timer](interrupts.md), turns interrupts on, and sets up the [keyboard](keyboard.md). Then it waits for interrupts, and logs each key press.
 
 ## Limine requests
 
@@ -25,6 +26,7 @@ The kernel asks Limine for information with requests. A request is a structure w
 | Memory map | The physical memory regions and their kinds, such as usable RAM, reserved memory and ACPI tables |
 | Framebuffer | The screen's pixel memory and its format, described in [Framebuffer console](console.md) |
 | Higher-half direct map | The virtual offset at which Limine maps physical memory, described in [Memory](memory.md#page-tables) |
+| Executable address | The physical and the virtual address of the kernel image |
 | Paging mode | No information. The request makes Limine start Ferux with 4-level paging, the only mode that Ferux supports. |
 
 Limine looks for the IDs in the whole kernel image and does not know which crate a request comes from. A `static` with the right numbers needs no `unsafe` code, but Limine writes a pointer into it, or even starts other CPU cores. Two things prevent this:
@@ -43,7 +45,8 @@ The responses are in memory of the kind *bootloader reclaimable*, which an opera
 - the memory map;
 - the bootloader's name and version;
 - the address and the format of the first framebuffer;
-- the offset of the higher-half direct map.
+- the offset of the higher-half direct map;
+- the physical and the virtual address of the kernel image.
 
 After that, Ferux never reads the responses again. The compiler checks this: in `ferux-core`, a reference to a response can exist only during the copy, and a function that would return one does not compile. `ferux_core::boot` gives access only to the copies.
 
@@ -108,8 +111,9 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 [DEBUG] Memory 0x0000000000000000 - 0x0000000000001000 BootloaderReclaimable
 [DEBUG] Memory 0x0000000000001000 - 0x00000000000a0000 Usable
 ...
-[INFO ] Memory map: 33 regions, 202 MiB usable
-[INFO ] Frame allocator: 201 MiB free (51652 frames of 4 KiB)
+[INFO ] Memory map: 32 regions, 201 MiB usable
+[INFO ] Frame allocator: 200 MiB free (51427 frames of 4 KiB)
+[INFO ] Page tables: 20 new tables checked, not in use yet
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
 [INFO ] Keyboard: PS/2, US layout

@@ -18,11 +18,15 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::c_char;
+#[cfg(any(target_os = "none", test))]
+use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{ptr, slice};
 
 use crate::framebuffer::{Channel, Format, Framebuffer};
+#[cfg(target_os = "none")]
+use crate::paging::image::{self, ImageError};
 use crate::sync::SetOnce;
 
 /// The base revision of the protocol that Ferux is written for.
@@ -69,6 +73,7 @@ struct Requests {
     memory_map: Request<MemoryMapResponse>,
     framebuffer: Request<FramebufferResponse>,
     hhdm: Request<HhdmResponse>,
+    executable_address: Request<ExecutableAddressResponse>,
     /// Asks for 4-level paging, the only mode that Ferux's page table code
     /// supports, even on a CPU that has 5-level paging. Ferux does not read
     /// the response. It checks the paging mode in the CPU instead.
@@ -88,6 +93,7 @@ static REQUESTS: Requests = Requests {
     memory_map: Request::new([0x67cf_3d9d_378a_806f, 0xe304_acdf_c50c_3c62]),
     framebuffer: Request::new([0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b]),
     hhdm: Request::new([0x48dc_f1cb_8ad2_b852, 0x6398_4e95_9a98_244b]),
+    executable_address: Request::new([0x71ba_7686_3cc5_5f63, 0xb264_4a48_c516_a487]),
     paging_mode: Request::with_fields(
         [0x95c1_a0ed_ab09_44cb, 0xa4e5_cb38_42f7_488a],
         1,
@@ -207,6 +213,13 @@ struct HhdmResponse {
     offset: u64,
 }
 
+#[repr(C)]
+struct ExecutableAddressResponse {
+    revision: u64,
+    physical_base: u64,
+    virtual_base: u64,
+}
+
 /// The fields of a paging mode request of revision 1.
 #[repr(C)]
 struct PagingModeFields {
@@ -313,22 +326,39 @@ pub fn base_revision() -> u64 {
 }
 
 // Symbols that the linker defines: the start of the kernel image and the end
-// of its last section. Only their addresses are used. The memory at `_end`
-// may not be mapped.
+// of its last section. They have no size, because no Rust variable is there.
+// The memory at `_end` may not be mapped.
 #[cfg(target_os = "none")]
 unsafe extern "C" {
-    static __executable_start: u8;
-    static _end: u8;
+    static __executable_start: [u8; 0];
+    static _end: [u8; 0];
 }
 
 /// Returns the virtual address range of the kernel image in memory, from its
 /// first byte to the end of its last section.
 #[cfg(target_os = "none")]
-pub fn kernel_image() -> core::ops::Range<u64> {
+pub fn kernel_image() -> Range<u64> {
     // Taking the address of a symbol does not read the memory there, so it is
     // safe. The linker defines both symbols for every executable it writes.
     let (start, end) = (&raw const __executable_start, &raw const _end);
     start as u64..end as u64
+}
+
+/// Returns the ELF header and the program headers of the kernel image, which
+/// are its first bytes in memory.
+#[cfg(target_os = "none")]
+pub(crate) fn image_headers() -> Result<&'static [u8], ImageError> {
+    let start = (&raw const __executable_start).cast::<u8>();
+    // SAFETY: The linker puts the ELF header at `__executable_start`, at the
+    // start of the first segment. Limine maps every segment readable. The
+    // header belongs to no Rust variable, and nothing writes to it.
+    let elf_header = unsafe { slice::from_raw_parts(start, image::ELF_HEADER_SIZE) };
+    let len = image::headers_len(elf_header)?;
+    // SAFETY: As above. `headers_len` returns where the program headers end,
+    // as the linker wrote it in the ELF header. They are in the first page of
+    // the same segment, right after the ELF header, and belong to no Rust
+    // variable either.
+    Ok(unsafe { slice::from_raw_parts(start, len) })
 }
 
 /// The copies of what Limine reported. They are in the kernel image, so they
@@ -341,6 +371,7 @@ struct BootInfo {
     /// The name and the version of the bootloader.
     bootloader: Option<(Text, Text)>,
     framebuffer: Option<FramebufferCopy>,
+    executable_address: Option<ExecutableAddress>,
     /// The number of regions in the memory map, or why there is no copy.
     region_count: Result<usize, MemoryMapError>,
     /// The memory map. Only the first `region_count` regions are part of it.
@@ -352,6 +383,7 @@ struct Responses<'a> {
     hhdm: Option<&'a HhdmResponse>,
     bootloader: Option<&'a BootloaderInfoResponse>,
     framebuffer: Option<&'a FramebufferResponse>,
+    executable_address: Option<&'a ExecutableAddressResponse>,
     memory_map: Option<&'a MemoryMapResponse>,
 }
 
@@ -361,6 +393,7 @@ impl<'a> Responses<'a> {
             hhdm: REQUESTS.hhdm.response(memory),
             bootloader: REQUESTS.bootloader_info.response(memory),
             framebuffer: REQUESTS.framebuffer.response(memory),
+            executable_address: REQUESTS.executable_address.response(memory),
             memory_map: REQUESTS.memory_map.response(memory),
         }
     }
@@ -373,6 +406,7 @@ impl BootInfo {
             hhdm_offset: None,
             bootloader: None,
             framebuffer: None,
+            executable_address: None,
             region_count: Err(MemoryMapError::NotProvided),
             regions: [MemoryRegion {
                 base: 0,
@@ -401,6 +435,12 @@ impl BootInfo {
             // SAFETY: The caller guarantees that the pointers are valid.
             unsafe { copy_framebuffer(response) }
         });
+        self.executable_address = responses
+            .executable_address
+            .map(|response| ExecutableAddress {
+                physical_base: response.physical_base,
+                virtual_base: response.virtual_base,
+            });
         self.region_count = match responses.memory_map {
             // SAFETY: The caller guarantees that the pointers are valid.
             Some(response) => unsafe { copy_memory_map(response, &mut self.regions) },
@@ -441,6 +481,20 @@ fn copy_from_bootloader() {
 /// the memory map marks as mapped. It does not cover device registers.
 pub fn hhdm_offset() -> Option<u64> {
     BOOT_INFO.get()?.hhdm_offset
+}
+
+/// Where Limine put the kernel image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutableAddress {
+    /// The physical address of the image, which is in one piece.
+    pub physical_base: u64,
+    /// The virtual address of the image.
+    pub virtual_base: u64,
+}
+
+/// Returns where Limine put the kernel image, if it reported that.
+pub fn executable_address() -> Option<ExecutableAddress> {
+    BOOT_INFO.get()?.executable_address
 }
 
 /// Text that was copied from the bootloader.
@@ -506,7 +560,8 @@ struct FramebufferCopy {
 }
 
 // SAFETY: The pixel memory does not belong to a thread. Only
-// `take_framebuffer` uses the pointer, and only once.
+// `take_framebuffer` reaches the memory through the pointer, and only once.
+// `framebuffer_range` only reads the address.
 unsafe impl Send for FramebufferCopy {}
 
 // SAFETY: As for `Send`. A shared reference only gives a copy of the pointer.
@@ -559,6 +614,15 @@ pub fn take_framebuffer() -> Option<Framebuffer> {
         buffer,
         format: *format,
     })
+}
+
+/// Returns the virtual addresses of the framebuffer that
+/// [`take_framebuffer`] hands out, also if it was handed out already.
+#[cfg(any(target_os = "none", test))]
+pub(crate) fn framebuffer_range() -> Option<Range<u64>> {
+    let FramebufferCopy { address, format } = BOOT_INFO.get()?.framebuffer.as_ref()?;
+    let start = address.as_ptr() as u64;
+    Some(start..start + format.buffer_len() as u64)
 }
 
 /// The only memory model in the Limine protocol: pixels with red, green and
@@ -730,6 +794,7 @@ mod tests {
         assert_eq!(REQUESTS.bootloader_info.id[..2], COMMON_MAGIC);
         assert_eq!(REQUESTS.framebuffer.id[..2], COMMON_MAGIC);
         assert_eq!(REQUESTS.hhdm.id[..2], COMMON_MAGIC);
+        assert_eq!(REQUESTS.executable_address.id[..2], COMMON_MAGIC);
         assert_eq!(REQUESTS.paging_mode.id[..2], COMMON_MAGIC);
     }
 
@@ -797,12 +862,15 @@ mod tests {
         assert!(responses.hhdm.is_none());
         assert!(responses.bootloader.is_none());
         assert!(responses.framebuffer.is_none());
+        assert!(responses.executable_address.is_none());
         assert!(responses.memory_map.is_none());
         // Host tests never make the copy.
         assert!(bootloader_info().is_none());
         assert_eq!(memory_map().err(), Some(MemoryMapError::NotProvided));
         assert!(take_framebuffer().is_none());
+        assert!(framebuffer_range().is_none());
         assert!(hhdm_offset().is_none());
+        assert!(executable_address().is_none());
     }
 
     /// Copies responses that a test made.
@@ -820,11 +888,13 @@ mod tests {
             hhdm: None,
             bootloader: None,
             framebuffer: None,
+            executable_address: None,
             memory_map: None,
         });
         assert!(info.hhdm_offset.is_none());
         assert!(info.bootloader.is_none());
         assert!(info.framebuffer.is_none());
+        assert!(info.executable_address.is_none());
         assert_eq!(info.memory_map(), Err(MemoryMapError::NotProvided));
     }
 
@@ -864,6 +934,11 @@ mod tests {
                     framebuffer_count: 1,
                     framebuffers: framebuffers.as_ptr(),
                 }),
+                executable_address: Some(&ExecutableAddressResponse {
+                    revision: 0,
+                    physical_base: 0xa02_4000,
+                    virtual_base: 0xffff_ffff_8000_0000,
+                }),
                 memory_map: Some(&MemoryMapResponse {
                     revision: 0,
                     entry_count: 2,
@@ -878,6 +953,13 @@ mod tests {
         let framebuffer = info.framebuffer.as_ref().unwrap();
         assert_eq!(framebuffer.address.as_ptr(), address);
         assert_eq!(framebuffer.format.buffer_len(), pixels.len());
+        assert_eq!(
+            info.executable_address,
+            Some(ExecutableAddress {
+                physical_base: 0xa02_4000,
+                virtual_base: 0xffff_ffff_8000_0000,
+            })
+        );
         let region = |base, length, kind| MemoryRegion { base, length, kind };
         assert_eq!(
             info.memory_map().unwrap(),

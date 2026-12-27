@@ -43,14 +43,30 @@ pub(crate) fn page_table_root() -> u64 {
     cr3 & 0x000f_ffff_ffff_f000
 }
 
-/// Whether 5-level paging is on (CR4.LA57).
+/// Returns CR0, which holds the main switches of the CPU.
 #[cfg(target_os = "none")]
-pub(crate) fn five_level_paging() -> bool {
+pub(crate) fn cr0() -> u64 {
+    let cr0: u64;
+    // SAFETY: Reading CR0 only copies it into a register. It does not change
+    // the CPU state, and the kernel runs in ring 0, where it is allowed.
+    unsafe { asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack)) };
+    cr0
+}
+
+/// Returns CR4, which holds switches for CPU extensions.
+#[cfg(target_os = "none")]
+pub(crate) fn cr4() -> u64 {
     let cr4: u64;
     // SAFETY: Reading CR4 only copies it into a register. It does not change
     // the CPU state, and the kernel runs in ring 0, where it is allowed.
     unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack)) };
-    cr4 & (1 << 12) != 0
+    cr4
+}
+
+/// Whether 5-level paging is on (CR4.LA57).
+#[cfg(target_os = "none")]
+pub(crate) fn five_level_paging() -> bool {
+    cr4() & (1 << 12) != 0
 }
 
 /// Removes the translation for the page that holds `address` from the TLB,
@@ -129,14 +145,27 @@ pub(crate) fn page_attribute_table() -> Option<u64> {
     Some(unsafe { read_msr(IA32_PAT) })
 }
 
+/// Returns EFER, the extended feature enable register.
+#[cfg(target_os = "none")]
+pub(crate) fn efer() -> u64 {
+    // SAFETY: Every x86-64 CPU has EFER. Long mode, which the kernel runs
+    // in, is turned on through it.
+    unsafe { read_msr(IA32_EFER) }
+}
+
 /// Whether no-execute page protection is on (EFER.NXE). Without it, bit 63
 /// of a page table entry is reserved and must be 0.
 #[cfg(target_os = "none")]
 pub(crate) fn no_execute_enabled() -> bool {
-    // SAFETY: Every x86-64 CPU has EFER. Long mode, which the kernel runs
-    // in, is turned on through it.
-    let efer = unsafe { read_msr(IA32_EFER) };
-    efer & (1 << 11) != 0
+    efer() & (1 << 11) != 0
+}
+
+/// Whether the CPU has no-execute page protection at all.
+#[cfg(target_os = "none")]
+pub(crate) fn has_no_execute() -> bool {
+    // CPUID leaf 0x80000001, EDX bit 20. Every x86-64 CPU has this leaf,
+    // because it also reports long mode.
+    __cpuid(0x8000_0001).edx & (1 << 20) != 0
 }
 
 /// The number of physical address bits that the CPU supports.

@@ -198,6 +198,20 @@ impl FrameAllocator {
         })
     }
 
+    /// Marks `frames` as free.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own the frames and give them up. Nothing may use their
+    /// memory any more.
+    unsafe fn release(&self, frames: Range<usize>) {
+        let mut state = self.state.lock();
+        let state = state
+            .as_mut()
+            .expect("frames exist only once the allocator is set up");
+        state.bitmap.release(frames);
+    }
+
     fn counts(&self) -> Counts {
         self.state
             .lock()
@@ -281,15 +295,42 @@ impl Frames<'_> {
         // nothing else reads or writes them.
         unsafe { slice::from_raw_parts_mut(self.start, self.count * FRAME_SIZE) }
     }
+
+    /// The contents of the frames as page tables, one in each frame.
+    // Only the kernel builds of `paging` use it.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn tables_mut(&mut self) -> &mut [[u64; FRAME_SIZE / 8]] {
+        // SAFETY: As for `bytes_mut`. A frame is aligned for `u64` and exactly
+        // as large as one table, and every bit pattern is a valid `u64`.
+        unsafe { slice::from_raw_parts_mut(self.start.cast(), self.count) }
+    }
+
+    /// Keeps the first `count` frames and gives the others back.
+    ///
+    /// # Panics
+    ///
+    /// If `count` is 0, or more than there are.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn truncate(&mut self, count: usize) {
+        assert!(
+            (1..=self.count).contains(&count),
+            "cannot keep {count} of {} frames",
+            self.count
+        );
+        let unused = self.first + count..self.first + self.count;
+        self.count = count;
+        // SAFETY: This value owned the frames, and does not cover them any
+        // more, because `count` is smaller now. It is borrowed mutably here, so
+        // no slice of its memory is in use.
+        unsafe { self.allocator.release(unused) };
+    }
 }
 
 impl Drop for Frames<'_> {
     fn drop(&mut self) {
-        let mut state = self.allocator.state.lock();
-        let state = state
-            .as_mut()
-            .expect("frames exist only once the allocator is set up");
-        state.bitmap.release(self.first..self.first + self.count);
+        // SAFETY: This value owns the frames, and nothing can use it after
+        // this. Every slice of its memory borrows it, so none is in use.
+        unsafe { self.allocator.release(self.first..self.first + self.count) };
     }
 }
 
@@ -472,6 +513,49 @@ mod tests {
             assert!(filled(frames.bytes(), 0));
             frames.bytes_mut().fill(0xff);
         }
+    }
+
+    #[test]
+    fn page_tables_cover_all_frames() {
+        let memory = TestMemory::new(&[usable(MIB, 4 * SIZE)]).unwrap();
+        let mut frames = memory.allocator.allocate(3, 1).unwrap();
+        let tables = frames.tables_mut();
+        assert_eq!(tables.len(), 3);
+        assert!(tables.iter().all(|table| table == &[0; 512]));
+        tables[0][0] = 0x0807_0605_0403_0201;
+        tables[2][511] = u64::MAX;
+        let bytes = frames.bytes();
+        assert_eq!(bytes[..8], [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(bytes[3 * FRAME_SIZE - 8..], [0xff; 8]);
+    }
+
+    #[test]
+    fn truncate_gives_the_other_frames_back() {
+        let memory = TestMemory::new(&[usable(MIB, 6 * SIZE)]).unwrap();
+        let allocator = &memory.allocator;
+        let mut frames = allocator.allocate(5, 1).unwrap();
+        frames.bytes_mut().fill(1);
+        frames.truncate(5);
+        assert_eq!(allocator.counts(), Counts { free: 0, used: 6 });
+        frames.truncate(2);
+        assert_eq!(allocator.counts(), Counts { free: 3, used: 3 });
+        assert_eq!(frames.count(), 2);
+        assert_eq!(frames.bytes().len(), 2 * FRAME_SIZE);
+
+        // The other frames get a new owner, and the first two stay.
+        let mut others = allocator.allocate(3, 1).unwrap();
+        assert_eq!(others.physical_address(), MIB + 3 * SIZE);
+        others.bytes_mut().fill(2);
+        assert!(filled(frames.bytes(), 1));
+        drop(frames);
+        assert_eq!(allocator.counts(), Counts { free: 2, used: 4 });
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot keep 0 of 2 frames")]
+    fn truncate_must_keep_a_frame() {
+        let memory = TestMemory::new(&[usable(MIB, 4 * SIZE)]).unwrap();
+        memory.allocator.allocate(2, 1).unwrap().truncate(0);
     }
 
     #[test]

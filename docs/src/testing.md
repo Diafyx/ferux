@@ -48,7 +48,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, bootloader, memory map, frame allocator, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, bootloader, memory map, frame allocator, page tables, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
+| `boot_cpu_max` | The Ferux kernel, on a CPU with every feature that QEMU has | As for `boot`. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |

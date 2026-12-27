@@ -111,6 +111,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Bootloader: Limine ",
         "[INFO ] Memory map: ",
         "[INFO ] Frame allocator: ",
+        "[INFO ] Page tables: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
         "[INFO ] Interrupts enabled",
         "[INFO ] Keyboard: PS/2, US layout",
@@ -170,6 +171,14 @@ const CASES: &[Case] = &[
         name: "boot",
         kernel: Kernel::Main,
         setup: Setup::Plain,
+        expect: BOOT,
+    },
+    // A CPU with every feature that QEMU has, such as 5-level paging and
+    // protections for kernel mode that the default CPU does not have.
+    Case {
+        name: "boot_cpu_max",
+        kernel: Kernel::Main,
+        setup: Setup::QemuArgs(&["-cpu", "max"]),
         expect: BOOT,
     },
     Case {

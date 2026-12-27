@@ -1,6 +1,6 @@
 # CPU setup
 
-This chapter describes the tables that Ferux sets up in the CPU at boot, the kernel stack, and how Ferux handles CPU exceptions. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that a later version of Ferux reuses, and with no Interrupt Descriptor Table (IDT). So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs`, `ferux-core/src/cpu/idt.rs` and `ferux-core/src/stack.rs`.
+This chapter describes the tables that Ferux sets up in the CPU at boot, the kernel stack, and how Ferux handles CPU exceptions. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that Ferux [reuses](memory.md#reusing-the-bootloaders-memory) later in the boot, and with no Interrupt Descriptor Table (IDT). So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs`, `ferux-core/src/cpu/idt.rs` and `ferux-core/src/stack.rs`.
 
 ## The Global Descriptor Table
 

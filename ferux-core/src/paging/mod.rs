@@ -497,6 +497,12 @@ fn compare_with_active(
     Ok(())
 }
 
+/// Whether the CPU uses the page tables that [`init`] built.
+#[cfg(target_os = "none")]
+pub(crate) fn own_tables_active() -> bool {
+    EDITS.lock().own_tables
+}
+
 /// Returns the page that `address` is in, or `None` if it is not mapped. The
 /// answer is what the active page tables say now.
 ///
@@ -616,10 +622,12 @@ impl Tables for DirectMapTables {
     unsafe fn read(&self, table: u64, index: usize) -> u64 {
         // SAFETY: The caller guarantees that `table` is a page table and that
         // `index` is inside it. Limine's tables are in bootloader-reclaimable
-        // memory, and Ferux's own are in usable memory. The direct map covers
-        // both, in Limine's tables and in Ferux's, so the entry is mapped and
-        // 8-byte aligned. The read is volatile, because the CPU writes the
-        // accessed and dirty bits of entries.
+        // memory. Ferux's own are in frames from the frame allocator, which are
+        // in usable memory or, once Ferux reuses it, in bootloader-reclaimable
+        // memory. The direct map covers both kinds, in Limine's tables and in
+        // Ferux's, so the entry is mapped and 8-byte aligned. The read is
+        // volatile, because the CPU writes the accessed and dirty bits of
+        // entries.
         unsafe { ptr::read_volatile(self.entry(table, index)) }
     }
 }

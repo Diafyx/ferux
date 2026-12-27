@@ -1,7 +1,9 @@
 //! Ordinary memory in place of physical memory, for the unit tests.
 
-use super::{FRAME_SIZE, FrameAllocator, InitError};
-use crate::boot::{MemoryKind, MemoryRegion};
+use core::slice;
+
+use super::{FRAME_SIZE, FrameAllocator, InitError, ReclaimError};
+use crate::boot::{BootloaderMemory, MemoryKind, MemoryRegion};
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const SIZE: u64 = FRAME_SIZE as u64;
@@ -12,6 +14,10 @@ pub(crate) fn region(base: u64, length: u64, kind: MemoryKind) -> MemoryRegion {
 
 pub(crate) fn usable(base: u64, length: u64) -> MemoryRegion {
     region(base, length, MemoryKind::Usable)
+}
+
+pub(crate) fn reclaimable(base: u64, length: u64) -> MemoryRegion {
+    region(base, length, MemoryKind::BootloaderReclaimable)
 }
 
 /// Whether every byte of some frames is `value`. Comparing whole frames is
@@ -35,15 +41,15 @@ pub(crate) const OLD: u8 = 0xaa;
 pub(crate) struct TestMemory {
     pub(crate) allocator: FrameAllocator,
     pub(crate) start: *mut u8,
-    // The allocator uses these pages through `start`.
-    _pages: Vec<Page>,
+    /// The allocator uses the contents of these pages through `start`.
+    pages: Vec<Page>,
 }
 
 pub(crate) const PAGES: usize = 16;
 
 impl TestMemory {
-    /// Every usable region in `regions` must be in the `PAGES` frames at
-    /// 1 MiB, or below 1 MiB.
+    /// Every usable or reclaimable region in `regions` must be in the `PAGES`
+    /// frames at 1 MiB, or below 1 MiB.
     pub(crate) fn new(regions: &[MemoryRegion]) -> Result<Self, InitError> {
         Self::with_pages(regions, PAGES)
     }
@@ -59,7 +65,8 @@ impl TestMemory {
     /// The same as `new`, with `count` frames in place of `PAGES`.
     fn with_pages(regions: &[MemoryRegion], count: usize) -> Result<Self, InitError> {
         let end = MIB + count as u64 * SIZE;
-        for region in regions.iter().filter(|r| r.kind == MemoryKind::Usable) {
+        let kinds = [MemoryKind::Usable, MemoryKind::BootloaderReclaimable];
+        for region in regions.iter().filter(|r| kinds.contains(&r.kind)) {
             assert!(region.base + region.length <= end);
         }
         let mut pages = vec![
@@ -78,8 +85,26 @@ impl TestMemory {
         Ok(Self {
             allocator,
             start,
-            _pages: pages,
+            pages,
         })
+    }
+
+    /// `regions` must be the ones that `new` got. Call it only once.
+    pub(crate) fn reclaim(&self, regions: &[MemoryRegion]) -> Result<usize, ReclaimError> {
+        // SAFETY: The memory is in `pages`, as `new` checked, where no
+        // bootloader left anything. Each test makes only one value for it.
+        let memory = unsafe { BootloaderMemory::new() };
+        // SAFETY: As in `with_pages`, for the reclaimable regions, which the
+        // allocator has not used before.
+        unsafe { self.allocator.reclaim(regions.iter().copied(), memory) }
+    }
+
+    /// The contents of page `page`, which must not be in a frame.
+    pub(crate) fn page(&self, page: usize) -> &[u8] {
+        assert!(page < self.pages.len());
+        // SAFETY: The pointer is to a page that `self` owns and that no frame
+        // covers, so nothing writes to it.
+        unsafe { slice::from_raw_parts(self.start.add(page * FRAME_SIZE), FRAME_SIZE) }
     }
 
     /// Where physical address 0 would be. Adding the address of a frame gives a

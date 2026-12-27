@@ -10,7 +10,7 @@ The kernel calls `ferux_core::frames::init()` once at boot, which reads the [cop
 
 These frames can be handed out:
 
-- Only frames in *usable* regions of the memory map. A frame that is only partly in a usable region is left out.
+- Only frames in *usable* regions of the memory map and, later in the boot, in [regions that the bootloader used](#reusing-the-bootloaders-memory). A frame that is only partly in such a region is left out.
 - Only frames at or above 1 MiB. Other CPU cores start in 16-bit mode and need memory below that, so Ferux keeps it for them.
 
 Limine guarantees that a usable region overlaps no other region. Ferux checks this anyway and refuses the memory map otherwise, because a mistake there would hand out memory that is in use.
@@ -33,7 +33,7 @@ A `Frames` value is the only way to reach its memory. `bytes()` and `bytes_mut()
 
 ### The bitmap
 
-The allocator has one bit for each frame, from physical address 0 to the end of the last usable frame. A set bit means free. Memory that is not usable has clear bits, the same as frames in use.
+The allocator has one bit for each frame, from physical address 0 to the end of the last frame that is usable or that the bootloader used. A set bit means free. Memory that cannot be handed out has clear bits, the same as frames in use.
 
 The bitmap needs 32 KiB for each GiB of physical addresses. Its size depends on the machine, so it cannot be part of the kernel image. `init` puts it at the start of the first usable region that is large enough, and never hands out its frames.
 
@@ -41,9 +41,33 @@ A search takes the first free frames that fit. It looks at 64 frames at a time, 
 
 Only the code that touches memory needs `unsafe`: placing the bitmap, filling frames with zeros, and giving access to their contents. The bookkeeping in `ferux-core/src/bitmap.rs` has none.
 
+### Reusing the bootloader's memory
+
+Limine and the firmware used some memory before Ferux started: for the responses, the first stack, a GDT, page tables, and code and data of the firmware's boot phase. The memory map calls it *bootloader reclaimable*. In QEMU, it is tens of MiB.
+
+`frames::reclaim_bootloader_memory()` adds this memory to the free frames and returns how many frames that is. The kernel calls it once, right after the switch to its own page tables. The rules are the same as for usable memory: only whole frames, none below 1 MiB, and none of it is used if one of the regions overlaps another region.
+
+Data that is still needed would be overwritten. This is why nothing needs it:
+
+| What Limine left there | What Ferux uses instead | What makes sure of it |
+|---|---|---|
+| The responses | [Copies](boot.md#copies-of-the-responses) in the kernel image | The function takes the only value of the type `BootloaderMemory`. Every reference to a response borrows that value, so the compiler refuses any use after this point. |
+| The first stack | The [kernel stack](cpu.md#the-kernel-stack) | The entry point switches for good. `paging::init` checks the stack pointer. |
+| The GDT | Ferux's own [GDT](cpu.md#the-global-descriptor-table) | The function asks the CPU for the address of the active GDT. It is refused if that is outside the kernel image. |
+| The page tables | Ferux's own page tables | The function is refused before the switch. |
+
+Limine starts no other CPU cores, because Ferux does not ask for them. If it did, those cores would wait on stacks in this memory.
+
+Limine also turns off the IOMMUs, which translate the addresses that devices use. Their tables may be in this memory too. Limine keeps them on only if a kernel asks for that, and Ferux does not.
+
+The firmware must stop using this memory when its boot services end. Ferux cannot check that.
+
+A request from another crate could change this: it could make Limine start the other CPU cores, or give that crate a pointer into this memory. [Limine requests](boot.md#limine-requests) describes how Ferux makes sure that Limine ignores such requests.
+
+ACPI tables have a kind of their own in the memory map. Ferux does not reuse them.
+
 ### Not supported yet
 
-- Memory that the bootloader used stays reserved, although most of it could be reused after the boot. Ferux has [copied](boot.md#copies-of-the-responses) all data that it needs from there and has page tables of its own.
 - All CPU cores will share one lock and one bitmap. Ferux runs on one core for now.
 
 ## Page tables
@@ -82,7 +106,7 @@ Limine chooses the HHDM offset, and Ferux keeps it. So a pointer into the direct
 | Physical memory | In the direct map |
 |---|---|
 | Usable memory | Read, write |
-| Bootloader-reclaimable memory | Read, write. Nothing uses it yet. |
+| Bootloader-reclaimable memory | Read, write. The frame allocator hands it out later in the boot. |
 | The framebuffer | Read, write, and *write-combining*: the CPU collects writes and sends them together, which makes drawing faster |
 | The kernel image | Variables: read, write. Code and constants: read. |
 | Everything else, such as ACPI tables and reserved memory | Not mapped |
@@ -203,7 +227,7 @@ One lock makes sure that only one edit runs at a time, and none during the switc
 
 ## Testing
 
-The unit tests of the frame allocator use ordinary memory in place of physical memory. They cover memory maps that QEMU does not have: gaps, regions that are not aligned, very small regions, overlaps, and no usable memory. One test compares the bitmap with a simple list over 20,000 requests, and another allocates and frees from four threads. They also run [under Miri](testing.md#unit-tests-under-miri).
+The unit tests of the frame allocator use ordinary memory in place of physical memory. They cover memory maps that QEMU does not have: gaps, regions that are not aligned, very small regions, overlaps, no usable memory, and memory of the bootloader next to usable memory or far above it. One test compares the bitmap with a simple list over 20,000 requests, and another allocates and frees from four threads. They also run [under Miri](testing.md#unit-tests-under-miri).
 
 For the page tables, the unit tests build and read tables in ordinary memory. They use the memory map of QEMU, one with 1 TiB, and random ones that are compared with a simple list. They check the entry encoding, the CPU checks, the ELF program headers, where large pages fit, and that every refused edit writes nothing. The two checks before the switch have tests of their own: each one gets tables with one mistake, for every kind of mistake, and must find it. Doc tests check that a `static` guard page compiles and that a `'static` reference to a constant one does not.
 
@@ -212,6 +236,7 @@ The unit tests of kernel memory use the real frame allocator, page tables in ord
 | Test kernel | Checks |
 |---|---|
 | `frames` | Every frame is allocated and written to, keeps its own contents, and is freed, twice. Each one is usable memory filled with zeros, and the counts match the memory map. 512 frames in a row are aligned to 2 MiB. Allocating before `init`, a second `init` and a request that is too large are refused. |
+| `reclaim_memory` | The bootloader's memory is refused on its GDT and on its page tables, then added once. The number of free frames grows by exactly the frames in the memory map. Every frame is then allocated and overwritten. After that, the boot information and the page tables are unchanged, the timer ticks, the screen scrolls, a breakpoint continues, a panic prints its report, and nothing else has written to the frames. |
 | `device_page` | A device page before the switch, an address that is not page-aligned, one that is too high for the CPU and a usable memory page are refused. The local APIC page is mapped in the range for kernel memory, uncached and not executable, with a guard page on each side. A second mapping has another address, and both read the same version register of an integrated local APIC. |
 | `guard_page` | The guard pages are not among the constants. One is unmapped once, a second unmap is refused, and Ferux's own page tables leave the page out. Another one is read, unmapped after the switch, and read again. The second read gives a page fault report with the page's address in CR2. |
 | `address_space` | On Ferux's own page tables, no page is writable and executable, for programs, or in the lower half. Code, constants and variables have the right access at both of their addresses. All usable and reclaimable memory is mapped, the framebuffer is write-combining, only the local APIC is uncached, it is the only page in the range for kernel memory, and the direct map has no other memory. Every other page belongs to the kernel image. The guard page is not mapped at either address. A second `init` is refused. |

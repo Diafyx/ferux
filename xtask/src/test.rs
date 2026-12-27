@@ -122,6 +122,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Memory map: ",
         "[INFO ] Frame allocator: ",
         "[INFO ] Page tables: Ferux's own, ",
+        "[INFO ] Bootloader memory: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
         "[INFO ] Interrupts enabled",
         "[INFO ] Keyboard: PS/2, US layout",
@@ -133,6 +134,7 @@ const BOOT: Expect = Expect::Output {
         "[WARN ]",
         "KERNEL PANIC",
         "Frame allocator: 0 MiB",
+        "Bootloader memory: 0 MiB",
     ],
 };
 
@@ -358,6 +360,22 @@ const CASES: &[Case] = &[
         kernel: Kernel::Test("frames"),
         setup: Setup::Plain,
         expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    // The panic at the end shows that a report still works. If a check fails,
+    // the kernel ends QEMU instead.
+    Case {
+        name: "reclaim_memory",
+        kernel: Kernel::Test("reclaim_memory"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] all checks passed\n",
+                "KERNEL PANIC: panic after the memory was reused\n",
+                "  at ",
+                "reclaim_memory.rs:",
+            ],
+            forbidden: &["[ERROR]"],
+        },
     },
     Case {
         name: "address_space",

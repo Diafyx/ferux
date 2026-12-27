@@ -1,8 +1,8 @@
 //! Test kernel: the boot information is complete, and is in the kernel image.
 //!
-//! The entry point copies what the bootloader reported, because Ferux wants to
-//! reuse the memory that the bootloader's data is in. Checks the copies. Logs
-//! each check, then reports the result to QEMU.
+//! The entry point copies what the bootloader reported, because Ferux reuses
+//! the memory that the bootloader's data is in. Checks the copies. Logs each
+//! check, then reports the result to QEMU.
 
 #![no_std]
 #![no_main]

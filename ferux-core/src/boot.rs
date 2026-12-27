@@ -8,13 +8,17 @@
 //!
 //! The kernel defines its entry point with [`entry_point!`](crate::entry_point).
 //!
-//! The responses are in memory that Ferux wants to reuse. So the entry point
+//! The responses are in memory that Ferux reuses later. So the entry point
 //! copies everything that Ferux needs into the kernel image, before the
 //! kernel's main function runs, and never reads the responses again. The
 //! compiler checks this: a reference to a response borrows a value of the
-//! private type `BootloaderMemory`, which does not exist after the copy. The
-//! functions of this module give access only to the copies. Until the copies
-//! are complete, they behave as if Limine had not answered.
+//! private type `BootloaderMemory`. The functions of this module give access
+//! only to the copies. Until the copies are complete, they behave as if Limine
+//! had not answered.
+//!
+//! The frame allocator takes the `BootloaderMemory` value before it reuses the
+//! memory (see `frames::reclaim_bootloader_memory`), so no code can read a
+//! response after that.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_char;
@@ -27,7 +31,7 @@ use core::{ptr, slice};
 use crate::framebuffer::{Channel, Format, Framebuffer};
 #[cfg(target_os = "none")]
 use crate::paging::image::{self, ImageError};
-use crate::sync::SetOnce;
+use crate::sync::{SetOnce, SpinLock};
 
 /// The base revision of the protocol that Ferux is written for.
 const BASE_REVISION: u64 = 6;
@@ -171,19 +175,35 @@ impl<T, F> Request<T, F> {
 /// the kind bootloader reclaimable.
 ///
 /// Every reference to a response borrows this value. So once it is gone, the
-/// compiler accepts no code that still uses a response.
-struct BootloaderMemory {
+/// compiler accepts no code that still uses a response. The frame allocator
+/// asks for the value itself before it reuses the memory. It cannot be copied,
+/// so that happens only once.
+pub(crate) struct BootloaderMemory {
     _private: (),
 }
 
 impl BootloaderMemory {
     /// # Safety
     ///
-    /// Until the value is dropped, bootloader-reclaimable memory must not be
-    /// reused, and nothing may write to the responses in it.
-    unsafe fn new() -> Self {
+    /// There must be no other value of this type for the same memory, now or
+    /// later. Until the value is dropped or given to the frame allocator,
+    /// bootloader-reclaimable memory must not be reused, and nothing may write
+    /// to the responses in it.
+    pub(crate) unsafe fn new() -> Self {
         Self { _private: () }
     }
+}
+
+/// The value for the memory that Limine used, from the end of the copy until
+/// [`take_bootloader_memory`] hands it out.
+static BOOTLOADER_MEMORY: SpinLock<Option<BootloaderMemory>> = SpinLock::new(None);
+
+/// Gives up the right to read the responses, so that the memory they are in
+/// can be reused. Returns `None` before the copy is made, and on every call
+/// after the first one that returned a value.
+#[cfg(any(target_os = "none", test))]
+pub(crate) fn take_bootloader_memory() -> Option<BootloaderMemory> {
+    BOOTLOADER_MEMORY.lock().take()
 }
 
 #[repr(C)]
@@ -459,9 +479,10 @@ impl BootInfo {
 /// before the kernel's main function. A second call panics and reads nothing.
 fn copy_from_bootloader() {
     let result = BOOT_INFO.set(|info| {
-        // SAFETY: `set` runs this closure only once, before the kernel's
-        // main function, and `memory` is gone at its end. Nothing reuses the
-        // bootloader's memory or writes to the responses before that.
+        // SAFETY: `set` runs this closure only once, so this is the only
+        // value for this memory. Only the frame allocator reuses the memory,
+        // and it asks for the value first. Nothing writes to the responses
+        // before that.
         let memory = unsafe { BootloaderMemory::new() };
         let responses = Responses::read(&memory);
         // SAFETY: Limine set the pointers in the responses as the protocol
@@ -470,6 +491,7 @@ fn copy_from_bootloader() {
         // as `memory` exists, and nothing writes to it. `copy` does not read
         // the pixel memory.
         unsafe { info.copy(&responses) };
+        *BOOTLOADER_MEMORY.lock() = Some(memory);
     });
     result.expect("the boot information is copied only once");
 }
@@ -870,6 +892,7 @@ mod tests {
         assert!(responses.executable_address.is_none());
         assert!(responses.memory_map.is_none());
         // Host tests never make the copy.
+        assert!(take_bootloader_memory().is_none());
         assert!(bootloader_info().is_none());
         assert_eq!(memory_map().err(), Some(MemoryMapError::NotProvided));
         assert!(take_framebuffer().is_none());

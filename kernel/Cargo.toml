@@ -110,6 +110,11 @@ harness = false
 test = false
 
 [[test]]
+name = "reclaim_memory"
+harness = false
+test = false
+
+[[test]]
 name = "address_space"
 harness = false
 test = false

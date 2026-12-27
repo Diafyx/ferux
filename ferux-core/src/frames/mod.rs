@@ -9,12 +9,15 @@
 //! memory, and dropping it gives the frames back. So safe code cannot use
 //! frames after it gave them back, and cannot give them back twice.
 //!
+//! Only `paging` goes another way: a page table entry can own a frame in place
+//! of the `Frames` value.
+//!
 //! The allocator keeps one bit for each frame in a bitmap, which is in
 //! usable memory itself. Ferux reaches frames through the higher-half direct
 //! map, which has the same offset in Limine's page tables and in Ferux's own.
 
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 
 use core::ops::Range;
 use core::{ptr, slice};
@@ -61,7 +64,8 @@ pub struct Counts {
     pub used: usize,
 }
 
-static ALLOCATOR: FrameAllocator = FrameAllocator::new();
+/// The frame allocator of the kernel.
+pub(crate) static ALLOCATOR: FrameAllocator = FrameAllocator::new();
 
 /// Sets up the frame allocator from the memory map. It can succeed only once.
 pub fn init() -> Result<(), InitError> {
@@ -102,7 +106,7 @@ pub fn counts() -> Counts {
 }
 
 /// A frame allocator. Ferux has one, in a static. Unit tests make their own.
-struct FrameAllocator {
+pub(crate) struct FrameAllocator {
     /// `None` until `init` succeeds.
     state: SpinLock<Option<State>>,
 }
@@ -176,7 +180,8 @@ impl FrameAllocator {
         Ok(())
     }
 
-    fn allocate(&self, count: usize, align: usize) -> Result<Frames<'_>, OutOfFrames> {
+    /// See [`allocate_contiguous`].
+    pub(crate) fn allocate(&self, count: usize, align: usize) -> Result<Frames<'_>, OutOfFrames> {
         assert!(count > 0, "a request needs at least one frame");
         assert!(align > 0, "the alignment must be at least one frame");
         let (first, start) = {
@@ -214,7 +219,30 @@ impl FrameAllocator {
         state.bitmap.release(frames);
     }
 
-    fn counts(&self) -> Counts {
+    /// Gives back one frame whose owner was forgotten with
+    /// [`core::mem::forget`], by its physical address.
+    ///
+    /// # Panics
+    ///
+    /// If the frame is free already.
+    ///
+    /// # Safety
+    ///
+    /// The address must be that of a frame from this allocator. Its [`Frames`]
+    /// value must have been forgotten, and the frame not given back since then.
+    /// Nothing may be able to reach its memory any more, also not through a
+    /// translation that the CPU has cached.
+    // Only `paging::range` uses it, which host builds do not have.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) unsafe fn free(&self, address: u64) {
+        let frame = address as usize / FRAME_SIZE;
+        // SAFETY: The caller guarantees that the frame has no owner any more,
+        // was not given back yet, and that nothing can reach its memory.
+        unsafe { self.release(frame..frame + 1) };
+    }
+
+    /// See [`counts`].
+    pub(crate) fn counts(&self) -> Counts {
         self.state
             .lock()
             .as_ref()
@@ -558,6 +586,22 @@ mod tests {
     fn truncate_must_keep_a_frame() {
         let memory = TestMemory::new(&[usable(MIB, 4 * SIZE)]).unwrap();
         memory.allocator.allocate(2, 1).unwrap().truncate(0);
+    }
+
+    #[test]
+    fn a_forgotten_frame_can_be_freed_by_its_address() {
+        let memory = TestMemory::new(&[usable(MIB, 4 * SIZE)]).unwrap();
+        let allocator = &memory.allocator;
+        let frames = [(); 3].map(|()| allocator.allocate(1, 1).unwrap());
+        let address = frames[1].physical_address();
+        std::mem::forget(frames);
+        assert_eq!(allocator.counts(), Counts { free: 0, used: 4 });
+        // SAFETY: The frame is from this allocator, its owner was forgotten
+        // above, and nothing uses its memory.
+        unsafe { allocator.free(address) };
+        assert_eq!(allocator.counts(), Counts { free: 1, used: 3 });
+        let again = allocator.allocate(1, 1).unwrap();
+        assert_eq!(again.physical_address(), address);
     }
 
     #[test]

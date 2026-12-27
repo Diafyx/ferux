@@ -68,6 +68,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `guard_page` | `kernel/tests/guard_page.rs` | A guard page that is unmapped before the switch to Ferux's own page tables stays unmapped. One that is unmapped after it gives a page fault with its address in CR2. |
 | `frames` | `kernel/tests/frames.rs` | Every frame of physical memory is allocated, written to, checked and freed, twice. See [Memory](memory.md#testing). |
 | `address_space` | `kernel/tests/address_space.rs` | Ferux's own page tables map what they should, with the right access, and nothing else. See [Memory](memory.md#testing). |
+| `pages` | `kernel/tests/pages.rs` | Kernel memory can be allocated, used and given back, and no frame is lost. See [Memory](memory.md#testing). |
+| `page_after_free` | `kernel/tests/page_after_free.rs` | A read of kernel memory that was given back gives a page fault with its address in CR2. |
 | `write_code` | `kernel/tests/write_code.rs` | A write to a function gives a page fault. |
 | `write_constant` | `kernel/tests/write_constant.rs` | A write to a constant gives a page fault. |
 | `write_constant_direct_map` | `kernel/tests/write_constant_direct_map.rs` | The same write through the direct map gives a page fault too. |

@@ -1,6 +1,6 @@
 # Memory
 
-This chapter describes how Ferux hands out physical memory, and the page tables that decide which virtual addresses lead to it.
+This chapter describes how Ferux hands out physical memory, the page tables that decide which virtual addresses lead to it, and how the kernel gets memory of its own.
 
 ## The frame allocator
 
@@ -71,6 +71,7 @@ Ferux's own page tables map these ranges. No other address is mapped.
 |---|---|---|
 | Below `0x0000800000000000` | Nothing. This half is for programs. | None |
 | From the HHDM offset, `0xffff800000000000` in QEMU | The *higher-half direct map* (HHDM): physical address `p` is at virtual address `HHDM offset + p` | See the next table |
+| 1 GiB from `0xffffff0000000000` | [Kernel memory](#kernel-memory). Empty at the switch. | Read, write |
 | From `0xffffffff80000000` or above | The kernel image: headers and constants | Read |
 | | The kernel image: code | Read, execute |
 | | The kernel image: constants that hold addresses | Read |
@@ -103,14 +104,63 @@ The kernel calls `ferux_core::paging::init()` once, after the frame allocator is
 1. **The CPU.** No-execute protection and write protection in the kernel must be on, 5-level paging, global pages and process-context identifiers off, and the page attribute table (PAT) must have the caching types that Ferux uses. The Limine protocol guarantees this on every CPU that has no-execute protection and a PAT.
 2. **The kernel image.** The ELF program headers at the start of the image say which pages have code, constants and variables. Limine reports the physical address. Every page in the headers must be mapped now, except the guard pages that Ferux unmapped.
 3. **Building.** The tables are built in a block of frames that the CPU does not use yet. If the block is too small, `init` tries again with one twice as large, and at the end gives back the frames that it does not need. Mapping a page twice is an error. This part has no `unsafe` code.
-4. **The check against the plan.** The finished tables are read again, the way the CPU reads them. Every page that was asked for must be there, with the right address, access and caching type. No page may be both writable and executable, and there must be no other page.
+4. **The check against the plan.** The finished tables are read again, the way the CPU reads them. Every page that was asked for must be there, with the right address, access and caching type. No page may be both writable and executable, and there must be no other page. The table for kernel memory must be there and empty.
 5. **The check without the plan.** The plan can be wrong too, for example if a segment ends one page early. So the new tables are also compared with the active ones. Every page of the kernel image must lead to the same memory with the same access as before, except for the changes above. In the direct map, the same memory must not give more rights. The code that makes the switch, the kernel stack, the GDT, the TSS, the IDT, the exception stacks, all memory of the frame allocator and of the bootloader, and the framebuffer must be mapped as their use needs it.
 
 Then `init` writes the address of the new top-level table to CR3. Every address in use leads to the same memory as before, so the code runs on. The write also drops all old translations from the TLB. The frames of the page tables are never given back.
 
 `paging::lookup(address)` returns the page that an address is in, as the active tables say, and `paging::for_each_page` goes through all of them. The test kernels use both.
 
-After the switch, two small edits are possible: map one page of device registers, and unmap a guard page.
+After the switch, the page tables change in three places: [kernel memory](#kernel-memory) is mapped and unmapped, a page of [device registers](#device-registers) is mapped, and a [guard page](#guard-pages) is unmapped. No entry of the top-level table changes any more.
+
+## Kernel memory
+
+A frame is one page of physical memory, and frames in a row are hard to find once memory has been in use for a while. Kernel memory solves this: its pages are in a row for the kernel, while their frames can be anywhere.
+
+`ferux_core::paging::pages::allocate(count, guards)` returns `count` pages as a `Pages` value, or an error. A `count` of 0 is a mistake in the caller, so it panics.
+
+| Error | Meaning |
+|---|---|
+| `OutOfFrames` | There are not enough free frames for the pages and their page tables. |
+| `OutOfAddresses` | There are not enough free addresses in a row. Before `paging::init`, there are none. |
+
+If a request fails halfway, everything that it did is undone. Only page tables that it added stay, and later requests use them.
+
+A `Pages` value has these rules:
+
+- **It has one owner.** Dropping the value gives the memory back. `bytes()` and `bytes_mut()` borrow the value, so safe code cannot use the memory after that.
+- **It starts as zeros**, because the frame allocator fills every frame with zeros.
+- **It is writable and never executable.**
+- **It can have guard pages.** With `Guards::Around`, the addresses of one page before and one page after are reserved and never mapped. So an access just past either end causes a page fault. Guard pages use no memory. With `Guards::None`, other pages may come right before and after.
+- **It can be given up and taken back.** `into_raw` returns a pointer and leaves the pages mapped. `Pages::from_raw` makes an owner again. It is `unsafe`, because the caller has to pass the same address, count and guards, and only once.
+
+The functions need no heap, so a heap can be built on top of them. They work with interrupts on and off. Handlers of exceptions and of non-maskable interrupts must not call them or drop a `Pages` value, because the code that they stopped could hold one of the locks. Other interrupts are off while a lock is held.
+
+### The range
+
+Kernel memory has a range of 1 GiB at `0xffffff0000000000`. A bitmap has one bit for each page, 32 KiB in all, and uses the same code as [the frame allocator](#the-bitmap). A request takes the first free addresses that fit.
+
+The range has entry 510 of the top-level table to itself. `paging::init` adds the level 3 table for it, which is empty at first. So no entry of the top-level table has to change later. Tables at level 2 and 1 are added when a request needs them, and stay for the rest of the run. For the whole range, they take at most 513 frames, about 2 MiB.
+
+### Giving memory back
+
+The CPU keeps translations in the TLB, also when the page table entry has changed. If a frame got a new owner while the TLB still has its old address, two owners would share it. So the order matters when pages are given back:
+
+1. Clear the page table entries.
+2. Flush each page from the TLB with `invlpg`.
+3. Give the frames back to the frame allocator.
+4. Make the addresses free.
+
+Steps 1 to 3 are done for up to 64 pages at a time. The lock of the page tables is held for steps 1 and 2, and interrupts are off during that time.
+
+`invlpg` also drops what the CPU has cached from the upper levels. New pages need no flush, because the CPU never caches an entry that is not present.
+
+Three locks are involved. The frame allocator may be called while the page tables are locked, but not the other way around. The lock of the addresses is never held together with another one.
+
+### Not supported yet
+
+- Pages cannot grow or shrink.
+- With more than one CPU core, the other cores have to flush their TLBs too before a frame is given back.
 
 ## Device registers
 
@@ -144,7 +194,9 @@ A guard page can be unmapped before or after the switch to Ferux's own page tabl
 
 ## How the edits are checked
 
-Both edits walk the tables from the top-level table down. Every entry on the way must be present and must not map a large page. The entry that an edit changes is checked first: the level 2 entry for the device page slot must be empty, a device page entry must be empty, and a guard page entry must be present. Only then is the entry written. One lock makes sure that only one edit runs at a time, and none during the switch.
+The two edits for device registers and guard pages walk the tables from the top-level table down. Every entry on the way must be present and must not map a large page. The entry that an edit changes is checked first: the level 2 entry for the device page slot must be empty, a device page entry must be empty, and a guard page entry must be present. Only then is the entry written. One lock makes sure that only one edit runs at a time, and none during the switch. Kernel memory uses the same lock.
+
+The entry of a page in kernel memory must be empty before it is mapped, and present before it is unmapped. Anything else means that the bookkeeping is wrong, so it is a panic.
 
 ## Testing
 
@@ -152,11 +204,15 @@ The unit tests of the frame allocator use ordinary memory in place of physical m
 
 For the page tables, the unit tests build and read tables in ordinary memory. They use the memory map of QEMU, one with 1 TiB, and random ones that are compared with a simple list. They check the entry encoding, the CPU checks, the ELF program headers, where large pages fit, and that every refused edit writes nothing. The two checks before the switch have tests of their own: each one gets tables with one mistake, for every kind of mistake, and must find it. Doc tests check that a `static` guard page compiles and that a `'static` reference to a constant one does not.
 
+The unit tests of kernel memory use the real frame allocator, page tables in ordinary memory, and a list in place of the TLB. They check the order of the steps above, let requests fail at every possible point and compare the state before and after, and allocate and free from four threads.
+
 | Test kernel | Checks |
 |---|---|
 | `frames` | Every frame is allocated and written to, keeps its own contents, and is freed, twice. Each one is usable memory filled with zeros, and the counts match the memory map. 512 frames in a row are aligned to 2 MiB. Allocating before `init`, a second `init` and a request that is too large are refused. |
 | `device_page` | An address that is not page-aligned and a usable memory page are refused. The local APIC page is mapped after the kernel image, uncached and not executable, the next one in the next slot, and the version register reads as an integrated local APIC. |
 | `guard_page` | The guard pages are not among the constants. One is unmapped once, a second unmap is refused, and Ferux's own page tables leave the page out. Another one is read, unmapped after the switch, and read again. The second read gives a page fault report with the page's address in CR2. |
 | `address_space` | On Ferux's own page tables, no page is writable and executable, for programs, or in the lower half. Code, constants and variables have the right access at both of their addresses. All usable and reclaimable memory is mapped, the framebuffer is write-combining, only the local APIC is uncached, the direct map has no other memory, and above it there are only the kernel image and the local APIC. The guard page is not mapped at either address. A second `init` is refused. |
+| `pages` | Kernel memory has the right access and holds zeros, while its frames are not in a row. Guard pages are not mapped. After 500 rounds of allocating and freeing, no frame is lost. An address that is used again leads to its new frame. A request for all free memory fails and is undone, and requests that are larger than the range are refused. |
+| `page_after_free` | A read of kernel memory that was given back gives a page fault report with error code `0x0`, a read of a page that is not mapped. |
 | `write_code`, `write_constant`, `write_constant_direct_map` | A write to code, to a constant, and to a constant through the direct map gives a page fault report with error code `0x3`, a write to a page that is mapped. |
 | `run_data`, `run_direct_map` | A jump to a variable and to a frame in the direct map gives a page fault report with error code `0x11`, an instruction fetch from a page that is mapped. |

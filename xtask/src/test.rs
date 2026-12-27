@@ -366,6 +366,18 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "pages",
+        kernel: Kernel::Test("pages"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "page_after_free",
+        kernel: Kernel::Test("page_after_free"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
         name: "write_code",
         kernel: Kernel::Test("write_code"),
         setup: Setup::Plain,

@@ -7,6 +7,7 @@ use core::ops::Range;
 
 use super::entry::{Access, Cache};
 use super::image::Image;
+use super::walk::table_index;
 use super::{Hex, InitError, PAGE_SIZE};
 use crate::boot::{MemoryKind, MemoryRegion};
 
@@ -15,8 +16,18 @@ use crate::boot::{MemoryKind, MemoryRegion};
 const HIGHER_HALF: u64 = 0xffff_8000_0000_0000;
 
 /// The direct map must end here or below. The last 1 TiB of the address space
-/// is for other ranges, such as the kernel image.
+/// is for other ranges: [`KERNEL_PAGES`] and the kernel image.
 const DIRECT_MAP_END: u64 = 0xffff_ff00_0000_0000;
+
+/// The addresses for kernel memory, which `pages` maps and unmaps while the
+/// kernel runs. The bitmap of the free pages takes 32 KiB for each GiB.
+///
+/// The range has entry 510 of the top-level table to itself, which covers 512
+/// GiB. So it can grow without a new entry there.
+pub(super) const KERNEL_PAGES: Range<u64> = DIRECT_MAP_END..DIRECT_MAP_END + 1024 * 1024 * 1024;
+
+const _: () = assert!(table_index(KERNEL_PAGES.start, 4) == 510);
+const _: () = assert!(table_index(KERNEL_PAGES.end - 1, 4) == 510);
 
 /// The most physical address bits that a page table entry has room for.
 const MAX_PHYSICAL_BITS: u32 = 52;
@@ -36,7 +47,8 @@ pub(super) struct Mapping {
     pub(super) large: bool,
 }
 
-/// Everything that Ferux maps. No other address is mapped.
+/// Everything that Ferux maps when it switches to its own page tables. No other
+/// address is mapped then.
 ///
 /// - The *direct map*: usable memory, bootloader-reclaimable memory, the
 ///   framebuffer and the kernel image, at a fixed offset from their physical

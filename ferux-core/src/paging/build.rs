@@ -6,9 +6,9 @@
 //! check of the slice.
 
 use super::entry::{ADDRESS, Access, LARGE, Size, leaf, table_entry};
-use super::space::{AddressSpace, Mapping};
-use super::walk::{Tables, find, table_index, visit};
-use super::{ENTRIES, Hex, InitError, LARGE_PAGE_SIZE, PAGE_SIZE};
+use super::space::{AddressSpace, KERNEL_PAGES, Mapping};
+use super::walk::{Tables, find, table_index, visit, walk};
+use super::{ENTRIES, Error, Hex, InitError, LARGE_PAGE_SIZE, PAGE_SIZE};
 use crate::boot::MemoryRegion;
 
 /// Why [`build`] stopped.
@@ -38,12 +38,17 @@ pub(super) fn build(
     };
     let root = arena.new_table()?;
     space.for_each(|mapping| arena.map(root, mapping))?;
+    // Kernel memory is mapped later, below this empty table. Its entry in the
+    // top-level table is made here, so that no entry there changes after the
+    // switch.
+    arena.table_for(root, KERNEL_PAGES.start, 3)?;
     check(space, &arena, root).map_err(BuildError::Failed)?;
     Ok(arena.used)
 }
 
 /// Checks that the tables at `root` map exactly what `space` asks for: every
-/// page with the right address, access and caching type, and nothing else.
+/// page with the right address, access and caching type, and nothing else. Also
+/// checks that the table for kernel memory exists and is empty.
 ///
 /// It reads the tables the way the CPU does. It shares only the positions of
 /// the bits and `table_index` with [`build`], and unit tests compare those with
@@ -91,6 +96,16 @@ pub(super) fn check(
     }
     if mapped != expected {
         return Err(InitError::UnexpectedPages(Hex(mapped.abs_diff(expected))));
+    }
+
+    // The table for kernel memory maps nothing, so it needs its own look.
+    let has_table = walk(tables, root, KERNEL_PAGES.start, 3).is_ok();
+    let is_empty = (0..ENTRIES as u64).all(|gib| {
+        let address = KERNEL_PAGES.start + (gib << 30);
+        walk(tables, root, address, 2) == Err(Error::NotMapped)
+    });
+    if !has_table || !is_empty {
+        return Err(InitError::CheckFailed(Hex(KERNEL_PAGES.start)));
     }
     Ok(())
 }
@@ -293,7 +308,7 @@ mod tests {
     #[test]
     fn the_qemu_memory_map_builds() {
         let built = Plan::new(qemu_memory_map()).build().unwrap();
-        assert_eq!(built.used, 19);
+        assert_eq!(built.used, 20);
         assert!(
             built.tables[built.used..]
                 .iter()
@@ -424,6 +439,19 @@ mod tests {
         for level in 1..=4 {
             *built.entry_mut(code, level) &= !USER;
         }
+
+        // The table for kernel memory is missing, or not empty.
+        let expected = InitError::CheckFailed(Hex(KERNEL_PAGES.start));
+        let entry = *built.entry_mut(KERNEL_PAGES.start, 4);
+        *built.entry_mut(KERNEL_PAGES.start, 4) = 0;
+        assert_eq!(check_built(&built), Err(expected));
+        *built.entry_mut(KERNEL_PAGES.start, 4) = entry;
+        let last = KERNEL_PAGES.start + (511 << 30);
+        // It points to a table that maps nothing: the first one after those in
+        // use.
+        *built.entry_mut(last, 3) = table_entry(Built::START + built.used as u64 * PAGE_SIZE);
+        assert_eq!(check_built(&built), Err(expected));
+        *built.entry_mut(last, 3) = 0;
 
         // Pages that nobody asked for.
         *built.entry_mut(STACK_GUARD, 1) = PRESENT | WRITABLE;

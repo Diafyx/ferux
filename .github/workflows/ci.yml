@@ -205,7 +205,13 @@ jobs:
       # describes, so these steps run on Linux only.
       - name: Build the release image
         if: runner.os == 'Linux'
-        run: cargo --locked xtask image
+        run: |
+          set -euo pipefail
+          # The file dates in the image are the commit date, as in the release
+          # workflow.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo --locked xtask image
       # The tests also pass with a debug build in the wrong place. Only debug
       # builds have debug information, as the first line makes sure.
       - name: Check that these were release builds
@@ -219,6 +225,17 @@ jobs:
       - name: Boot the release image in QEMU
         if: runner.os == 'Linux'
         run: cargo --locked xtask check-image target/image/ferux-x86_64.iso
+      # The boot takes longer than a second, so the files of the second image
+      # are newer. This also shows that the boot did not change the image.
+      - name: Check that a second build gives the same image
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cp target/image/ferux-x86_64.iso "$RUNNER_TEMP/first.iso"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo --locked xtask image
+          cmp "$RUNNER_TEMP/first.iso" target/image/ferux-x86_64.iso
 
   unsafe-count:
     name: Unsafe count

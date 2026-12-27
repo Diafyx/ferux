@@ -19,6 +19,8 @@ boot/limine/3RDPARTY.md          the notices of the third-party code in Limine
 
 The kernel is a release build, with integer overflow checks and debug assertions kept on.
 
+If `SOURCE_DATE_EPOCH` is set to a time in seconds since 1970, every date in the image is that time. Two builds from the same files on the same computer then give the same image. The release workflow and CI set it to the date of the commit. CI also builds the image a second time and fails if the two files are different.
+
 ## Supported platforms
 
 | Platform | Firmware | Status |

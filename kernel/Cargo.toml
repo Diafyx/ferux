@@ -125,6 +125,21 @@ harness = false
 test = false
 
 [[test]]
+name = "heap"
+harness = false
+test = false
+
+[[test]]
+name = "heap_out_of_memory"
+harness = false
+test = false
+
+[[test]]
+name = "heap_interrupt"
+harness = false
+test = false
+
+[[test]]
 name = "write_code"
 harness = false
 test = false
@@ -203,7 +218,7 @@ test = false
 ferux-core = { path = "../ferux-core" }
 
 [dev-dependencies]
-ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests"] }
+ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests", "heap-fill"] }
 
 [lints]
 workspace = true

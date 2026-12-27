@@ -13,6 +13,9 @@ qemu-exit = []
 # Functions that cause CPU exceptions on purpose. Only the test kernels enable
 # it.
 exception-tests = []
+# Filling freed heap blocks with a known value. Only the test kernels enable
+# it.
+heap-fill = []
 
 # The workspace lints without unsafe_code = "forbid". Keep the rest in sync
 # with [workspace.lints] in the root Cargo.toml.

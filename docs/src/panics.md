@@ -20,6 +20,8 @@ Before the CPU core halts, `cpu::halt_forever` runs the `sfence` instruction. Th
 
 A panic report has no stack trace yet.
 
+A failed allocation also ends in a panic, if the code that asked has no way to handle it. See [Running out of memory](heap.md#running-out-of-memory).
+
 A fatal CPU exception, such as a page fault, also ends in a panic. Its message has the exception and the saved CPU registers, see [Exception reports](cpu.md#exception-reports).
 
 ## Panics while a lock is held

@@ -184,8 +184,9 @@ pub(crate) fn memory_in_use() -> Range<u64> {
 /// `breakpoint` runs for each breakpoint (`int3`). When it returns, the code
 /// continues after the `int3` instruction. It runs with interrupts disabled.
 /// If it waits for a lock that the interrupted code holds, the CPU core
-/// hangs. If it returns without releasing a lock that it took, the kernel
-/// panics.
+/// hangs. The heap has such a lock, so the function must not allocate or free
+/// memory. Nothing checks this. If the function returns without releasing a
+/// lock that it took, the kernel panics.
 ///
 /// The double fault, non-maskable interrupt and machine check entries run
 /// their handler on their own IST stack.
@@ -503,6 +504,17 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     );
 }
 
+/// The number of device interrupt handlers that are running on this CPU core.
+/// Unlike in [`HANDLERS`], exceptions do not count. Once Ferux starts other
+/// cores, each core needs its own count.
+static DEVICE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the handler of a device interrupt is running.
+#[cfg(target_os = "none")]
+pub(crate) fn in_interrupt() -> bool {
+    DEVICE_HANDLERS.load(Ordering::Relaxed) != 0
+}
+
 /// Handles an interrupt on PIC line `line`. Returns `false` for a real
 /// interrupt on a line that Ferux does not handle, which is fatal. Such a
 /// line is masked, so this only happens if a device or the PIC misbehaves.
@@ -510,11 +522,15 @@ fn handle_pic_line(line: u8) -> bool {
     if pic::classify(line) == pic::Kind::Spurious {
         return true;
     }
-    match line {
-        pic::TIMER_LINE => timer::tick(),
-        pic::KEYBOARD_LINE => keyboard::on_interrupt(),
+    let handler: fn() = match line {
+        pic::TIMER_LINE => timer::tick,
+        pic::KEYBOARD_LINE => keyboard::on_interrupt,
         _ => return false,
-    }
+    };
+    // Only this CPU core uses the count, so `Relaxed` is enough.
+    DEVICE_HANDLERS.fetch_add(1, Ordering::Relaxed);
+    handler();
+    DEVICE_HANDLERS.fetch_sub(1, Ordering::Relaxed);
     pic::end_of_interrupt(line);
     true
 }

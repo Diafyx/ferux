@@ -9,8 +9,8 @@
 //! memory, and dropping it gives the frames back. So safe code cannot use
 //! frames after it gave them back, and cannot give them back twice.
 //!
-//! Only `paging` goes another way: a page table entry can own a frame in place
-//! of the `Frames` value.
+//! Only `paging` and `heap` go another way: a page table entry can own a frame in
+//! place of the `Frames` value, and the heap keeps its frames for good.
 //!
 //! The allocator keeps one bit for each frame in a bitmap, which is in
 //! usable memory itself. Ferux reaches frames through the higher-half direct
@@ -335,6 +335,19 @@ impl Frames<'_> {
         unsafe { slice::from_raw_parts_mut(self.start.cast(), self.count) }
     }
 
+    /// Keeps the frames in use for the rest of the run, and returns the start
+    /// of their memory.
+    ///
+    /// The pointer is computed from the allocator's pointer to the direct map,
+    /// so it may access the memory of all frames, not only of these.
+    // Only the heap uses it, which host builds do not have.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn into_raw(self) -> *mut u8 {
+        let start = self.start;
+        core::mem::forget(self);
+        start
+    }
+
     /// Keeps the first `count` frames and gives the others back.
     ///
     /// # Panics
@@ -543,6 +556,22 @@ mod tests {
             assert!(filled(frames.bytes(), 0));
             frames.bytes_mut().fill(0xff);
         }
+    }
+
+    /// Under Miri, this also checks that the pointer to one frame may access
+    /// another one. The heap relies on that.
+    #[test]
+    fn frames_that_became_a_pointer_stay_in_use() {
+        let memory = TestMemory::new(&[usable(MIB, 3 * SIZE)]).unwrap();
+        let first = memory.allocator.allocate(1, 1).unwrap().into_raw();
+        let second = memory.allocator.allocate(1, 1).unwrap().into_raw();
+        assert_eq!(first, memory.start.wrapping_add(FRAME_SIZE));
+        assert_eq!(memory.allocator.counts(), Counts { free: 0, used: 3 });
+        // SAFETY: The frames are never given back, so only these two pointers
+        // are used for them, and `memory` still exists.
+        unsafe { second.with_addr(first.addr()).write(1) };
+        // SAFETY: As above.
+        assert_eq!(unsafe { first.read() }, 1);
     }
 
     #[test]

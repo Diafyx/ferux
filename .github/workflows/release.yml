@@ -1,7 +1,7 @@
 # Builds the Ferux ISO image, boots it in QEMU, and creates a build
 # provenance attestation for it. For a version tag, it also creates a draft
-# GitHub release with the image and its checksum. A manual run does
-# everything except the release.
+# GitHub release with the image and its checksum. A manual run for a branch
+# does everything except the release.
 name: Release
 
 on:
@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      # Read the results of the CI runs.
+      actions: read
     outputs:
       name: ${{ steps.name.outputs.name }}
     steps:
@@ -68,6 +70,35 @@ jobs:
           fi
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "Image name: $name"
+      # CI runs for every push to main, and every week for the newest commit.
+      # Runs of pull requests do not count: they may come from a fork that
+      # changed the CI workflow. A manual run for a branch only shows a warning.
+      - name: Check that CI passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          # One line for each run: event, status, conclusion, link. The
+          # conclusion is empty until the run is finished.
+          runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --branch main --commit "$commit" --limit 100 \
+            --json event,status,conclusion,url \
+            --jq '.[] | select(.event == "push" or .event == "schedule")
+              | "\(.event) \(.status) \(.conclusion) \(.url)"')"
+          echo "CI runs on main for $commit:"
+          echo "${runs:-none}"
+          # The run for the push must be there, and every run must have passed.
+          if grep -q '^push ' <<< "$runs" &&
+            ! grep -qvE '^(push|schedule) completed success ' <<< "$runs"; then
+            echo "CI passed."
+          elif [ "$REF_TYPE" = tag ]; then
+            echo "::error::CI has not passed on main for this commit. If a CI run is not finished or failed for an outside reason, wait for it or run it again, then re-run this job."
+            exit 1
+          else
+            echo "::warning::CI has not passed on main for this commit. A release would stop here."
+          fi
       - name: Build the image
         run: |
           set -euo pipefail

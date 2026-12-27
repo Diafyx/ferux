@@ -79,6 +79,18 @@ pub fn allocate(count: usize, guards: Guards) -> Result<Pages, Error> {
     RANGE.allocate(count, guards).map(|region| Pages { region })
 }
 
+/// Maps one page of device registers, and returns its address. The page stays
+/// for the rest of the run.
+///
+/// # Safety
+///
+/// `physical` must be the address of a page that is not memory which Rust code
+/// uses, and that the direct map does not have.
+pub(super) unsafe fn map_device(physical: u64) -> Result<u64, Error> {
+    // SAFETY: The caller guarantees the same conditions.
+    unsafe { RANGE.map_device(physical) }
+}
+
 /// Pages of kernel memory, with one owner.
 ///
 /// Dropping the value unmaps the pages and gives the memory back. Passing it to

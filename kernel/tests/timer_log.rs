@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ferux_core::cpu::{self, gdt, idt};
 use ferux_core::qemu::{self, Outcome};
-use ferux_core::timer;
+use ferux_core::{frames, paging, timer};
 use kernel::{info, log};
 
 ferux_core::entry_point!(main);
@@ -48,6 +48,8 @@ fn main() -> ! {
     log::init();
     gdt::init().expect("the GDT is loaded only once, here");
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
+    frames::init().expect("the memory map has usable memory");
+    paging::init().expect("the page tables are switched only once, here");
     timer::init(Some(on_tick)).expect("the timer is started only once, here");
     cpu::enable_interrupts().expect("the IDT is loaded and no lock is held");
 

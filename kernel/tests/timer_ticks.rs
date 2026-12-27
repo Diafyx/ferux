@@ -15,7 +15,7 @@ use core::time::Duration;
 
 use ferux_core::cpu::{self, gdt, idt};
 use ferux_core::qemu::{self, Outcome};
-use ferux_core::{pic, timer};
+use ferux_core::{frames, paging, pic, timer};
 use kernel::{error, info, log};
 
 ferux_core::entry_point!(main);
@@ -27,6 +27,8 @@ fn main() -> ! {
     log::init();
     gdt::init().expect("the GDT is loaded only once, here");
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
+    frames::init().expect("the memory map has usable memory");
+    paging::init().expect("the page tables are switched only once, here");
     timer::init(None).expect("the timer is started only once, here");
     let second = timer::init(None);
     let masked = pic::masked_lines();

@@ -13,7 +13,7 @@ use super::entry::{PRESENT, WRITABLE};
 use super::image::{Image, PT_GNU_RELRO, PT_LOAD};
 use super::space::AddressSpace;
 use super::walk::{EditTables, Tables, find, table_index};
-use super::{ENTRIES, InitError, LARGE_PAGE_SIZE, MappedPage, PAGE_SIZE};
+use super::{ENTRIES, InitError, MappedPage, PAGE_SIZE};
 use crate::boot::{MemoryKind, MemoryRegion};
 
 /// Page tables in a map from physical address to table. Records every write.
@@ -40,10 +40,8 @@ pub(super) const ROOT: u64 = 0x1000;
 pub(super) const LEVEL_3: u64 = 0x2000;
 pub(super) const LEVEL_2: u64 = 0x3000;
 pub(super) const LEVEL_1: u64 = 0x4000;
-/// A kernel page at the start of the kernel's 2 MiB slot.
+/// A page at the start of the kernel image.
 pub(super) const KERNEL: u64 = 0xffff_ffff_8000_0000;
-/// The next 2 MiB slot.
-pub(super) const SLOT: u64 = KERNEL + LARGE_PAGE_SIZE;
 
 /// A hierarchy that maps `KERNEL` to physical 0x10_0000 with 4 KiB pages.
 pub(super) fn hierarchy() -> FakeTables {

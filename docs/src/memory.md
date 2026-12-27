@@ -71,12 +71,11 @@ Ferux's own page tables map these ranges. No other address is mapped.
 |---|---|---|
 | Below `0x0000800000000000` | Nothing. This half is for programs. | None |
 | From the HHDM offset, `0xffff800000000000` in QEMU | The *higher-half direct map* (HHDM): physical address `p` is at virtual address `HHDM offset + p` | See the next table |
-| 1 GiB from `0xffffff0000000000` | [Kernel memory](#kernel-memory). Empty at the switch. | Read, write |
+| 1 GiB from `0xffffff0000000000` | [Kernel memory](#kernel-memory) and [device registers](#device-registers). Empty at the switch. | Read, write |
 | From `0xffffffff80000000` or above | The kernel image: headers and constants | Read |
 | | The kernel image: code | Read, execute |
 | | The kernel image: constants that hold addresses | Read |
 | | The kernel image: variables and the kernel stack | Read, write |
-| The 2 MiB slot after the kernel image | [Device registers](#device-registers) | Read, write |
 
 Limine chooses the HHDM offset, and Ferux keeps it. So a pointer into the direct map stays valid when the page tables change. The direct map is how Ferux reaches frames from the allocator and the page tables themselves. It has only the memory that Ferux uses:
 
@@ -168,19 +167,21 @@ Devices such as the local APIC, the interrupt controller of each CPU core, have 
 
 `ferux_core::paging::map_device_page(physical)` maps one 4 KiB page of device registers and returns a `DevicePage`:
 
-- The page goes in the 2 MiB slot right after the kernel image. The first call installs a page table for this slot. That page table is reserved inside the kernel image, so no memory allocator is needed. The slot has room for 512 device pages, mapped one after the other.
+- The page is in [the range for kernel memory](#the-range), with a guard page on each side. So code that runs past the end of other memory causes a page fault and does not reach the registers.
 - The page is writable, not executable, and *uncached*: every read and write goes straight to the device. The entry sets the cache-disable and write-through bits, which select entry 3 of the PAT. Limine sets PAT entry 3 to uncached, and Ferux checks it before it maps anything.
-- The mapping stays for the rest of the run. Ferux's own page tables do not copy it, so `paging::init` is refused once a device page is mapped.
+- The mapping stays for the rest of the run.
 
 `DevicePage::read_u32(offset)` reads a 32-bit register. It is safe. `DevicePage::write_u32(offset, value)` is `unsafe`, because a write can make a device change memory, for example by starting a transfer into it. So drivers that write device registers belong in `ferux-core`, behind safe functions. The timer setup maps the local APIC this way (see [Interrupts and timer](interrupts.md#the-local-apic)).
 
-`map_device_page` refuses, and writes nothing, if:
+`map_device_page` refuses, and maps nothing, if:
 
+- `paging::init` has not switched to Ferux's own page tables yet. Limine's direct map may have the registers as normal memory;
 - the address is not at the start of a page, or beyond what the CPU can address;
 - the memory map lists the page as anything but *reserved*. Any other kind may be memory that Rust code uses, or memory that the direct map already maps with a different caching type. The CPU does not refuse that, but its behavior is then undefined. Pages that the memory map does not list, such as the local APIC on QEMU, are allowed;
+- the page is in the kernel image or in the framebuffer. The memory map may leave these two out, so Ferux looks up their physical addresses in its own page tables;
 - no-execute protection is off, or PAT entry 3 does not mean uncached;
-- 5-level paging is on, or there is no direct map or no memory map;
-- the slot after the kernel image is already in use, or full.
+- there is no memory map;
+- there are not enough free frames for page tables, or not enough free addresses.
 
 ## Guard pages
 
@@ -194,9 +195,11 @@ A guard page can be unmapped before or after the switch to Ferux's own page tabl
 
 ## How the edits are checked
 
-The two edits for device registers and guard pages walk the tables from the top-level table down. Every entry on the way must be present and must not map a large page. The entry that an edit changes is checked first: the level 2 entry for the device page slot must be empty, a device page entry must be empty, and a guard page entry must be present. Only then is the entry written. One lock makes sure that only one edit runs at a time, and none during the switch. Kernel memory uses the same lock.
+`unmap_guard_page` walks the tables from the top-level table down. Every entry on the way must be present and must not map a large page, and the entry of the guard page must be present. Only then is it written.
 
-The entry of a page in kernel memory must be empty before it is mapped, and present before it is unmapped. Anything else means that the bookkeeping is wrong, so it is a panic.
+In the range for kernel memory, the entry of a page must be empty before the page is mapped, and present before it is unmapped. Anything else means that the bookkeeping is wrong, so it is a panic.
+
+One lock makes sure that only one edit runs at a time, and none during the switch.
 
 ## Testing
 
@@ -209,9 +212,9 @@ The unit tests of kernel memory use the real frame allocator, page tables in ord
 | Test kernel | Checks |
 |---|---|
 | `frames` | Every frame is allocated and written to, keeps its own contents, and is freed, twice. Each one is usable memory filled with zeros, and the counts match the memory map. 512 frames in a row are aligned to 2 MiB. Allocating before `init`, a second `init` and a request that is too large are refused. |
-| `device_page` | An address that is not page-aligned and a usable memory page are refused. The local APIC page is mapped after the kernel image, uncached and not executable, the next one in the next slot, and the version register reads as an integrated local APIC. |
+| `device_page` | A device page before the switch, an address that is not page-aligned, one that is too high for the CPU and a usable memory page are refused. The local APIC page is mapped in the range for kernel memory, uncached and not executable, with a guard page on each side. A second mapping has another address, and both read the same version register of an integrated local APIC. |
 | `guard_page` | The guard pages are not among the constants. One is unmapped once, a second unmap is refused, and Ferux's own page tables leave the page out. Another one is read, unmapped after the switch, and read again. The second read gives a page fault report with the page's address in CR2. |
-| `address_space` | On Ferux's own page tables, no page is writable and executable, for programs, or in the lower half. Code, constants and variables have the right access at both of their addresses. All usable and reclaimable memory is mapped, the framebuffer is write-combining, only the local APIC is uncached, the direct map has no other memory, and above it there are only the kernel image and the local APIC. The guard page is not mapped at either address. A second `init` is refused. |
+| `address_space` | On Ferux's own page tables, no page is writable and executable, for programs, or in the lower half. Code, constants and variables have the right access at both of their addresses. All usable and reclaimable memory is mapped, the framebuffer is write-combining, only the local APIC is uncached, it is the only page in the range for kernel memory, and the direct map has no other memory. Every other page belongs to the kernel image. The guard page is not mapped at either address. A second `init` is refused. |
 | `pages` | Kernel memory has the right access and holds zeros, while its frames are not in a row. Guard pages are not mapped. After 500 rounds of allocating and freeing, no frame is lost. An address that is used again leads to its new frame. A request for all free memory fails and is undone, and requests that are larger than the range are refused. |
 | `page_after_free` | A read of kernel memory that was given back gives a page fault report with error code `0x0`, a read of a page that is not mapped. |
 | `write_code`, `write_constant`, `write_constant_direct_map` | A write to code, to a constant, and to a constant through the direct map gives a page fault report with error code `0x3`, a write to a page that is mapped. |

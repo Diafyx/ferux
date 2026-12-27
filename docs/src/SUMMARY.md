@@ -7,6 +7,7 @@
 - [Boot and serial output](boot.md)
 - [CPU setup](cpu.md)
 - [Memory](memory.md)
+- [Kernel heap](heap.md)
 - [Interrupts and timer](interrupts.md)
 - [Keyboard](keyboard.md)
 - [Framebuffer console](console.md)

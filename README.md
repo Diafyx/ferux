@@ -27,7 +27,7 @@ Only the trusted core is kept small, because a smaller trusted core is easier to
 | Version | Goal |
 |---|---|
 | 0.1.0 | Boots on x86-64 in QEMU through Limine (UEFI), writes to the serial port and the screen, reports panics, and CI boots and tests it on every pull request |
-| 0.2.0 | CPU setup and interrupts: every CPU exception is caught and reported, safe handling of stack overflows, timer and keyboard |
+| 0.2.0 | CPU setup and interrupts: CPU exceptions are caught and reported, safe handling of stack overflows, timer and keyboard |
 | 0.3.0 | Memory: physical memory management, page tables and a kernel heap |
 | 0.4.0 | Multitasking: kernel threads, a scheduler and safe locking |
 | 0.5.0 | User mode: programs in user mode, system calls and ELF program loading |

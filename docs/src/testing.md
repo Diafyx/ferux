@@ -48,7 +48,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, bootloader, memory map, frame allocator, page tables, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, kernel stack guard page, screen, bootloader, memory map, frame allocator, page tables, bootloader memory, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
 | `boot_cpu_max` | The Ferux kernel, on a CPU with every feature that QEMU has | As for `boot`. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
@@ -67,6 +67,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `device_page` | `kernel/tests/device_page.rs` | The local APIC registers are mapped, uncached, and read, and wrong addresses are refused. See [Memory](memory.md#testing). |
 | `guard_page` | `kernel/tests/guard_page.rs` | A guard page that is unmapped before the switch to Ferux's own page tables stays unmapped. One that is unmapped after it gives a page fault with its address in CR2. |
 | `frames` | `kernel/tests/frames.rs` | Every frame of physical memory is allocated, written to, checked and freed, twice. See [Memory](memory.md#testing). |
+| `reclaim_memory` | `kernel/tests/reclaim_memory.rs` | The bootloader's memory is added to the free frames and overwritten, and everything still works, also a panic report. See [Memory](memory.md#testing). |
 | `address_space` | `kernel/tests/address_space.rs` | Ferux's own page tables map what they should, with the right access, and nothing else. See [Memory](memory.md#testing). |
 | `pages` | `kernel/tests/pages.rs` | Kernel memory can be allocated, used and given back, and no frame is lost. See [Memory](memory.md#testing). |
 | `page_after_free` | `kernel/tests/page_after_free.rs` | A read of kernel memory that was given back gives a page fault with its address in CR2. |

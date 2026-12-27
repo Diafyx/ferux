@@ -13,8 +13,8 @@
 //!   was. The double fault handler needs this, because a double fault often
 //!   happens when the stack itself is broken.
 //!
-//! Limine's GDT is in bootloader-reclaimable memory, which a later version of
-//! Ferux reuses. So Ferux builds its own GDT and TSS in the kernel image and
+//! Limine's GDT is in bootloader-reclaimable memory, which Ferux reuses later
+//! in the boot. So Ferux builds its own GDT and TSS in the kernel image and
 //! loads them with [`init`].
 //!
 //! The layout of the GDT:

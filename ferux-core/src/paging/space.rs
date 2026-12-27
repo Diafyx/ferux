@@ -163,8 +163,8 @@ impl<R: Iterator<Item = MemoryRegion> + Clone> AddressSpace<'_, R> {
     /// say exactly where they are.
     fn direct_mapped_regions(&self) -> impl Iterator<Item = MemoryRegion> {
         self.regions.clone().filter(|region| match region.kind {
-            // The frame allocator hands out usable memory. Reclaimable memory
-            // is free too, once nothing needs the bootloader's data.
+            // The frame allocator hands out usable memory, and reclaimable
+            // memory once nothing needs the bootloader's data.
             MemoryKind::Usable | MemoryKind::BootloaderReclaimable => true,
             MemoryKind::Reserved
             | MemoryKind::AcpiReclaimable

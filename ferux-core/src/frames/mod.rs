@@ -3,7 +3,8 @@
 //! Physical memory is managed in *frames* of 4 KiB, the page size of the CPU.
 //! [`init`] finds the free frames in the memory map that Limine provides.
 //! [`allocate`] then hands out one frame, and [`allocate_contiguous`] several
-//! in a row.
+//! in a row. Once the kernel no longer needs the memory that Limine used,
+//! `reclaim_bootloader_memory` adds it to the free frames.
 //!
 //! Allocated memory is a [`Frames`] value. It is the only way to reach that
 //! memory, and dropping it gives the frames back. So safe code cannot use
@@ -23,7 +24,13 @@ use core::ops::Range;
 use core::{ptr, slice};
 
 use crate::bitmap::{self, Bitmap};
+#[cfg(any(target_os = "none", test))]
+use crate::boot::BootloaderMemory;
 use crate::boot::{self, MemoryKind, MemoryRegion};
+#[cfg(target_os = "none")]
+use crate::cpu::gdt;
+#[cfg(target_os = "none")]
+use crate::paging;
 use crate::sync::SpinLock;
 
 /// The size of a frame in bytes.
@@ -48,6 +55,29 @@ pub enum InitError {
     NoUsableMemory,
     /// No usable region is large enough for the bitmap.
     NoRoomForBitmap,
+}
+
+/// Why the memory that the bootloader used was not added to the free frames.
+/// The number of free frames did not change.
+#[cfg(any(target_os = "none", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimError {
+    /// The CPU does not use Ferux's own GDT yet, and the bootloader's GDT is in
+    /// this memory.
+    BootloaderGdt,
+    /// The CPU does not use Ferux's own page tables yet, and the bootloader's
+    /// page tables are in this memory.
+    BootloaderPageTables,
+    /// There is no memory map. [`boot::memory_map`] says why.
+    NoMemoryMap,
+    /// The memory was added before, or an earlier call found overlapping
+    /// regions.
+    AlreadyReclaimed,
+    /// [`init`] has not succeeded yet.
+    NotInitialized,
+    /// A region that the bootloader used overlaps another region, so it may
+    /// not be free. None of these regions is used.
+    OverlappingRegions,
 }
 
 /// There are not enough free frames for a request, or not enough in a row.
@@ -78,8 +108,61 @@ pub fn init() -> Result<(), InitError> {
     // before it switches to them, and Ferux never removes that mapping.
     // Usable memory holds no data that is still needed, and Ferux uses it
     // only through this allocator. It is RAM that existed before the kernel
-    // started, so every byte has a value.
+    // started, so every byte has a value. The memory map is a copy that never
+    // changes, so every clone of `regions` gives the same regions.
     unsafe { ALLOCATOR.init(regions, direct_map) }
+}
+
+/// Adds the memory that the bootloader used to the free frames, and returns
+/// how many frames that is. Frames below 1 MiB are left out.
+///
+/// Call it once, at boot, after [`gdt::init`] and [`paging::init`]. Until
+/// then, the CPU uses tables in this memory, and the call is refused.
+///
+/// The [`boot`] functions work as before, because they return copies.
+#[cfg(target_os = "none")]
+pub fn reclaim_bootloader_memory() -> Result<usize, ReclaimError> {
+    // Ask the CPU, because it must have finished the change to the new GDT.
+    if !boot::kernel_image().contains(&gdt::active().gdt) {
+        return Err(ReclaimError::BootloaderGdt);
+    }
+    if !paging::own_tables_active() {
+        return Err(ReclaimError::BootloaderPageTables);
+    }
+    let regions = boot::memory_map().map_err(|_| ReclaimError::NoMemoryMap)?;
+    let memory = boot::take_bootloader_memory().ok_or(ReclaimError::AlreadyReclaimed)?;
+    // SAFETY: `init` got the same memory map, which never changes, so every
+    // clone of `regions` gives the same regions. `paging::init` checked that
+    // Ferux's own page tables map all bootloader-reclaimable memory in the
+    // direct map, readable and writable, at the offset that `init` got. They
+    // are active, and Ferux never removes that mapping. The memory is RAM
+    // that existed before the kernel started, so every byte has a value.
+    //
+    // Limine and the firmware kept their data there. Nothing uses it any more.
+    // Some of the reasons below need that Limine answers only the requests of
+    // `boot`. The markers around them and the check of the kernel file in the
+    // build tool make sure of that (see `boot::Requests`):
+    // - Code: `memory` was the right to read the responses. Everything that
+    //   Ferux still needs is a copy in the kernel image.
+    // - The stack: the entry point switched to the kernel stack for good.
+    //   `paging::init` checked that the code runs on it.
+    // - The CPU: the GDT is in the kernel image, as checked above, and so are
+    //   the TSS and the IDT, because `gdt::init` and `idt::init` set up
+    //   statics. Limine sets up no LDT. The page tables are in frames of this
+    //   allocator, and the switch to them dropped everything that the CPU had
+    //   cached from Limine's tables.
+    // - Other CPU cores: Limine starts them only if a request asks for it, and
+    //   none in `boot` does.
+    // - Devices: Limine turns off the IOMMUs, whose tables the firmware may
+    //   have put there. It would leave them on only if a request in `boot`
+    //   asked for that.
+    // - The firmware: Limine ended its boot services, and the UEFI
+    //   specification gives this memory to the operating system then. Ferux
+    //   cannot check that devices and CPU cores which the firmware used keep
+    //   to that.
+    // The kernel image and the framebuffer are not in this memory either:
+    // `paging::init` refuses to map the same page twice.
+    unsafe { ALLOCATOR.reclaim(regions, memory) }
 }
 
 /// Allocates one frame, filled with zeros.
@@ -142,7 +225,11 @@ impl FrameAllocator {
     /// to it must give a valid pointer to that address, for all usable memory
     /// in `regions` at or above 1 MiB. That memory must be initialized, stay
     /// readable and writable for as long as the allocator and its frames are
-    /// used, and be used by nothing else.
+    /// used, and be used by nothing else. Every clone of `regions` must give
+    /// the same regions.
+    ///
+    /// Bootloader-reclaimable memory need not be free yet. It is not touched
+    /// before `reclaim`.
     unsafe fn init(
         &self,
         regions: impl Iterator<Item = MemoryRegion> + Clone,
@@ -165,7 +252,7 @@ impl FrameAllocator {
             slice::from_raw_parts_mut(words.cast::<u64>(), bitmap::words_for(layout.frames))
         };
         let mut bitmap = Bitmap::new(words);
-        for frames in regions.filter_map(usable_frames) {
+        for frames in whole_frames(regions, MemoryKind::Usable) {
             if frames.start == layout.bitmap.start {
                 bitmap.release(layout.bitmap.end..frames.end);
             } else {
@@ -178,6 +265,42 @@ impl FrameAllocator {
             direct_map,
         });
         Ok(())
+    }
+
+    /// Marks the bootloader-reclaimable memory in `regions` as free, and
+    /// returns the number of frames. On an error, no frame was marked.
+    ///
+    /// # Panics
+    ///
+    /// If the memory goes beyond the bitmap, because `init` got other regions.
+    ///
+    /// # Safety
+    ///
+    /// - `_memory` must be the value for the memory in `regions`. The call takes
+    ///   it, so that no code can read what the bootloader left there any more.
+    /// - The conditions of `init` must hold for all bootloader-reclaimable
+    ///   memory in `regions` at or above 1 MiB, with the `direct_map` that
+    ///   `init` got. In particular, nothing else may use that memory any more.
+    ///   Every clone of `regions` must give the same regions here too.
+    #[cfg(any(target_os = "none", test))]
+    unsafe fn reclaim(
+        &self,
+        regions: impl Iterator<Item = MemoryRegion> + Clone,
+        _memory: BootloaderMemory,
+    ) -> Result<usize, ReclaimError> {
+        let mut state = self.state.lock();
+        let state = state.as_mut().ok_or(ReclaimError::NotInitialized)?;
+        let kind = MemoryKind::BootloaderReclaimable;
+        if any_overlap(&regions, kind) {
+            return Err(ReclaimError::OverlappingRegions);
+        }
+        let mut count = 0;
+        for frames in whole_frames(regions, kind) {
+            count += frames.len();
+            state.bitmap.release(frames);
+        }
+        state.total += count;
+        Ok(count)
     }
 
     /// See [`allocate_contiguous`].
@@ -193,9 +316,10 @@ impl FrameAllocator {
         // The lock is free again here, so interrupts are not off for the time
         // that the writes take.
         //
-        // SAFETY: The bitmap only has usable frames, so `init`'s caller
-        // guarantees that these are valid to write. They were free and are
-        // marked as used now, so nothing else uses them.
+        // SAFETY: The bitmap only has frames that the callers of `init` and
+        // `reclaim` gave to the allocator, and they guarantee that these are
+        // valid to write. They were free and are marked as used now, so
+        // nothing else uses them.
         unsafe { ptr::write_bytes(start, 0, count * FRAME_SIZE) };
         Ok(Frames {
             allocator: self,
@@ -377,16 +501,32 @@ impl Drop for Frames<'_> {
     }
 }
 
-/// Returns the numbers of the whole frames in `region` that the allocator can
-/// use, or `None` if there are none.
-fn usable_frames(region: MemoryRegion) -> Option<Range<usize>> {
-    if region.kind != MemoryKind::Usable {
-        return None;
-    }
-    let size = FRAME_SIZE as u64;
-    let start = region.base.max(LOWEST_ADDRESS).div_ceil(size) as usize;
-    let end = (region.base.saturating_add(region.length) / size) as usize;
-    (start < end).then_some(start..end)
+/// Returns the numbers of the whole frames at or above 1 MiB in each region of
+/// the kind `kind`. Regions without such a frame are left out.
+fn whole_frames(
+    regions: impl Iterator<Item = MemoryRegion> + Clone,
+    kind: MemoryKind,
+) -> impl Iterator<Item = Range<usize>> + Clone {
+    regions
+        .filter(move |region| region.kind == kind)
+        .filter_map(|region| {
+            let size = FRAME_SIZE as u64;
+            let start = region.base.max(LOWEST_ADDRESS).div_ceil(size) as usize;
+            let end = (region.base.saturating_add(region.length) / size) as usize;
+            (start < end).then_some(start..end)
+        })
+}
+
+/// Whether a region of the kind `kind` overlaps any other region.
+///
+/// Limine guarantees that usable and bootloader-reclaimable regions overlap
+/// nothing. A mistake there would hand out memory that is in use, so it is
+/// checked.
+fn any_overlap(regions: &(impl Iterator<Item = MemoryRegion> + Clone), kind: MemoryKind) -> bool {
+    regions.clone().enumerate().any(|(index, region)| {
+        let mut others = regions.clone().enumerate().filter(|&(i, _)| i != index);
+        region.kind == kind && others.any(|(_, other)| overlap(&region, &other))
+    })
 }
 
 /// Whether two regions share at least one byte.
@@ -399,7 +539,8 @@ fn overlap(a: &MemoryRegion, b: &MemoryRegion) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 struct Layout {
     /// The number of frames that the bitmap covers, from physical address 0
-    /// to the end of the last usable frame.
+    /// to the end of the last frame that is usable or that the bootloader
+    /// used.
     frames: usize,
     /// The frames that hold the bitmap. They are at the start of the usable
     /// frames of a region.
@@ -409,22 +550,20 @@ struct Layout {
 impl Layout {
     /// Checks the memory map and finds a place for the bitmap.
     fn new(regions: impl Iterator<Item = MemoryRegion> + Clone) -> Result<Self, InitError> {
-        // Limine guarantees that usable regions overlap nothing. A mistake
-        // there would hand out memory that is in use, so check it.
-        for (index, region) in regions.clone().enumerate() {
-            let mut others = regions.clone().enumerate().filter(|&(i, _)| i != index);
-            if region.kind == MemoryKind::Usable
-                && others.any(|(_, other)| overlap(&region, &other))
-            {
-                return Err(InitError::OverlappingRegions);
-            }
+        if any_overlap(&regions, MemoryKind::Usable) {
+            return Err(InitError::OverlappingRegions);
         }
-        let mut usable = regions.filter_map(usable_frames);
-        let frames = usable
+        let mut usable = whole_frames(regions.clone(), MemoryKind::Usable);
+        let usable_end = usable
             .clone()
             .map(|frames| frames.end)
             .max()
             .ok_or(InitError::NoUsableMemory)?;
+        // The bitmap cannot grow later, so it has room for the bootloader's
+        // memory from the start.
+        let frames = whole_frames(regions, MemoryKind::BootloaderReclaimable)
+            .map(|frames| frames.end)
+            .fold(usable_end, usize::max);
         let size = (bitmap::words_for(frames) * size_of::<u64>()).div_ceil(FRAME_SIZE);
         let region = usable
             .find(|frames| frames.len() >= size)
@@ -438,7 +577,7 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{MIB, OLD, PAGES, SIZE, TestMemory, filled, region, usable};
+    use super::fixtures::{MIB, OLD, PAGES, SIZE, TestMemory, filled, reclaimable, region, usable};
     use super::*;
 
     fn layout(regions: &[MemoryRegion]) -> Result<Layout, InitError> {
@@ -446,8 +585,9 @@ mod tests {
     }
 
     #[test]
-    fn only_whole_usable_frames_above_1_mib_count() {
-        let frames = |base, length| usable_frames(usable(base, length));
+    fn only_whole_frames_above_1_mib_count() {
+        let frames_of = |region| whole_frames(std::iter::once(region), MemoryKind::Usable).next();
+        let frames = |base, length| frames_of(usable(base, length));
         assert_eq!(frames(MIB, 2 * SIZE), Some(256..258));
         assert_eq!(frames(MIB + 1, 2 * SIZE), Some(257..258));
         assert_eq!(frames(MIB + 1, 2 * SIZE - 2), None, "no whole frame");
@@ -455,10 +595,33 @@ mod tests {
         assert_eq!(frames(MIB, 0), None);
         assert_eq!(frames(0, MIB), None, "all below 1 MiB");
         assert_eq!(frames(0, MIB + SIZE), Some(256..257), "crosses 1 MiB");
+        assert_eq!(frames_of(reclaimable(MIB, SIZE)), None, "another kind");
+    }
+
+    #[test]
+    fn the_bitmap_covers_the_memory_of_the_bootloader() {
+        // 128 MiB and one frame are 32,769 frames, which need 4,104 bytes. The
+        // usable memory alone would need only 40 bytes.
+        let map = [usable(MIB, 4 * SIZE), reclaimable(128 * MIB, SIZE)];
         assert_eq!(
-            usable_frames(region(MIB, SIZE, MemoryKind::BootloaderReclaimable)),
-            None
+            layout(&map),
+            Ok(Layout {
+                frames: 32_769,
+                bitmap: 256..258,
+            })
         );
+        // Usable memory can also be the last, such as memory above 4 GiB.
+        let map = [
+            usable(MIB, 4 * SIZE),
+            reclaimable(2 * MIB, SIZE),
+            usable(128 * MIB, SIZE),
+        ];
+        assert_eq!(layout(&map).map(|layout| layout.frames), Ok(32_769));
+        // The bitmap itself never goes there, because it is not free yet.
+        let map = [usable(MIB, SIZE), reclaimable(128 * MIB, 4 * SIZE)];
+        assert_eq!(layout(&map), Err(InitError::NoRoomForBitmap));
+        let map = [reclaimable(MIB, 4 * SIZE)];
+        assert_eq!(layout(&map), Err(InitError::NoUsableMemory));
     }
 
     #[test]
@@ -667,12 +830,80 @@ mod tests {
         frames.bytes_mut().fill(1);
         assert!(memory.allocator.allocate(1, 1).is_err());
         for page in (0..PAGES).filter(|page| !(2..5).contains(page)) {
-            // SAFETY: The pointer is to a page that `memory` owns and that no
-            // frame covers, so nothing writes to it.
-            let bytes =
-                unsafe { slice::from_raw_parts(memory.start.add(page * FRAME_SIZE), FRAME_SIZE) };
-            assert!(filled(bytes, OLD), "page {page}");
+            assert!(filled(memory.page(page), OLD), "page {page}");
         }
+    }
+
+    #[test]
+    fn the_memory_of_the_bootloader_is_free_after_the_reclaim() {
+        let map = [
+            // Like the first page in QEMU. It is below 1 MiB.
+            reclaimable(0, SIZE),
+            // Pages 0 to 2. The bitmap is in page 0.
+            usable(MIB, 3 * SIZE),
+            // Pages 3 and 4, right after usable memory.
+            reclaimable(MIB + 3 * SIZE, 2 * SIZE),
+            region(MIB + 5 * SIZE, SIZE, MemoryKind::AcpiReclaimable),
+            // Starts and ends in the middle of a frame, so only page 7.
+            reclaimable(MIB + 6 * SIZE + 8, 2 * SIZE),
+        ];
+        let memory = TestMemory::new(&map).unwrap();
+        let allocator = &memory.allocator;
+        assert_eq!(allocator.counts(), Counts { free: 2, used: 1 });
+        let held = allocator.allocate(1, 1).unwrap();
+        assert!(allocator.allocate(2, 1).is_err(), "not free yet");
+        for page in 3..PAGES {
+            assert!(filled(memory.page(page), OLD), "page {page}");
+        }
+
+        assert_eq!(memory.reclaim(&map), Ok(3));
+        assert_eq!(allocator.counts(), Counts { free: 4, used: 2 });
+        // Page 2 was usable, and pages 3 and 4 are from the bootloader.
+        let mut run = allocator.allocate(3, 1).unwrap();
+        assert_eq!(run.physical_address(), MIB + 2 * SIZE);
+        assert!(filled(run.bytes(), 0));
+        run.bytes_mut().fill(1);
+        let last = allocator.allocate(1, 1).unwrap();
+        assert_eq!(last.physical_address(), MIB + 7 * SIZE);
+        assert!(allocator.allocate(1, 1).is_err());
+        for page in [5, 6].into_iter().chain(8..PAGES) {
+            assert!(filled(memory.page(page), OLD), "page {page}");
+        }
+        assert!(filled(run.bytes(), 1));
+
+        drop((held, run, last));
+        assert_eq!(allocator.counts(), Counts { free: 5, used: 1 });
+    }
+
+    #[test]
+    fn an_overlap_with_the_memory_of_the_bootloader_is_refused() {
+        let refused = [
+            region(MIB + 5 * SIZE - 1, 1, MemoryKind::Reserved),
+            reclaimable(MIB + 4 * SIZE, 4 * SIZE),
+        ];
+        for other in refused {
+            let map = [
+                usable(MIB, 2 * SIZE),
+                // This one is fine, but it is not used either.
+                reclaimable(MIB + 2 * SIZE, SIZE),
+                reclaimable(MIB + 4 * SIZE, SIZE),
+                other,
+            ];
+            let memory = TestMemory::new(&map).unwrap();
+            let before = memory.allocator.counts();
+            assert_eq!(memory.reclaim(&map), Err(ReclaimError::OverlappingRegions));
+            assert_eq!(memory.allocator.counts(), before);
+            assert!(memory.allocator.allocate(2, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn nothing_can_be_reclaimed_before_init() {
+        let allocator = FrameAllocator::new();
+        // SAFETY: There is no memory in this map, and no other value.
+        let result = unsafe { allocator.reclaim(std::iter::empty(), BootloaderMemory::new()) };
+        assert_eq!(result, Err(ReclaimError::NotInitialized));
+        assert_eq!(allocator.counts(), Counts::default());
     }
 
     #[test]

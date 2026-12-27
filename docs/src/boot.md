@@ -13,7 +13,8 @@ This chapter describes how Ferux starts and how it writes its first output.
 7. The kernel sets up the serial port and the [screen](console.md), loads its own GDT, TSS and IDT, unmaps the guard page below the kernel stack (see [CPU setup](cpu.md)), and logs what the bootloader reported.
 8. The kernel sets up the [frame allocator](memory.md#the-frame-allocator). If that fails, the boot stops with a panic report.
 9. The kernel builds its own [page tables](memory.md#page-tables), checks them, and switches to them. If a check fails, the boot stops with a panic report, still on Limine's page tables.
-10. The kernel starts the [timer](interrupts.md), turns interrupts on, and sets up the [keyboard](keyboard.md). Then it waits for interrupts, and logs each key press.
+10. The kernel gives the memory that Limine used to the frame allocator (see [Reusing the bootloader's memory](memory.md#reusing-the-bootloaders-memory)). If that fails, it logs a warning and continues without this memory.
+11. The kernel starts the [timer](interrupts.md), turns interrupts on, and sets up the [keyboard](keyboard.md). Then it waits for interrupts, and logs each key press.
 
 ## Limine requests
 
@@ -48,14 +49,14 @@ The responses are in memory of the kind *bootloader reclaimable*, which an opera
 - the offset of the higher-half direct map;
 - the physical and the virtual address of the kernel image.
 
-After that, Ferux never reads the responses again. The compiler checks this: in `ferux-core`, a reference to a response can exist only during the copy, and a function that would return one does not compile. `ferux_core::boot` gives access only to the copies.
+After that, Ferux never reads the responses again. The compiler checks this: in `ferux-core`, a reference to a response can exist only as long as a value of the private type `BootloaderMemory`, and the frame allocator takes that value before it [reuses the memory](memory.md#reusing-the-bootloaders-memory). `ferux_core::boot` gives access only to the copies, so it works the same before and after.
 
 The copies have fixed sizes, because there is no memory allocator at that time:
 
 - There is room for 1024 memory map regions, which is also the most that Limine 12 passes on. If a map is longer, Ferux uses no part of it, logs an error and stops the boot, because a region that is left out could be memory that is in use.
 - The name and the version are cut after 64 bytes.
 
-Ferux does not reuse this memory yet. The [frame allocator](memory.md#the-frame-allocator) never hands it out.
+The copy of the memory map does not change when Ferux reuses the memory. It still lists these regions as bootloader reclaimable.
 
 ## The entry point
 
@@ -111,9 +112,10 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 [DEBUG] Memory 0x0000000000000000 - 0x0000000000001000 BootloaderReclaimable
 [DEBUG] Memory 0x0000000000001000 - 0x00000000000a0000 Usable
 ...
-[INFO ] Memory map: 32 regions, 201 MiB usable
-[INFO ] Frame allocator: 200 MiB free (51364 frames of 4 KiB)
+[INFO ] Memory map: 34 regions, 201 MiB usable
+[INFO ] Frame allocator: 200 MiB free (51331 frames of 4 KiB)
 [INFO ] Page tables: Ferux's own, 21 tables
+[INFO ] Bootloader memory: 48 MiB reused (12325 frames)
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
 [INFO ] Keyboard: PS/2, US layout

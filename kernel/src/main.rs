@@ -5,8 +5,8 @@
 //! The kernel then sets up the serial port and the screen, loads its own GDT,
 //! TSS and IDT, unmaps the guard page below the kernel stack, logs what the
 //! bootloader reports, sets up the frame allocator, switches to its own page
-//! tables, starts the timer, turns interrupts on, sets up the keyboard, and
-//! logs each key press.
+//! tables, reuses the bootloader's memory, starts the timer, turns interrupts
+//! on, sets up the keyboard, and logs each key press.
 
 #![no_std]
 #![no_main]
@@ -89,6 +89,15 @@ fn kernel_main() -> ! {
     // The timer maps a device page, so this must come first.
     let page_tables = paging::init().expect("could not switch to Ferux's own page tables");
     info!("Page tables: Ferux's own, {} tables", page_tables.tables);
+    // Nothing uses the bootloader's GDT, stack or page tables any more. The
+    // kernel can run without this memory, so a failure does not stop the boot.
+    match frames::reclaim_bootloader_memory() {
+        Ok(count) => info!(
+            "Bootloader memory: {} MiB reused ({count} frames)",
+            count * frames::FRAME_SIZE / (1024 * 1024)
+        ),
+        Err(error) => warning!("The bootloader's memory is not reused: {error:?}"),
+    }
 
     // Without a way for interrupts to reach the CPU core, a failure stops the
     // boot.

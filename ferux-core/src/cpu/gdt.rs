@@ -29,6 +29,8 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
+#[cfg(target_os = "none")]
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The selector of the 64-bit kernel code segment.
@@ -117,9 +119,9 @@ struct Tables {
 struct TablesCell(UnsafeCell<Tables>);
 
 // SAFETY: Only `init` writes the tables, and `LOADED` lets it run only once.
-// After that, only the CPU writes them, in `ltr`, and `active` reads the GDT
-// through a raw pointer. Rust code never creates a reference to the contents,
-// so sharing the cell between threads is sound.
+// After that, only the CPU writes them, in `ltr`. `active` and `memory_in_use`
+// read them through raw pointers. Rust code never creates a reference to the
+// contents, so sharing the cell between threads is sound.
 unsafe impl Sync for TablesCell {}
 
 static TABLES: TablesCell = TablesCell(UnsafeCell::new(Tables {
@@ -302,6 +304,34 @@ pub fn active() -> Active {
         stack_segment,
         task_register,
     }
+}
+
+/// Returns the addresses of the memory that the CPU uses through the GDT: the
+/// GDT, the TSS, and the IST stacks. They come from the registers and the
+/// tables that the CPU uses, not from this module's statics.
+///
+/// # Panics
+///
+/// If [`init`] has not run.
+#[cfg(target_os = "none")]
+pub(crate) fn memory_in_use() -> [Range<u64>; 2 + IST_STACK_COUNT] {
+    assert!(is_loaded(), "the GDT is not loaded");
+    let active = active();
+    let tss = active.tss.expect("the task register selects a TSS");
+    let ist = (tss as *const u8).wrapping_add(offset_of!(TaskStateSegment, ist));
+    // SAFETY: The CPU uses this TSS, so it is mapped. `is_loaded` shows that
+    // it is the one that `init` built, with seven stack addresses at this
+    // offset, and nothing writes it after `ltr`. The fields need not be
+    // 8-byte aligned, so the read is unaligned.
+    let ist = unsafe { ist.cast::<[u64; IST_STACK_COUNT]>().read_unaligned() };
+    let [stack_1, stack_2, stack_3] = ist.map(|top| top - IST_STACK_SIZE as u64..top);
+    [
+        active.gdt..active.gdt + size_of::<[u64; 5]>() as u64,
+        tss..tss + TSS_SIZE as u64,
+        stack_1,
+        stack_2,
+        stack_3,
+    ]
 }
 
 /// Returns the two GDT entries of a descriptor for the TSS at `base`.

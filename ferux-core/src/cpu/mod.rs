@@ -69,6 +69,15 @@ pub(crate) fn five_level_paging() -> bool {
     cr4() & (1 << 12) != 0
 }
 
+/// Returns the stack pointer, as it is inside this function or its caller.
+#[cfg(target_os = "none")]
+pub(crate) fn stack_pointer() -> u64 {
+    let rsp: u64;
+    // SAFETY: The instruction only copies RSP into another register.
+    unsafe { asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    rsp
+}
+
 /// Removes the translation for the page that holds `address` from the TLB,
 /// so the CPU reads the page table entry again on the next access.
 #[cfg(target_os = "none")]

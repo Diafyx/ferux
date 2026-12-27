@@ -14,8 +14,12 @@
 //! not use them yet. They map the kernel image, the memory that Ferux uses, and
 //! the framebuffer, and nothing else. No page is both writable and executable.
 //! If the CPU used tables with a mistake in them, the machine could reset
-//! without a message. So `build` checks the finished tables against the plan
-//! they were built from.
+//! without a message, so there are two checks:
+//!
+//! 1. `build` checks the finished tables against the plan they were built
+//!    from.
+//! 2. `compare` checks them again without the plan, against the tables that
+//!    the CPU uses and the memory that the kernel uses at that moment.
 //!
 //! Two small edits of the active tables are possible:
 //!
@@ -32,6 +36,7 @@
 //! maps physical memory at a fixed offset.
 
 mod build;
+mod compare;
 mod entry;
 #[cfg(test)]
 mod fixtures;
@@ -52,6 +57,8 @@ use crate::frames::{self, Frames};
 use crate::{boot, cpu, stack, sync::SpinLock};
 #[cfg(target_os = "none")]
 use build::{BuildError, build};
+#[cfg(target_os = "none")]
+use compare::{Comparison, Use};
 #[cfg(target_os = "none")]
 use entry::{Access, Size, leaf};
 use entry::{Cache, PRESENT, table_entry};
@@ -117,6 +124,10 @@ pub enum Error {
 /// ones did not change, and no memory is lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitError {
+    /// The IDT is not loaded yet. A mistake could not be reported.
+    IdtNotLoaded,
+    /// The code does not run on the kernel stack.
+    NotOnKernelStack,
     /// The CPU has no no-execute protection.
     NoExecuteUnsupported,
     /// No-execute protection is off (EFER.NXE).
@@ -293,12 +304,19 @@ pub struct Summary {
 /// Builds Ferux's own page tables and checks them. The CPU does not use them
 /// yet, and their frames are given back at the end.
 ///
-/// Call it at boot, after [`frames::init`]. On an error, nothing changed.
+/// Call it at boot, after [`frames::init`] and [`cpu::idt::init`]. On an
+/// error, nothing changed.
 #[cfg(target_os = "none")]
 pub fn check_new_tables() -> Result<Summary, InitError> {
     // Held until the end, so no edit changes the active tables meanwhile.
     let edits = EDITS.lock();
+    if !cpu::idt::is_loaded() {
+        return Err(InitError::IdtNotLoaded);
+    }
     CpuState::read().check()?;
+    if !stack::kernel_stack().contains(&cpu::stack_pointer()) {
+        return Err(InitError::NotOnKernelStack);
+    }
 
     let direct_map = boot::hhdm_offset().ok_or(InitError::NoDirectMap)?;
     let regions = boot::memory_map().map_err(|_| InitError::NoMemoryMap)?;
@@ -337,6 +355,8 @@ pub fn check_new_tables() -> Result<Summary, InitError> {
     };
     space.validate(cpu::physical_address_bits())?;
     let frames = build_in_frames(&space)?;
+    compare_with_active(&tables, old_root, &frames, headers, framebuffer)
+        .map_err(|address| InitError::CheckFailed(Hex(address)))?;
     Ok(Summary {
         tables: frames.count(),
     })
@@ -363,6 +383,61 @@ fn build_in_frames(
             Err(BuildError::Failed(error)) => return Err(error),
         }
     }
+}
+
+/// Checks that the new tables in `frames` keep everything usable that the
+/// kernel uses now, on the active tables at `old_root`. The error is the first
+/// address where they do not.
+///
+/// This does not use the plan of the new tables. Every address comes from the
+/// CPU, the linker, the bootloader, or the code that uses it.
+#[cfg(target_os = "none")]
+fn compare_with_active(
+    tables: &DirectMapTables,
+    old_root: u64,
+    frames: &Frames<'_>,
+    headers: &[u8],
+    framebuffer: Option<Range<u64>>,
+) -> Result<(), u64> {
+    let comparison = Comparison {
+        old: tables,
+        old_root,
+        new: tables,
+        new_root: frames.physical_address(),
+        direct_map: tables.direct_map,
+    };
+    let memory = |addresses, usage| comparison.memory(addresses, usage, Cache::WriteBack);
+
+    // The code that runs now.
+    let function = check_new_tables as *const () as u64;
+    memory(function..function + 1, Use::Execute)?;
+    memory(stack::kernel_stack(), Use::Write)?;
+    // `ltr` writes to the GDT, and the CPU writes to the exception stacks.
+    for table_or_stack in cpu::gdt::memory_in_use() {
+        memory(table_or_stack, Use::Write)?;
+    }
+    memory(cpu::idt::memory_in_use(), Use::Read)?;
+    let edits = &raw const EDITS as u64;
+    memory(edits..edits + size_of_val(&EDITS) as u64, Use::Write)?;
+
+    // All code, constants and variables, at both of their addresses.
+    comparison.image(boot::kernel_image(), headers, stack::guard_page().start)?;
+
+    // What the kernel reaches through the direct map: all memory that the
+    // frame allocator hands out, and in it the new tables, and all memory that
+    // the bootloader left.
+    for region in boot::memory_map().into_iter().flatten() {
+        if let MemoryKind::Usable | MemoryKind::BootloaderReclaimable = region.kind {
+            let start = tables.direct_map + region.base;
+            memory(start..start + region.length, Use::Write)?;
+        }
+    }
+    let start = tables.direct_map + frames.physical_address();
+    memory(start..start + frames.bytes().len() as u64, Use::Write)?;
+    if let Some(addresses) = framebuffer {
+        comparison.memory(addresses, Use::Write, Cache::WriteCombining)?;
+    }
+    Ok(())
 }
 
 /// Returns the page that `address` is in, or `None` if it is not mapped. The
@@ -474,9 +549,10 @@ impl Tables for DirectMapTables {
     unsafe fn read(&self, table: u64, index: usize) -> u64 {
         // SAFETY: The caller guarantees that `table` is a page table and that
         // `index` is inside it. Limine's tables are in bootloader-reclaimable
-        // memory, and the device page table is in the kernel image. The
-        // direct map covers both, so the entry is mapped and 8-byte aligned.
-        // The read is volatile, because the CPU writes the accessed and dirty
+        // memory, the ones that `build_in_frames` made are in usable memory,
+        // and the device page table is in the kernel image. The direct map
+        // covers all of them, so the entry is mapped and 8-byte aligned. The
+        // read is volatile, because the CPU writes the accessed and dirty
         // bits of entries.
         unsafe { ptr::read_volatile(self.entry(table, index)) }
     }
@@ -485,9 +561,10 @@ impl Tables for DirectMapTables {
 #[cfg(target_os = "none")]
 impl EditTables for DirectMapTables {
     unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
-        // SAFETY: As for `read`. The direct map is writable. Every edit holds
-        // the `EDITS` lock, so no other edit writes at the same time. The
-        // caller guarantees that the new entry is sound.
+        // SAFETY: As for `read`. The direct map of all three kinds of memory
+        // is writable. Every edit holds the `EDITS` lock, so no other edit
+        // writes at the same time. The caller guarantees that the new entry
+        // is sound.
         unsafe { ptr::write_volatile(self.entry(table, index), entry) };
     }
 }

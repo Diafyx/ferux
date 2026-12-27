@@ -3,20 +3,20 @@
 use super::{FRAME_SIZE, FrameAllocator, InitError};
 use crate::boot::{MemoryKind, MemoryRegion};
 
-pub(super) const MIB: u64 = 1024 * 1024;
-pub(super) const SIZE: u64 = FRAME_SIZE as u64;
+pub(crate) const MIB: u64 = 1024 * 1024;
+pub(crate) const SIZE: u64 = FRAME_SIZE as u64;
 
-pub(super) fn region(base: u64, length: u64, kind: MemoryKind) -> MemoryRegion {
+pub(crate) fn region(base: u64, length: u64, kind: MemoryKind) -> MemoryRegion {
     MemoryRegion { base, length, kind }
 }
 
-pub(super) fn usable(base: u64, length: u64) -> MemoryRegion {
+pub(crate) fn usable(base: u64, length: u64) -> MemoryRegion {
     region(base, length, MemoryKind::Usable)
 }
 
 /// Whether every byte of some frames is `value`. Comparing whole frames is
 /// much faster under Miri than a loop over the bytes.
-pub(super) fn filled(frames: &[u8], value: u8) -> bool {
+pub(crate) fn filled(frames: &[u8], value: u8) -> bool {
     frames
         .chunks(FRAME_SIZE)
         .all(|frame| frame == [value; FRAME_SIZE])
@@ -29,23 +29,36 @@ struct Page {
 }
 
 /// The contents of every byte that no test has changed.
-pub(super) const OLD: u8 = 0xaa;
+pub(crate) const OLD: u8 = 0xaa;
 
-/// An allocator for memory that looks like `PAGES` frames at 1 MiB.
-pub(super) struct TestMemory {
-    pub(super) allocator: FrameAllocator,
-    pub(super) start: *mut u8,
+/// An allocator for memory that looks like frames at 1 MiB.
+pub(crate) struct TestMemory {
+    pub(crate) allocator: FrameAllocator,
+    pub(crate) start: *mut u8,
     // The allocator uses these pages through `start`.
     _pages: Vec<Page>,
 }
 
-pub(super) const PAGES: usize = 16;
+pub(crate) const PAGES: usize = 16;
 
 impl TestMemory {
     /// Every usable region in `regions` must be in the `PAGES` frames at
     /// 1 MiB, or below 1 MiB.
-    pub(super) fn new(regions: &[MemoryRegion]) -> Result<Self, InitError> {
-        let end = MIB + PAGES as u64 * SIZE;
+    pub(crate) fn new(regions: &[MemoryRegion]) -> Result<Self, InitError> {
+        Self::with_pages(regions, PAGES)
+    }
+
+    /// Memory with `count` free frames in a row, for tests that need more than
+    /// `PAGES`. One more frame holds the bitmap.
+    pub(crate) fn with_free_frames(count: usize) -> Self {
+        let pages = count + 1;
+        Self::with_pages(&[usable(MIB, pages as u64 * SIZE)], pages)
+            .expect("the memory map is right")
+    }
+
+    /// The same as `new`, with `count` frames in place of `PAGES`.
+    fn with_pages(regions: &[MemoryRegion], count: usize) -> Result<Self, InitError> {
+        let end = MIB + count as u64 * SIZE;
         for region in regions.iter().filter(|r| r.kind == MemoryKind::Usable) {
             assert!(region.base + region.length <= end);
         }
@@ -53,7 +66,7 @@ impl TestMemory {
             Page {
                 _bytes: [OLD; FRAME_SIZE]
             };
-            PAGES
+            count
         ];
         let start = pages.as_mut_ptr().cast::<u8>();
         let allocator = FrameAllocator::new();
@@ -67,5 +80,11 @@ impl TestMemory {
             start,
             _pages: pages,
         })
+    }
+
+    /// Where physical address 0 would be. Adding the address of a frame gives a
+    /// valid pointer to the frame.
+    pub(crate) fn direct_map(&self) -> *mut u8 {
+        self.start.wrapping_sub(MIB as usize)
     }
 }

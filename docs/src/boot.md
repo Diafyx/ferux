@@ -112,8 +112,8 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 [DEBUG] Memory 0x0000000000001000 - 0x00000000000a0000 Usable
 ...
 [INFO ] Memory map: 32 regions, 201 MiB usable
-[INFO ] Frame allocator: 200 MiB free (51395 frames of 4 KiB)
-[INFO ] Page tables: Ferux's own, 20 tables
+[INFO ] Frame allocator: 200 MiB free (51364 frames of 4 KiB)
+[INFO ] Page tables: Ferux's own, 21 tables
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled
 [INFO ] Keyboard: PS/2, US layout

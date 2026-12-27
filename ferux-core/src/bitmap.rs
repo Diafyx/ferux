@@ -1,8 +1,9 @@
 //! Which numbers of a range are free: one bit for each number.
 //!
-//! The frame allocator uses it for the numbers of frames. This module only does
-//! the bookkeeping. It knows nothing about the memory behind a number, so it
-//! needs no `unsafe` code.
+//! The frame allocator uses it for the numbers of frames, and the range of
+//! kernel memory for the numbers of pages. This module only does the
+//! bookkeeping. It knows nothing about the memory behind a number, so it needs
+//! no `unsafe` code.
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +26,20 @@ pub(crate) struct Bitmap<W> {
 /// Returns the number of words that a bitmap for `count` numbers needs.
 pub(crate) const fn words_for(count: usize) -> usize {
     count.div_ceil(WORD_BITS)
+}
+
+// Kernel memory uses it, which host builds do not have.
+#[cfg(any(target_os = "none", test))]
+impl<const N: usize> Bitmap<[u64; N]> {
+    /// Creates a bitmap for a static, in which no number is free yet. It holds
+    /// only zeros, so the static takes no space in the kernel file.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            words: [0; N],
+            free: 0,
+            search_from: 0,
+        }
+    }
 }
 
 impl<W: AsRef<[u64]> + AsMut<[u64]>> Bitmap<W> {
@@ -175,6 +190,17 @@ mod tests {
             assert_eq!(bitmap.free(), 0);
             assert_eq!(bitmap.allocate(1, 1), None);
         });
+    }
+
+    #[test]
+    fn an_empty_bitmap_for_a_static_works_like_a_new_one() {
+        let mut bitmap = Bitmap::<[u64; 4]>::empty();
+        assert_eq!(bitmap.free(), 0);
+        assert_eq!(bitmap.allocate(1, 1), None);
+        bitmap.release(0..256);
+        assert_eq!(bitmap.free(), 256);
+        assert_eq!(bitmap.allocate(256, 1), Some(0));
+        assert_eq!(bitmap.allocate(1, 1), None);
     }
 
     #[test]

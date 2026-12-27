@@ -110,7 +110,8 @@ pub(crate) fn flush_page(address: u64) {
     // SAFETY: `invlpg` only drops a cached translation. The CPU reads the
     // page tables again when it needs it, so no access changes meaning. The
     // kernel runs in ring 0, where it is allowed. It does not access the
-    // memory at `address`.
+    // memory at `address`. The block has no `nomem` option, so the compiler
+    // does not move memory accesses across it.
     unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
 }
 

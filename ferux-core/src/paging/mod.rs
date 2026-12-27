@@ -18,6 +18,9 @@
 //! 2. `compare` checks them again without the plan, against the tables that
 //!    the CPU uses and the memory that the kernel uses at that moment.
 //!
+//! After the switch, [`pages::allocate`] maps memory in a range of addresses of
+//! its own, and unmaps it again.
+//!
 //! Two small edits of the active tables are possible, before and after the
 //! switch:
 //!
@@ -39,9 +42,15 @@ mod entry;
 #[cfg(test)]
 mod fixtures;
 pub(crate) mod image;
+#[cfg(target_os = "none")]
+pub mod pages;
+#[cfg(any(target_os = "none", test))]
+mod range;
 mod space;
 mod walk;
 
+#[cfg(target_os = "none")]
+use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::Range;
@@ -64,6 +73,8 @@ use entry::{Access, Size, leaf};
 use entry::{Cache, PRESENT, table_entry};
 #[cfg(target_os = "none")]
 use image::Image;
+#[cfg(target_os = "none")]
+use range::LiveTables;
 #[cfg(target_os = "none")]
 use space::AddressSpace;
 use walk::{EditTables, table_index, walk};
@@ -306,7 +317,8 @@ pub struct Summary {
     pub tables: usize,
 }
 
-/// Builds Ferux's own page tables, checks them, and switches to them.
+/// Builds Ferux's own page tables, checks them, and switches to them. After
+/// that, [`pages::allocate`] can hand out kernel memory.
 ///
 /// Every address that is mapped before and after leads to the same memory. So
 /// references and pointers stay valid, but some memory becomes read-only or
@@ -320,7 +332,7 @@ pub struct Summary {
 /// If the CPU does not use the new tables after the switch.
 #[cfg(target_os = "none")]
 pub fn init() -> Result<Summary, InitError> {
-    // Held until the end, so no edit runs during the switch, and interrupts
+    // Held until the switch is done, so no edit runs during it, and interrupts
     // are off.
     let mut edits = EDITS.lock();
     if edits.own_tables {
@@ -401,6 +413,9 @@ pub fn init() -> Result<Summary, InitError> {
         "the CPU does not use the new page tables"
     );
     edits.own_tables = true;
+    // The next function takes a lock that is never held together with this one.
+    drop(edits);
+    pages::open();
     Ok(summary)
 }
 
@@ -502,7 +517,8 @@ pub fn lookup(address: u64) -> Result<Option<MappedPage>, Error> {
 /// address up.
 ///
 /// The page tables are locked while `f` runs. If `f` calls a function of this
-/// module that reads or changes them, the CPU core waits forever.
+/// module that reads or changes them, or allocates or drops [`pages::Pages`],
+/// the CPU core waits forever.
 ///
 /// Refused if 5-level paging is on or Limine gave no direct map.
 #[cfg(target_os = "none")]
@@ -625,11 +641,36 @@ impl Tables for DirectMapTables {
 #[cfg(target_os = "none")]
 impl EditTables for DirectMapTables {
     unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
+        // The write is an `asm!` block without the `nomem` option. So the
+        // compiler finishes every memory access that comes before it in the
+        // code, and starts none that comes after it. A page table entry changes
+        // what an address means, which the compiler does not know:
+        //
+        // - A new frame or table must be filled with zeros before an entry
+        //   leads to it. The zeros are written at another address.
+        // - The last use of a page must be over before its entry is cleared.
+        //
         // SAFETY: As for `read`. The direct map of all three kinds of memory
         // is writable. Every edit holds the `EDITS` lock, so no other edit
         // writes at the same time. The caller guarantees that the new entry
         // is sound.
-        unsafe { ptr::write_volatile(self.entry(table, index), entry) };
+        unsafe {
+            asm!(
+                "mov qword ptr [{address}], {entry}",
+                address = in(reg) self.entry(table, index),
+                entry = in(reg) entry,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "none")]
+// SAFETY: `cpu::flush_page` removes every translation of the page that the CPU
+// core has. No other core runs.
+unsafe impl LiveTables for DirectMapTables {
+    fn flush(&mut self, address: u64) {
+        cpu::flush_page(address);
     }
 }
 
@@ -671,7 +712,8 @@ struct Edits {
 }
 
 /// Held during every edit and during [`init`], so only one of them runs at a
-/// time.
+/// time. The frame allocator may be called while it is held, but the lock of
+/// the addresses in `range` must not be taken.
 #[cfg(target_os = "none")]
 static EDITS: SpinLock<Edits> = SpinLock::new(Edits {
     slot: None,

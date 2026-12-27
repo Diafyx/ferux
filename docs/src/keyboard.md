@@ -40,7 +40,7 @@ Ferux does not use the mouse port, and it does not set the lights on the keyboar
 
 ## The queue
 
-The queue holds 64 bytes. If it is full, new bytes are dropped until the queue has been emptied. `keyboard::read` then returns the number of dropped bytes, at the place where they are missing. The kernel logs a warning and treats all keys as released, because a dropped byte may have said that a key came up.
+The queue holds 64 bytes. If it is full, new bytes are dropped until the queue has been emptied. If the last dropped byte is in the middle of a scan code, the rest of that scan code is dropped too, because it would look like another key. `keyboard::read` then returns the number of dropped bytes, at the place where they are missing. The kernel logs a warning and treats all keys as released, because a dropped byte may have said that a key came up.
 
 `keyboard::read` waits with `ferux_core::cpu::wait_for`. This function checks the queue with interrupts off. If the queue is empty, it runs `sti` directly followed by `hlt`. The CPU takes no interrupt between these two instructions, so a key press can never arrive unnoticed between the check and the sleep.
 
@@ -88,4 +88,4 @@ To try it, run `cargo xtask run`, click into the QEMU window, and type.
 
 The test runner presses the keys with the `sendkey` command of the QEMU monitor. It listens on a free local TCP port, and QEMU connects to it. See [Testing](testing.md#pressing-keys).
 
-Unit tests check the queue, the controller configuration, the characters of the main block with Shift and Caps Lock, the number pad, the sequences with more than one byte, and that no byte sequence makes the decoder panic.
+Unit tests check the queue, also with bytes dropped at every place in a sequence of scan codes, the controller configuration, the characters of the main block with Shift and Caps Lock, the number pad, the sequences with more than one byte, and that no byte sequence makes the decoder panic.

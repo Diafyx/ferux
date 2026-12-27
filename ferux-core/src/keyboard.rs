@@ -98,6 +98,11 @@ const MAX_OLD_BYTES: u32 = 64;
 /// The number of bytes that the queue holds.
 const QUEUE_SIZE: usize = 64;
 
+/// The first byte of a scan code of two bytes.
+const EXTENDED: u8 = 0xe0;
+/// The first byte of a scan code of three bytes, which the Pause key sends.
+const PAUSE_PREFIX: u8 = 0xe1;
+
 /// Set by the first call to [`init`] that uses the controller.
 #[cfg(target_os = "none")]
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -129,7 +134,8 @@ pub enum Error {
 pub enum Input {
     /// The next byte from the keyboard.
     Byte(u8),
-    /// The queue was full, and this many bytes were dropped here.
+    /// The queue was full, and this many bytes were dropped here. The next
+    /// byte is the first of a scan code.
     Dropped(u32),
 }
 
@@ -390,7 +396,9 @@ fn read_data() -> u8 {
 /// A queue of bytes in the order they arrived.
 ///
 /// When it is full, it drops new bytes until it has been emptied. So all
-/// dropped bytes are in one place, after the bytes in the queue.
+/// dropped bytes are in one place, after the bytes in the queue. The gap
+/// always ends between two scan codes. Otherwise the rest of a scan code would
+/// look like another key.
 struct Queue {
     bytes: [u8; QUEUE_SIZE],
     /// The index of the oldest byte.
@@ -398,6 +406,9 @@ struct Queue {
     length: usize,
     /// The number of bytes dropped after the last byte in the queue.
     dropped: u32,
+    /// The number of bytes still to come in the current scan code, whether
+    /// its first bytes were stored or dropped.
+    to_come: u8,
 }
 
 impl Queue {
@@ -407,10 +418,16 @@ impl Queue {
             start: 0,
             length: 0,
             dropped: 0,
+            to_come: 0,
         }
     }
 
     fn push(&mut self, byte: u8) {
+        self.to_come = match (self.to_come, byte) {
+            (0, EXTENDED) => 1,
+            (0, PAUSE_PREFIX) => 2,
+            (to_come, _) => to_come.saturating_sub(1),
+        };
         if self.length == QUEUE_SIZE || self.dropped > 0 {
             self.dropped = self.dropped.saturating_add(1);
             return;
@@ -422,6 +439,11 @@ impl Queue {
     #[cfg(any(target_os = "none", test))]
     fn pop(&mut self) -> Option<Input> {
         if self.length == 0 {
+            if self.to_come > 0 {
+                // If bytes were dropped, the rest of this scan code is dropped
+                // too, before the gap is reported.
+                return None;
+            }
             let dropped = core::mem::take(&mut self.dropped);
             return (dropped > 0).then_some(Input::Dropped(dropped));
         }
@@ -575,6 +597,51 @@ mod tests {
         assert_eq!(queue.pop(), None);
         queue.push(4);
         assert_eq!(queue.pop(), Some(Input::Byte(4)));
+    }
+
+    #[test]
+    fn gap_ends_only_between_two_scan_codes() {
+        // Right Ctrl goes down and up, then Pause, then A goes down.
+        let codes: [&[u8]; 5] = [
+            &[0xe0, 0x1d],
+            &[0xe0, 0x9d],
+            &[0xe1, 0x1d, 0x45],
+            &[0xe1, 0x9d, 0xc5],
+            &[0x1e],
+        ];
+        let bytes = codes.concat();
+        // Where each scan code ends.
+        let mut ends = Vec::new();
+        let mut end = 0;
+        for code in codes {
+            end += code.len();
+            ends.push(end);
+        }
+        // The first `stored` bytes still fit in the queue. It is emptied once
+        // `arrived` bytes have arrived, and again after each further byte.
+        for stored in 0..bytes.len() {
+            for arrived in stored + 1..=bytes.len() {
+                let mut queue = Queue::new();
+                for _ in stored..QUEUE_SIZE {
+                    queue.push(0x02);
+                }
+                for &byte in &bytes[..arrived] {
+                    queue.push(byte);
+                }
+                let mut inputs: Vec<Input> = std::iter::from_fn(|| queue.pop()).collect();
+                for &byte in &bytes[arrived..] {
+                    queue.push(byte);
+                    inputs.extend(queue.pop());
+                }
+
+                let end = *ends.iter().find(|&&end| end >= arrived).unwrap();
+                let mut expected = vec![Input::Byte(0x02); QUEUE_SIZE - stored];
+                expected.extend(bytes[..stored].iter().map(|&byte| Input::Byte(byte)));
+                expected.push(Input::Dropped((end - stored) as u32));
+                expected.extend(bytes[end..].iter().map(|&byte| Input::Byte(byte)));
+                assert_eq!(inputs, expected, "stored {stored}, arrived {arrived}");
+            }
+        }
     }
 
     #[test]

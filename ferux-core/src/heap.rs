@@ -849,6 +849,8 @@ mod tests {
             (2 * FRAME_SIZE, false),
             (3 * FRAME_SIZE, true),
             (2 * FRAME_SIZE + 1, false),
+            // Two pages are enough now, so the third one must not stay behind.
+            (FRAME_SIZE + 1, true),
             (10, true),
         ] {
             let before = memory.start;

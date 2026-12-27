@@ -14,14 +14,27 @@
 //! A request larger than a frame gets pages of its own, and freeing it gives
 //! them back.
 //!
-//! When there is no memory, the heap returns an error and changes nothing.
-//! It keeps the frames that it took for blocks, also when all of their blocks
-//! are free.
+//! When there is no memory, the heap returns an error, and everything that is
+//! allocated stays as it was. Only page tables that were added for a large
+//! request stay. The heap keeps the frames that it took for blocks, also when
+//! all of their blocks are free.
+//!
+//! The heap calls the frame allocator and `paging::pages` only while its own
+//! lock is free. They must never use the heap themselves, because it would
+//! call itself without end.
+//!
+//! Interrupt handlers must not use the heap. An attempt panics.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
 
+#[cfg(target_os = "none")]
+use crate::cpu;
+#[cfg(target_os = "none")]
+use crate::frames;
 use crate::frames::FRAME_SIZE;
+#[cfg(target_os = "none")]
+use crate::paging::pages::{self, Guards, Pages};
 use crate::sync::SpinLock;
 
 /// The size of the smallest blocks. A free block must have room for a
@@ -51,7 +64,22 @@ pub struct Usage {
     pub taken: usize,
 }
 
-/// What a [`Heap`] works with. Unit tests use memory of the host.
+/// The heap of the kernel, which Rust's `alloc` library uses. It needs no setup:
+/// before the frame allocator is set up, every request is refused as out of
+/// memory.
+#[cfg(target_os = "none")]
+#[global_allocator]
+static HEAP: Heap<Kernel> = Heap::new(Kernel, cfg!(feature = "heap-fill"));
+
+/// Returns how much memory the kernel heap uses. Page tables that were added
+/// for large requests do not count.
+#[cfg(target_os = "none")]
+pub fn usage() -> Usage {
+    HEAP.usage()
+}
+
+/// What a [`Heap`] works with: its memory, and whether it may be used now. The
+/// kernel has [`Kernel`]. Unit tests use memory of the host.
 ///
 /// # Safety
 ///
@@ -87,6 +115,54 @@ unsafe trait Machine {
     /// `address` must be the start of `count` pages from one call of `pages`
     /// that were not given back yet, and nothing may use them any more.
     unsafe fn free_pages(&self, address: usize, count: usize);
+
+    /// Whether the code runs in an interrupt handler.
+    fn in_interrupt(&self) -> bool;
+}
+
+/// Large requests have guard pages, so an access right after the last page causes
+/// a page fault. It must be the same for taking pages and for giving them back.
+#[cfg(target_os = "none")]
+const GUARDS: Guards = Guards::Around;
+
+/// The machine that the kernel runs on.
+#[cfg(target_os = "none")]
+struct Kernel;
+
+#[cfg(target_os = "none")]
+// SAFETY:
+// - `Frames::into_raw` returns the start of a frame that nothing else uses, and
+//   that is never given back. The frame allocator computes every such pointer
+//   from its pointer to the direct map, so each may access all frames.
+// - `Pages::into_raw` returns the start of mapped, writable pages that nothing
+//   else uses until `Pages::from_raw` makes an owner again.
+// - The pointer from `Pages::into_raw` has exposed provenance, and so has the
+//   one from `pages_at`. The pages are not part of a Rust variable, so both may
+//   access all of them.
+unsafe impl Machine for Kernel {
+    fn frame(&self) -> Option<NonNull<u8>> {
+        NonNull::new(frames::allocate().ok()?.into_raw())
+    }
+
+    fn pages(&self, count: usize) -> Option<NonNull<u8>> {
+        pages::allocate(count, GUARDS).ok().map(Pages::into_raw)
+    }
+
+    fn pages_at(&self, address: usize) -> *mut u8 {
+        ptr::with_exposed_provenance_mut(address)
+    }
+
+    unsafe fn free_pages(&self, address: usize, count: usize) {
+        // SAFETY: `pages` got these pages from `into_raw`, with the same guard
+        // pages. The caller guarantees that the count is the same, that they
+        // were not given back yet, and that nothing uses them any more. The new
+        // owner is only dropped, so the bytes need not be initialized.
+        drop(unsafe { Pages::from_raw(address as u64, count, GUARDS) });
+    }
+
+    fn in_interrupt(&self) -> bool {
+        cpu::in_interrupt()
+    }
 }
 
 /// Which memory a request gets.
@@ -145,7 +221,7 @@ struct Node {
     next: *mut Node,
 }
 
-/// A heap.
+/// A heap. Ferux has one, in a static. Unit tests make their own.
 struct Heap<M> {
     machine: M,
     state: SpinLock<State>,
@@ -182,6 +258,19 @@ impl<M: Machine> Heap<M> {
 
     fn usage(&self) -> Usage {
         self.state.lock().usage
+    }
+
+    /// Checks that no interrupt handler runs.
+    ///
+    /// A handler would not wait for the lock forever, because interrupts are off
+    /// while the heap is locked. But they are off in the handler too, and it
+    /// takes long to get new memory. The same rule for every request makes
+    /// mistakes show up early, and not only when a list of blocks is empty.
+    fn refuse_interrupts(&self) {
+        assert!(
+            !self.machine.in_interrupt(),
+            "the heap was used in an interrupt handler"
+        );
     }
 
     /// Returns a block of `class`, or null if there is no memory.
@@ -341,6 +430,7 @@ impl State {
 // tests it does, but there the heap is not the global allocator.
 unsafe impl<M: Machine> GlobalAlloc for Heap<M> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.refuse_interrupts();
         match Place::of(layout) {
             Some(Place::Block(class)) => self.allocate_block(class),
             Some(Place::Pages(count)) => self.allocate_pages(count),
@@ -349,6 +439,7 @@ unsafe impl<M: Machine> GlobalAlloc for Heap<M> {
     }
 
     unsafe fn dealloc(&self, start: *mut u8, layout: Layout) {
+        self.refuse_interrupts();
         let address = start.addr();
         match Place::of(layout).expect("the heap never returned memory for this layout") {
             Place::Block(class) => {
@@ -367,6 +458,7 @@ unsafe impl<M: Machine> GlobalAlloc for Heap<M> {
     }
 
     unsafe fn realloc(&self, start: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        self.refuse_interrupts();
         // SAFETY: The alignment is from a valid layout. The caller guarantees
         // that the new size, rounded up to it, is at most `isize::MAX`.
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
@@ -398,8 +490,9 @@ mod tests {
     use super::*;
     use core::ops::Range;
     use core::slice;
-    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
     use std::collections::BTreeMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
 
     #[derive(Clone)]
@@ -424,6 +517,7 @@ mod tests {
         /// The pages in use for large requests: their address, the pointer to
         /// them, and how many there are. They do not come from the frames.
         large: Mutex<BTreeMap<usize, (AtomicPtr<u8>, usize)>>,
+        in_interrupt: AtomicBool,
         // The heap uses these pages through `start`.
         pages: Vec<Page>,
     }
@@ -438,6 +532,7 @@ mod tests {
                 start: AtomicPtr::new(pages.as_mut_ptr().cast()),
                 requests: AtomicUsize::new(0),
                 large: Mutex::new(BTreeMap::new()),
+                in_interrupt: AtomicBool::new(false),
                 pages,
             }
         }
@@ -486,6 +581,10 @@ mod tests {
             // SAFETY: The pages are from `pages` with this count, which used
             // the same layout. The caller guarantees that nothing uses them.
             unsafe { std::alloc::dealloc(start.into_inner(), layout) };
+        }
+
+        fn in_interrupt(&self) -> bool {
+            self.in_interrupt.load(Ordering::Relaxed)
         }
     }
 
@@ -865,6 +964,36 @@ mod tests {
             assert_eq!(again.start, start);
             assert!(again.is_intact());
         }
+    }
+
+    #[test]
+    fn interrupt_handlers_are_refused() {
+        let heap = heap_with(1);
+        let mut memory = Owned::new(&heap, 100, 8, 1).unwrap();
+        let before = heap.usage();
+        let refused = |call: &mut dyn FnMut()| {
+            heap.machine.in_interrupt.store(true, Ordering::Relaxed);
+            let message = catch_unwind(AssertUnwindSafe(call)).unwrap_err();
+            heap.machine.in_interrupt.store(false, Ordering::Relaxed);
+            assert_eq!(
+                message.downcast_ref::<&str>(),
+                Some(&"the heap was used in an interrupt handler")
+            );
+            assert_eq!(heap.usage(), before);
+        };
+        refused(&mut || drop(Owned::new(&heap, 100, 8, 2)));
+        refused(&mut || drop(Owned::new(&heap, FRAME_SIZE + 1, 8, 2)));
+        refused(&mut || {
+            memory.resize(101);
+        });
+        refused(&mut || {
+            // SAFETY: The memory is from this heap with this layout. The heap
+            // panics before it takes the memory back, so `memory` can still
+            // use it.
+            unsafe { heap.dealloc(memory.start, memory.layout) };
+        });
+        assert!(memory.is_intact());
+        assert!(memory.resize(101), "the heap works again");
     }
 
     /// Makes many requests in an order that looks random but is the same in

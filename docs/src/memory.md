@@ -29,7 +29,7 @@ A `Frames` value is the only way to reach its memory. `bytes()` and `bytes_mut()
 
 - **It has one owner.** Dropping the value gives the frames back. So safe code cannot use frames after it gave them back, and cannot give them back twice. Both mistakes fail to compile.
 - **It starts as zeros.** The allocator fills the frames every time it hands them out, so a new owner never sees old data. It does this after it released its lock, so interrupts are not off during the writes.
-- **It can be kept for good.** `core::mem::forget` gives up the value without freeing the frames.
+- **It can be kept for good.** `core::mem::forget` gives up the value without freeing the frames. The [kernel heap](heap.md) keeps its frames in a similar way: inside `ferux-core`, it can turn the value into a pointer.
 
 ### The bitmap
 
@@ -133,7 +133,7 @@ A `Pages` value has these rules:
 - **It can have guard pages.** With `Guards::Around`, the addresses of one page before and one page after are reserved and never mapped. So an access just past either end causes a page fault. Guard pages use no memory. With `Guards::None`, other pages may come right before and after.
 - **It can be given up and taken back.** `into_raw` returns a pointer and leaves the pages mapped. `Pages::from_raw` makes an owner again. It is `unsafe`, because the caller has to pass the same address, count and guards, and only once.
 
-The functions need no heap, so a heap can be built on top of them. They work with interrupts on and off. Handlers of exceptions and of non-maskable interrupts must not call them or drop a `Pages` value, because the code that they stopped could hold one of the locks. Other interrupts are off while a lock is held.
+The functions need no heap, because the [kernel heap](heap.md#large-requests) is built on top of them. They work with interrupts on and off. Handlers of exceptions and of non-maskable interrupts must not call them or drop a `Pages` value, because the code that they stopped could hold one of the locks. Other interrupts are off while a lock is held.
 
 ### The range
 

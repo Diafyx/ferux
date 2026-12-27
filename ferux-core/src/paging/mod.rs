@@ -513,7 +513,8 @@ pub fn lookup(address: u64) -> Result<Option<MappedPage>, Error> {
 ///
 /// The page tables are locked while `f` runs. If `f` calls a function of this
 /// module that reads or changes them, or allocates or drops [`pages::Pages`],
-/// the CPU core waits forever.
+/// the CPU core waits forever. The kernel heap does that for large requests, so
+/// `f` must not use the heap. For example, it must not add to a `Vec`.
 ///
 /// Refused if 5-level paging is on or Limine gave no direct map.
 #[cfg(target_os = "none")]

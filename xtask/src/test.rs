@@ -378,6 +378,39 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "heap",
+        kernel: Kernel::Test("heap"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "heap_out_of_memory",
+        kernel: Kernel::Test("heap_out_of_memory"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] using up all memory\n",
+                "KERNEL PANIC: memory allocation of 1024 bytes failed\n",
+                "  at ",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "heap_interrupt",
+        kernel: Kernel::Test("heap_interrupt"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] the heap works outside of a handler\n",
+                "KERNEL PANIC: the heap was used in an interrupt handler\n",
+                "  at ",
+                "heap.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "write_code",
         kernel: Kernel::Test("write_code"),
         setup: Setup::Plain,

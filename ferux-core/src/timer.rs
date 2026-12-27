@@ -91,7 +91,8 @@ pub enum Error {
 ///
 /// `on_tick` runs on every tick, with interrupts off. If it waits for a
 /// lock that the interrupted code holds, the CPU core hangs. Locks turn
-/// interrupts off, so this cannot happen with a [`SpinLock`].
+/// interrupts off, so this cannot happen with a [`SpinLock`]. The function
+/// must not use the heap, also not to free memory. An attempt panics.
 ///
 /// Interrupts stay off. Turn them on with
 /// [`crate::cpu::enable_interrupts`].

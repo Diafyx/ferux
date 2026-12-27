@@ -14,6 +14,8 @@ pub mod target;
 #[cfg(feature = "exception-tests")]
 pub mod trigger;
 
+#[cfg(target_os = "none")]
+pub(crate) use idt::in_interrupt;
 pub(crate) use interrupts::InterruptsOff;
 pub use interrupts::{EnableError, disable_interrupts, without_interrupts};
 #[cfg(target_os = "none")]

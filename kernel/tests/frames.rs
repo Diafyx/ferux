@@ -25,7 +25,8 @@ ferux_core::entry_point!(main);
 /// Room for every frame of the 256 MiB that QEMU gives the machine.
 const MAX_FRAMES: usize = 256 * 1024 * 1024 / FRAME_SIZE;
 
-/// The allocated frames. There is no heap yet, and the stack is too small.
+/// The allocated frames. A list on the heap would take frames itself, and the
+/// stack is too small.
 static HELD: SpinLock<[Option<Frames<'static>>; MAX_FRAMES]> =
     SpinLock::new([const { None }; MAX_FRAMES]);
 

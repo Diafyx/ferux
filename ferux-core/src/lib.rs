@@ -18,9 +18,10 @@ pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
 pub mod frames;
-// The kernel does not use the heap yet, only the unit tests do.
-#[cfg(test)]
-mod heap;
+// Host builds use the allocator of the standard library. They only compile this
+// module for its unit tests.
+#[cfg(any(target_os = "none", test))]
+pub mod heap;
 pub mod keyboard;
 pub mod panic;
 // The page tables map the kernel image, which only exists in kernel builds.

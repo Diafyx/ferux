@@ -86,7 +86,8 @@ pub enum Error {
 /// Starts the timer: moves the PIC lines to vectors 32 to 47, masks all of
 /// them except the timer line, routes the PIC to this CPU core through the
 /// local APIC, and starts the PIT at about 100 Hz. Call it once, at boot,
-/// after the IDT is loaded.
+/// after the IDT is loaded and [`crate::paging::init`] has switched the page
+/// tables.
 ///
 /// `on_tick` runs on every tick, with interrupts off. If it waits for a
 /// lock that the interrupted code holds, the CPU core hangs. Locks turn

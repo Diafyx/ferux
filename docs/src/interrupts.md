@@ -37,7 +37,7 @@ The PIT counts down from a *divisor* at a fixed input clock of 3579545 / 3 Hz, a
 
 | Function | What it does |
 |---|---|
-| `timer::init(on_tick)` | Sets up the PICs, routes them through the local APIC and starts the PIT, with interrupts still off. `on_tick` is an optional function that runs on every tick. It is refused if called a second time, or if the local APIC is missing or not set up as expected. |
+| `timer::init(on_tick)` | Sets up the PICs, routes them through the local APIC and starts the PIT, with interrupts still off. `on_tick` is an optional function that runs on every tick. It is refused if called a second time, before `paging::init` has switched the page tables, or if the local APIC is missing or not set up as expected. |
 | `timer::is_running()` | Whether the timer has been started. This does not mean that ticks arrive. |
 | `timer::wait_for_tick()` | Waits for the next tick, with a time limit, and returns whether it came. |
 | `timer::ticks()` | The number of ticks since the timer started. |
@@ -46,7 +46,7 @@ The PIT counts down from a *divisor* at a fixed input clock of 3579545 / 3 Hz, a
 
 The tick function runs in the interrupt handler, with interrupts off. If it waits for a lock that the interrupted code holds, the CPU core hangs. A lock turns interrupts off while it is held, so a tick never arrives while the interrupted code holds one. The tick function may therefore write to the log. It cannot turn interrupts on: `cpu::enable_interrupts` is refused inside a handler.
 
-The kernel calls `timer::init` once, after the IDT is loaded, and logs the rate. Then it turns interrupts on with `ferux_core::cpu::enable_interrupts`:
+The kernel calls `timer::init` once, after the IDT is loaded and Ferux's own [page tables](memory.md#page-tables) are active, and logs the rate. Then it turns interrupts on with `ferux_core::cpu::enable_interrupts`:
 
 ```text
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)

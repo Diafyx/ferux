@@ -18,20 +18,15 @@
 //! 2. `compare` checks them again without the plan, against the tables that
 //!    the CPU uses and the memory that the kernel uses at that moment.
 //!
-//! After the switch, [`pages::allocate`] maps memory in a range of addresses of
-//! its own, and unmaps it again.
+//! After the switch, one range of addresses is for pages that come and go while
+//! the kernel runs:
 //!
-//! Two small edits of the active tables are possible, before and after the
-//! switch:
+//! - [`pages::allocate`] maps memory for the kernel, and unmaps it again.
+//! - [`map_device_page`] maps one page of device registers, uncached.
 //!
-//! - [`map_device_page`] maps one page of device registers, uncached, in the
-//!   2 MiB slot right after the kernel image. The page table for that slot
-//!   is reserved inside the kernel image, so no memory allocator is needed.
-//! - [`unmap_guard_page`] marks a [`GuardPage`] as not present, so any access
-//!   to it causes a page fault.
-//!
-//! Each edit walks the tables first and checks every entry on the way. If a
-//! check fails, it returns an [`Error`] and writes nothing.
+//! [`unmap_guard_page`] marks a [`GuardPage`] in the kernel image as not
+//! present, so any access to it causes a page fault. It works before and after
+//! the switch.
 //!
 //! Ferux reaches the tables through the higher-half direct map (HHDM), which
 //! maps physical memory at a fixed offset.
@@ -68,9 +63,7 @@ use crate::{boot, cpu, stack};
 use build::{BuildError, build};
 #[cfg(target_os = "none")]
 use compare::{Comparison, Use};
-#[cfg(target_os = "none")]
-use entry::{Access, Size, leaf};
-use entry::{Cache, PRESENT, table_entry};
+use entry::{Cache, PRESENT};
 #[cfg(target_os = "none")]
 use image::Image;
 #[cfg(target_os = "none")]
@@ -87,7 +80,7 @@ pub use image::ImageError;
 /// The size of a page.
 pub const PAGE_SIZE: u64 = 4096;
 
-/// The size of a large page at level 2, and of the slot for device pages.
+/// The size of a large page at level 2.
 const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 
 /// The number of entries in a page table.
@@ -100,7 +93,8 @@ const ENTRIES: usize = 512;
 #[cfg(target_os = "none")]
 const FIRST_TABLE_COUNT: usize = 8;
 
-/// Why a page table edit or a lookup was refused. Nothing was written.
+/// Why the page tables could not be read, or an edit was refused. No page was
+/// mapped or unmapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// 5-level paging is on. Ferux only supports 4-level paging.
@@ -113,16 +107,18 @@ pub enum Error {
     NotAligned,
     /// The physical address is beyond what the CPU can address.
     AddressTooHigh,
-    /// The memory map lists the page as memory, not as device registers.
+    /// The page is memory, not device registers.
     NotDeviceMemory,
     /// No-execute protection is off, so the mapping would be executable.
     NoExecuteOff,
     /// PAT entry 3 does not mean uncached, so the mapping would be cached.
     PatNotUncached,
-    /// Something is already mapped in the 2 MiB slot after the kernel image.
-    SlotInUse,
-    /// All 512 device pages in the slot are used.
-    SlotFull,
+    /// [`init`] has not switched to Ferux's own page tables yet.
+    NotReady,
+    /// There are not enough free frames for the page tables.
+    OutOfFrames,
+    /// There are not enough free addresses in a row.
+    OutOfAddresses,
     /// The address, or a table on the way to it, is not mapped.
     NotMapped,
     /// The address is mapped as part of a larger page.
@@ -131,15 +127,22 @@ pub enum Error {
     OutsideKernelImage,
 }
 
+#[cfg(any(target_os = "none", test))]
+impl From<range::Error> for Error {
+    fn from(error: range::Error) -> Self {
+        match error {
+            range::Error::OutOfFrames => Self::OutOfFrames,
+            range::Error::OutOfAddresses => Self::OutOfAddresses,
+        }
+    }
+}
+
 /// Why [`init`] did not switch to Ferux's own page tables. The old ones are
 /// still active, and no memory is lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitError {
     /// [`init`] succeeded before.
     AlreadyInitialized,
-    /// [`map_device_page`] was called before. The new tables would not have
-    /// its page.
-    DevicePageMapped,
     /// The IDT is not loaded yet. A mistake could not be reported.
     IdtNotLoaded,
     /// The code does not run on the kernel stack.
@@ -208,11 +211,6 @@ impl fmt::Debug for Hex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:#x}", self.0)
     }
-}
-
-/// Returns `value` rounded up to a multiple of `align`, a power of two.
-const fn align_up(value: u64, align: u64) -> u64 {
-    (value + align - 1) & !(align - 1)
 }
 
 /// The registers that decide what page table entries mean.
@@ -324,8 +322,8 @@ pub struct Summary {
 /// references and pointers stay valid, but some memory becomes read-only or
 /// not executable, and some is not mapped any more.
 ///
-/// Call it once, at boot, after [`frames::init`] and [`cpu::idt::init`], and
-/// before the first [`map_device_page`]. On an error, nothing changed.
+/// Call it once, at boot, after [`frames::init`] and [`cpu::idt::init`]. On an
+/// error, nothing changed.
 ///
 /// # Panics
 ///
@@ -337,9 +335,6 @@ pub fn init() -> Result<Summary, InitError> {
     let mut edits = EDITS.lock();
     if edits.own_tables {
         return Err(InitError::AlreadyInitialized);
-    }
-    if edits.slot.is_some() {
-        return Err(InitError::DevicePageMapped);
     }
     if !cpu::idt::is_loaded() {
         return Err(InitError::IdtNotLoaded);
@@ -533,11 +528,22 @@ pub fn for_each_page(mut f: impl FnMut(MappedPage)) -> Result<(), Error> {
 /// memory. Only regions of the reserved kind may overlap it, because the
 /// direct map leaves those out, and Rust code never uses them. Pages that
 /// the map does not list at all are allowed.
+///
+/// `image` and `framebuffer` are the physical addresses of the kernel image and
+/// of the framebuffer. The page must not be in them, also if the map does not
+/// list them. The Limine protocol calls its entries for these two illustrative.
 fn check_device_page(
     regions: impl Iterator<Item = MemoryRegion>,
+    image: &Range<u64>,
+    framebuffer: Option<&Range<u64>>,
     physical: u64,
 ) -> Result<(), Error> {
     let end = physical + PAGE_SIZE;
+    for used in [Some(image), framebuffer].into_iter().flatten() {
+        if used.start < end && physical < used.end {
+            return Err(Error::NotDeviceMemory);
+        }
+    }
     for region in regions {
         let overlaps = region.base < end && physical < region.base.saturating_add(region.length);
         if overlaps && region.kind != MemoryKind::Reserved {
@@ -547,32 +553,13 @@ fn check_device_page(
     Ok(())
 }
 
-/// Installs the page table at `table` for the 2 MiB slot at `address`. The
-/// level 2 entry for the slot must be empty, or nothing is written.
-///
-/// # Safety
-///
-/// `table` must be the physical address of a page table with only empty
-/// entries, which nothing else uses as a page table. `root` must be the
-/// top-level table of the hierarchy that `tables` reads and changes.
-unsafe fn install_table(
-    tables: &mut impl EditTables,
-    root: u64,
-    address: u64,
-    table: u64,
-) -> Result<(), Error> {
-    let level_2 = walk(tables, root, address, 2)?;
-    let index = table_index(address, 2);
-    // SAFETY: `walk` returned the level 2 table on the way to `address`, and
-    // `table_index` returns less than 512.
-    if unsafe { tables.read(level_2, index) } != 0 {
-        return Err(Error::SlotInUse);
-    }
-    // SAFETY: As above. The entry was empty, so nothing was mapped in the
-    // slot. The caller guarantees that the new table is empty, so nothing is
-    // mapped there after the write either.
-    unsafe { tables.write(level_2, index, table_entry(table)) };
-    Ok(())
+/// Returns the physical addresses of `addresses`, which must be mapped and in
+/// one piece in physical memory too.
+#[cfg(target_os = "none")]
+fn physical_range(addresses: Range<u64>) -> Result<Range<u64>, Error> {
+    let page = lookup(addresses.start)?.ok_or(Error::NotMapped)?;
+    let start = page.translate(addresses.start);
+    Ok(start..start + (addresses.end - addresses.start))
 }
 
 /// Marks the 4 KiB page at `address` as not present. It must be mapped by a
@@ -629,11 +616,10 @@ impl Tables for DirectMapTables {
     unsafe fn read(&self, table: u64, index: usize) -> u64 {
         // SAFETY: The caller guarantees that `table` is a page table and that
         // `index` is inside it. Limine's tables are in bootloader-reclaimable
-        // memory, Ferux's own are in usable memory, and the device page table
-        // is in the kernel image. The direct map covers all of them, in
-        // Limine's tables and in Ferux's, so the entry is mapped and 8-byte
-        // aligned. The read is volatile, because the CPU writes the accessed
-        // and dirty bits of entries.
+        // memory, and Ferux's own are in usable memory. The direct map covers
+        // both, in Limine's tables and in Ferux's, so the entry is mapped and
+        // 8-byte aligned. The read is volatile, because the CPU writes the
+        // accessed and dirty bits of entries.
         unsafe { ptr::read_volatile(self.entry(table, index)) }
     }
 }
@@ -650,8 +636,8 @@ impl EditTables for DirectMapTables {
         //   leads to it. The zeros are written at another address.
         // - The last use of a page must be over before its entry is cleared.
         //
-        // SAFETY: As for `read`. The direct map of all three kinds of memory
-        // is writable. Every edit holds the `EDITS` lock, so no other edit
+        // SAFETY: As for `read`. The direct map of both kinds of memory is
+        // writable. Every edit holds the `EDITS` lock, so no other edit
         // writes at the same time. The caller guarantees that the new entry
         // is sound.
         unsafe {
@@ -674,37 +660,9 @@ unsafe impl LiveTables for DirectMapTables {
     }
 }
 
-/// A page table, reserved in the kernel image for the device page slot.
-#[cfg(target_os = "none")]
-#[repr(C, align(4096))]
-struct PageTable(UnsafeCell<[u64; ENTRIES]>);
-
-// SAFETY: Rust code never creates a reference to the table. Only the CPU
-// reads it, and `DirectMapTables` writes it through the direct map while it
-// holds the `EDITS` lock.
-#[cfg(target_os = "none")]
-unsafe impl Sync for PageTable {}
-
-/// The page table for the device page slot. It starts empty.
-#[cfg(target_os = "none")]
-static DEVICE_TABLE: PageTable = PageTable(UnsafeCell::new([0; ENTRIES]));
-
-/// The device page slot, once [`map_device_page`] has set it up.
-#[cfg(target_os = "none")]
-struct Slot {
-    /// The virtual address of the slot.
-    start: u64,
-    /// The physical address of [`DEVICE_TABLE`].
-    table: u64,
-    /// The number of pages mapped so far.
-    used: usize,
-}
-
 /// What has changed in the active page tables since the start.
 #[cfg(target_os = "none")]
 struct Edits {
-    /// `None` until the first device page is mapped.
-    slot: Option<Slot>,
     /// How many guard pages were unmapped.
     guard_pages: usize,
     /// Whether the active tables are the ones that [`init`] built.
@@ -716,7 +674,6 @@ struct Edits {
 /// the addresses in `range` must not be taken.
 #[cfg(target_os = "none")]
 static EDITS: SpinLock<Edits> = SpinLock::new(Edits {
-    slot: None,
     guard_pages: 0,
     own_tables: false,
 });
@@ -787,21 +744,27 @@ impl DevicePage {
 /// Maps the 4 KiB page of device registers at the physical address
 /// `physical`, uncached, writable and not executable, and returns it.
 ///
-/// The page goes in the 2 MiB slot right after the kernel image, which has
-/// room for 512 pages. The first call installs the page table for the slot.
-/// After it, [`init`] is refused.
+/// The page is in the range for kernel memory, with a guard page on each side.
+/// So code that runs past the end of other memory cannot reach the registers.
 ///
-/// Refused, with nothing written, if:
+/// Refused, with nothing mapped, if:
 ///
+/// - [`init`] has not switched to Ferux's own page tables yet;
 /// - `physical` is not page-aligned, or beyond what the CPU can address;
 /// - the memory map lists the page as anything but reserved, because then it
 ///   may be memory that Rust code uses, or that the direct map already maps
 ///   with a different caching type;
+/// - the page is in the kernel image or in the framebuffer, also if the memory
+///   map does not list them;
 /// - no-execute protection is off, or PAT entry 3 does not mean uncached;
-/// - 5-level paging is on, or there is no direct map or memory map;
-/// - the slot is in use by another mapping, or full.
+/// - there is no memory map;
+/// - there are not enough free frames for page tables, or not enough free
+///   addresses.
 #[cfg(target_os = "none")]
 pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
+    if !EDITS.lock().own_tables {
+        return Err(Error::NotReady);
+    }
     if !physical.is_multiple_of(PAGE_SIZE) {
         return Err(Error::NotAligned);
     }
@@ -809,7 +772,12 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
         return Err(Error::AddressTooHigh);
     }
     let regions = boot::memory_map().map_err(|_| Error::NoMemoryMap)?;
-    check_device_page(regions, physical)?;
+    let image = physical_range(boot::kernel_image())?;
+    let framebuffer = match boot::framebuffer_range() {
+        Some(addresses) => Some(physical_range(addresses)?),
+        None => None,
+    };
+    check_device_page(regions, &image, framebuffer.as_ref(), physical)?;
     if !cpu::no_execute_enabled() {
         return Err(Error::NoExecuteOff);
     }
@@ -818,48 +786,12 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
         return Err(Error::PatNotUncached);
     }
 
-    let mut edits = EDITS.lock();
-    let (mut tables, root) = DirectMapTables::active(&edits)?;
-    if edits.slot.is_none() {
-        let start = align_up(boot::kernel_image().end, LARGE_PAGE_SIZE);
-        let table = DEVICE_TABLE.0.get() as u64;
-        let table = find(&tables, root, table)
-            .ok_or(Error::NotMapped)?
-            .translate(table);
-        // SAFETY: `table` is the physical address of `DEVICE_TABLE`. It
-        // starts empty, and this is its only use, because `slot` is set
-        // right after and the table is never installed again. `init` cannot
-        // replace the active tables after that either, because it refuses
-        // once `slot` is set. `active` returned `root` as the top-level table
-        // of `tables`.
-        unsafe { install_table(&mut tables, root, start, table)? };
-        edits.slot = Some(Slot {
-            start,
-            table,
-            used: 0,
-        });
-    }
-    let Some(slot) = edits.slot.as_mut() else {
-        unreachable!("the slot was set up above");
-    };
-    if slot.used == ENTRIES {
-        return Err(Error::SlotFull);
-    }
-    let address = slot.start + slot.used as u64 * PAGE_SIZE;
-    let index = table_index(address, 1);
-    // SAFETY: `slot.table` is the device page table, which `install_table`
-    // put in the active hierarchy, and `index` is less than 512.
-    if unsafe { tables.read(slot.table, index) } != 0 {
-        return Err(Error::SlotInUse);
-    }
-    let entry = leaf(physical, Access::Writable, Cache::Uncached, Size::Small);
-    // SAFETY: As above. The entry was empty. The new entry maps a page that
-    // the memory map lists as reserved or not at all, so it cannot point at
-    // memory that Rust code uses. The direct map leaves such pages out, so
-    // no other mapping gives the page a different caching type.
-    unsafe { tables.write(slot.table, index, entry) };
-    slot.used += 1;
-    cpu::flush_page(address);
+    // SAFETY: The memory map lists the page as reserved or not at all, and the
+    // page is not in the kernel image or the framebuffer. So it cannot be
+    // memory that Rust code uses. Ferux's own page tables are active, and their
+    // direct map leaves such pages out. So no other mapping gives the page a
+    // different caching type.
+    let address = unsafe { pages::map_device(physical)? };
     Ok(DevicePage { address })
 }
 
@@ -949,9 +881,7 @@ pub fn unmap_guard_page(page: &'static GuardPage) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::entry::{LARGE, WRITABLE};
-    use super::fixtures::{
-        FakeTables, KERNEL, LEVEL_1, LEVEL_2, LEVEL_3, ROOT, SLOT, hierarchy, region,
-    };
+    use super::fixtures::{FakeTables, KERNEL, LEVEL_1, LEVEL_2, ROOT, hierarchy, region};
     use super::*;
 
     /// The registers of QEMU's default CPU when Limine starts the kernel.
@@ -1027,6 +957,28 @@ mod tests {
     }
 
     #[test]
+    fn device_pages_must_not_be_the_image_or_the_framebuffer() {
+        // The memory map lists neither of them.
+        let map = [region(0, 0x9_f000, MemoryKind::Usable)];
+        let image = 0xa02_4000..0xa05_9000;
+        // The framebuffer need not start and end at a page.
+        let framebuffer = 0x8000_0800..0x803e_8800;
+        let check = |framebuffer, physical| {
+            check_device_page(map.iter().copied(), &image, framebuffer, physical)
+        };
+        // The first and the last page of each one, then the pages around them.
+        for page in [0xa02_4000, 0xa05_8000, 0x8000_0000, 0x803e_8000] {
+            let result = check(Some(&framebuffer), page);
+            assert_eq!(result, Err(Error::NotDeviceMemory), "{page:#x}");
+        }
+        for page in [0xa02_3000, 0xa05_9000, 0x7fff_f000, 0x803e_9000] {
+            assert_eq!(check(Some(&framebuffer), page), Ok(()), "{page:#x}");
+        }
+        assert_eq!(check(None, 0x8000_0000), Ok(()), "without a framebuffer");
+        assert_eq!(check(None, 0xa02_4000), Err(Error::NotDeviceMemory));
+    }
+
+    #[test]
     fn physical_pages_round_out() {
         let direct_map = 0xffff_8000_0000_0000;
         let pages = |start, end| {
@@ -1048,7 +1000,8 @@ mod tests {
             region(0xf000_0000, 0x10_0000, MemoryKind::Reserved),
             region(0xfd00_0000, 0x40_0000, MemoryKind::Framebuffer),
         ];
-        let check = |physical| check_device_page(map.iter().copied(), physical);
+        let image = 0xa02_4000..0xa05_9000;
+        let check = |physical| check_device_page(map.iter().copied(), &image, None, physical);
         assert_eq!(check(0xfee0_0000), Ok(()), "not listed");
         assert_eq!(check(0xf000_0000), Ok(()), "reserved");
         assert_eq!(check(0x9_e000), Err(Error::NotDeviceMemory), "usable");
@@ -1058,42 +1011,10 @@ mod tests {
         assert_eq!(check(0xfd3f_f000), Err(Error::NotDeviceMemory));
     }
 
-    // The edits in these tests change only fake tables in a map. The CPU
-    // never uses them, so the conditions of `install_table` and `unmap`
-    // hold trivially.
-
-    fn fake_install(fake: &mut FakeTables, address: u64, table: u64) -> Result<(), Error> {
-        // SAFETY: Fake tables only, see above.
-        unsafe { install_table(fake, ROOT, address, table) }
-    }
-
     fn fake_unmap(fake: &mut FakeTables, address: u64) -> Result<(), Error> {
-        // SAFETY: Fake tables only, see above.
+        // SAFETY: This changes only fake tables in a map. The CPU never uses
+        // them, so no code uses the page.
         unsafe { unmap(fake, ROOT, address) }
-    }
-
-    #[test]
-    fn install_table_fills_an_empty_slot_once() {
-        let mut fake = hierarchy();
-        assert_eq!(fake_install(&mut fake, SLOT, 0x5000), Ok(()));
-        assert_eq!(fake.writes, [(LEVEL_2, 1, 0x5003)]);
-        assert_eq!(fake_install(&mut fake, SLOT, 0x6000), Err(Error::SlotInUse));
-        assert_eq!(fake.writes.len(), 1, "the refused install wrote nothing");
-    }
-
-    #[test]
-    fn install_table_refuses_large_pages_and_missing_tables() {
-        let mut fake = hierarchy();
-        fake.tables.get_mut(&LEVEL_3).unwrap()[table_index(SLOT, 3)] |= LARGE;
-        assert_eq!(fake_install(&mut fake, SLOT, 0x5000), Err(Error::LargePage));
-        assert!(fake.writes.is_empty());
-        let mut fake = hierarchy();
-        // An address under a level 4 entry that is not present.
-        assert_eq!(
-            fake_install(&mut fake, 0xffff_8000_0000_0000, 0x5000),
-            Err(Error::NotMapped)
-        );
-        assert!(fake.writes.is_empty());
     }
 
     #[test]
@@ -1111,12 +1032,6 @@ mod tests {
         fake.tables.get_mut(&LEVEL_2).unwrap()[table_index(KERNEL, 2)] |= LARGE;
         assert_eq!(fake_unmap(&mut fake, KERNEL), Err(Error::LargePage));
         assert!(fake.writes.is_empty());
-    }
-
-    #[test]
-    fn the_slot_starts_at_the_next_2_mib_boundary() {
-        assert_eq!(align_up(KERNEL + 0x1_9000, LARGE_PAGE_SIZE), SLOT);
-        assert_eq!(align_up(SLOT, LARGE_PAGE_SIZE), SLOT);
     }
 
     #[test]

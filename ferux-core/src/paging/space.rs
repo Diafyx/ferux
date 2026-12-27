@@ -19,8 +19,8 @@ const HIGHER_HALF: u64 = 0xffff_8000_0000_0000;
 /// is for other ranges: [`KERNEL_PAGES`] and the kernel image.
 const DIRECT_MAP_END: u64 = 0xffff_ff00_0000_0000;
 
-/// The addresses for kernel memory, which `pages` maps and unmaps while the
-/// kernel runs. The bitmap of the free pages takes 32 KiB for each GiB.
+/// The addresses for kernel memory and device registers, which `pages` maps
+/// while the kernel runs. The bitmap of the free pages takes 32 KiB for each GiB.
 ///
 /// The range has entry 510 of the top-level table to itself, which covers 512
 /// GiB. So it can grow without a new entry there.

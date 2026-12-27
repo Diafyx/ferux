@@ -25,6 +25,9 @@ ferux_core::entry_point!(main);
 /// The start of the higher half of the address space.
 const HIGHER_HALF: u64 = 0xffff_8000_0000_0000;
 
+/// The addresses for kernel memory and device registers.
+const KERNEL_MEMORY: Range<u64> = 0xffff_ff00_0000_0000..0xffff_ff00_4000_0000;
+
 /// The number of the PAT entry for each caching type.
 const WRITE_BACK: u8 = 0;
 const UNCACHED: u8 = 3;
@@ -84,12 +87,16 @@ fn main() -> ! {
         summary.unexpected == 0,
     );
     check(
-        "every other page is in the kernel image or has device registers",
+        "every other page belongs to the kernel image",
         summary.outside_image == 0,
     );
     check(
         "the only uncached page is the local APIC",
         summary.uncached == 1 && cpu::local_apic_base() == Ok(summary.uncached_physical),
+    );
+    check(
+        "the local APIC is the only page in the range for kernel memory",
+        summary.kernel_memory == 1,
     );
 
     let code = main as *const () as u64;
@@ -171,11 +178,13 @@ struct Summary {
     /// The number of uncached pages, and the physical address of the last one.
     uncached: usize,
     uncached_physical: u64,
+    /// The number of pages in the range for kernel memory.
+    kernel_memory: usize,
     /// The number of pages in the direct map of memory that Ferux does not
     /// use.
     unexpected: usize,
-    /// The number of pages above the direct map that are neither the right page
-    /// of the kernel image nor uncached, as device registers are.
+    /// The number of pages above the direct map and outside of the range for
+    /// kernel memory that are not the right page of the kernel image.
     outside_image: usize,
     /// The lowest address of a page.
     lowest: u64,
@@ -189,6 +198,7 @@ impl Summary {
             large: 0,
             uncached: 0,
             uncached_physical: 0,
+            kernel_memory: 0,
             unexpected: 0,
             outside_image: 0,
             lowest: u64::MAX,
@@ -205,18 +215,16 @@ impl Summary {
                 summary.uncached += 1;
                 summary.uncached_physical = page.physical;
             }
-            // The direct map is below the kernel image. The kernel and the
-            // device pages are above.
-            if page.address < image.start {
+            // Kernel memory and the kernel image are above the direct map.
+            if KERNEL_MEMORY.contains(&page.address) {
+                summary.kernel_memory += 1;
+            } else if page.address < image.start {
                 let expected = page.address == direct_map() + page.physical
                     && is_in_use(page.physical..page.physical + page.size);
                 summary.unexpected += usize::from(!expected);
             } else {
-                let expected = if image.contains(&page.address) {
-                    page.physical == image_physical + (page.address - image.start)
-                } else {
-                    page.pat_entry == UNCACHED
-                };
+                let expected = image.contains(&page.address)
+                    && page.physical == image_physical + (page.address - image.start);
                 summary.outside_image += usize::from(!expected);
             }
             summary.lowest = summary.lowest.min(page.address);

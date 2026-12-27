@@ -170,6 +170,29 @@ impl<M: Machine, const WORDS: usize> PageRange<M, WORDS> {
         Ok(region)
     }
 
+    /// Maps one page of device registers, uncached, writable and not executable,
+    /// with guard pages. Returns its address. The page stays for the rest of
+    /// the run.
+    ///
+    /// # Safety
+    ///
+    /// `physical` must be the address of a page that is not memory which Rust
+    /// code uses, and that the direct map does not have.
+    pub(super) unsafe fn map_device(&self, physical: u64) -> Result<u64, Error> {
+        let page = self.reserve(1, Guards::Around)?;
+        let entry = leaf(physical, Access::Writable, Cache::Uncached, Size::Small);
+        // SAFETY: The page was reserved above. The caller guarantees that no
+        // Rust code uses the memory behind it, and that the direct map does not
+        // have it.
+        let mapped = unsafe { self.map(page, entry) };
+        if mapped.is_err() {
+            self.release(page, 1, Guards::Around);
+        }
+        // Only an address leaves this function, not a `Region`. A region would
+        // give the page to the frame allocator when it is dropped.
+        mapped.map(|()| Self::address(page))
+    }
+
     /// Takes the addresses for `count` pages and their guard pages. Returns the
     /// number of the first page after the guard page.
     fn reserve(&self, count: usize, guards: Guards) -> Result<usize, Error> {
@@ -869,6 +892,47 @@ mod tests {
         assert_eq!(range.free_addresses(), PAGES - 9);
         drop(regions);
         assert_eq!(range.free_addresses(), PAGES);
+    }
+
+    #[test]
+    fn device_pages_are_uncached_and_have_guard_pages() {
+        const REGISTERS: u64 = 0xfee0_0000;
+        let memory = memory_with(3);
+        let range = open_range(&memory);
+        let before = range.allocate(1, Guards::None).unwrap();
+        // SAFETY: Nothing accesses the page. This address is not in the memory
+        // of the test.
+        let address = unsafe { range.map_device(REGISTERS) }.unwrap();
+        assert_eq!(address, before.address() + 2 * PAGE_SIZE);
+        let expected = MappedPage {
+            address,
+            physical: REGISTERS,
+            size: PAGE_SIZE,
+            writable: true,
+            executable: false,
+            user: false,
+            pat_entry: Cache::Uncached as u8,
+        };
+        assert_eq!(range.find(address), Some(expected));
+        assert_eq!(range.find(address - PAGE_SIZE), None);
+        assert_eq!(range.find(address + PAGE_SIZE), None);
+        assert_eq!(range.free_addresses(), PAGES - 4);
+        assert_eq!(memory.allocator.counts().free, 0, "one page and two tables");
+    }
+
+    #[test]
+    fn a_device_page_that_cannot_be_mapped_changes_nothing() {
+        let memory = memory_with(0);
+        let range = open_range(&memory);
+        let map = || {
+            // SAFETY: Nothing accesses the page.
+            unsafe { range.map_device(0xfee0_0000) }
+        };
+        assert_eq!(map(), Err(Error::OutOfFrames));
+        assert_eq!(range.free_addresses(), PAGES);
+        range.skip(PAGES - 2);
+        assert_eq!(map(), Err(Error::OutOfAddresses));
+        assert!(range.take_events().is_empty());
     }
 
     #[test]

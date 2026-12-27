@@ -1,9 +1,9 @@
 //! Test kernel: map a page of device registers.
 //!
-//! Maps the local APIC registers and reads its version register. Also checks
-//! that pages the memory map lists as memory, and addresses that are not
-//! page-aligned, are refused. Logs each check, then reports the result to
-//! QEMU.
+//! Maps the local APIC registers, reads the version register, and checks how
+//! the page is mapped. Also checks that pages the memory map lists as memory,
+//! and addresses that are not page-aligned, are refused. Logs each check, then
+//! reports the result to QEMU.
 
 #![no_std]
 #![no_main]
@@ -43,6 +43,11 @@ fn main() -> ! {
     let image_end = boot::kernel_image().end;
     let version = first.as_ref().map_or(0, |page| page.read_u32(APIC_VERSION));
     info!("first: {first:x?}, second: {second:x?}, version: {version:#x}");
+    let mapped = first
+        .as_ref()
+        .ok()
+        .and_then(|page| paging::lookup(page.address()).ok().flatten());
+    info!("mapped: {mapped:x?}");
 
     let checks = [
         (
@@ -60,6 +65,13 @@ fn main() -> ! {
         (
             "the next page goes in the next slot",
             matches!((&first, &second), (Ok(a), Ok(b)) if b.address() == a.address() + PAGE_SIZE),
+        ),
+        // PAT entry 3 is uncached.
+        (
+            "the local APIC page is uncached, writable and not executable",
+            mapped.is_some_and(|page| {
+                page.physical == apic && page.pat_entry == 3 && page.writable && !page.executable
+            }),
         ),
         // The version register: bits 0 to 7 are the version, 0x10 to 0x15
         // for an integrated local APIC. Bits 16 to 23 are the number of

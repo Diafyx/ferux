@@ -1,9 +1,9 @@
 //! Test kernel: an unmapped guard page causes a page fault.
 //!
 //! Checks that the guard page is not among the constants, unmaps it, checks
-//! that a second unmap is refused, then reads the page. The panic handler
-//! checks that the report is a page fault with the page's address in CR2,
-//! then reports the result to QEMU.
+//! that it is not mapped any more and that a second unmap is refused, then
+//! reads the page. The panic handler checks that the report is a page fault
+//! with the page's address in CR2, then reports the result to QEMU.
 
 #![no_std]
 #![no_main]
@@ -43,15 +43,23 @@ fn main() -> ! {
     }
     info!("ok: the guard page is a variable");
 
+    let before = paging::lookup(address);
     let first = paging::unmap_guard_page(&GUARD);
     let second = paging::unmap_guard_page(&GUARD);
+    let after = paging::lookup(address);
     info!("first: {first:?}, second: {second:?}");
+    info!("page before: {before:x?}, after: {after:x?}");
 
     if first != Ok(()) || second != Err(Error::NotMapped) {
         error!("failed: unmap once, then refused");
         qemu::exit(Outcome::Failure);
     }
     info!("ok: unmap once, then refused");
+    if !matches!(before, Ok(Some(_))) || after != Ok(None) {
+        error!("failed: lookup finds the page only before the unmap");
+        qemu::exit(Outcome::Failure);
+    }
+    info!("ok: lookup finds the page only before the unmap");
     EXPECTED_CR2.store(address, Ordering::Relaxed);
     trigger::read_unmapped(address)
 }

@@ -1,4 +1,5 @@
-//! Small, checked edits of the page tables that Limine built.
+//! The page tables, which decide where each virtual address leads and what is
+//! allowed there.
 //!
 //! Limine starts Ferux with 4-level paging. The CPU translates a virtual
 //! address through four levels of page tables, each a 4 KiB table of 512
@@ -6,8 +7,10 @@
 //! and 2, then the page table (level 1) whose entry maps one 4 KiB page. An
 //! entry at level 3 or 2 can also map a large page (1 GiB or 2 MiB) itself.
 //!
-//! Ferux reaches the tables through Limine's higher-half direct map (HHDM),
-//! and supports two edits until full memory management arrives:
+//! Ferux runs on the page tables that Limine built. [`lookup`] says where an
+//! address leads in them.
+//!
+//! Two small edits of the active tables are possible:
 //!
 //! - [`map_device_page`] maps one page of device registers, uncached, in the
 //!   2 MiB slot right after the kernel image. The page table for that slot
@@ -17,6 +20,14 @@
 //!
 //! Each edit walks the tables first and checks every entry on the way. If a
 //! check fails, it returns an [`Error`] and writes nothing.
+//!
+//! Ferux reaches the tables through the higher-half direct map (HHDM), which
+//! maps physical memory at a fixed offset.
+
+mod entry;
+#[cfg(test)]
+mod fixtures;
+mod walk;
 
 use core::cell::UnsafeCell;
 #[cfg(target_os = "none")]
@@ -25,6 +36,12 @@ use core::ptr;
 use crate::boot::{MemoryKind, MemoryRegion};
 #[cfg(target_os = "none")]
 use crate::{boot, cpu, sync::SpinLock};
+use entry::{NO_EXECUTE, PRESENT, WRITABLE, table_entry};
+use walk::{EditTables, table_index, walk};
+#[cfg(target_os = "none")]
+use walk::{Tables, find};
+
+pub use entry::MappedPage;
 
 /// The size of a page.
 pub const PAGE_SIZE: u64 = 4096;
@@ -35,26 +52,16 @@ const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 /// The number of entries in a page table.
 const ENTRIES: usize = 512;
 
-/// Entry bit: the entry is used.
-const PRESENT: u64 = 1 << 0;
-/// Entry bit: writes are allowed.
-const WRITABLE: u64 = 1 << 1;
 /// Entry bit: write-through caching. With [`CACHE_DISABLE`], it selects PAT
 /// entry 3 for a 4 KiB page.
 const WRITE_THROUGH: u64 = 1 << 3;
 /// Entry bit: caching disabled.
 const CACHE_DISABLE: u64 = 1 << 4;
-/// Entry bit at levels 3 and 2: the entry maps a large page.
-const LARGE: u64 = 1 << 7;
-/// Entry bit: instructions may not be fetched from the page.
-const NO_EXECUTE: u64 = 1 << 63;
-/// The bits of an entry that hold a physical address.
-const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 /// The memory type value for uncached (UC) in the PAT.
 const PAT_UNCACHED: u64 = 0x00;
 
-/// Why a page table edit was refused. Nothing was written.
+/// Why a page table edit or a lookup was refused. Nothing was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// 5-level paging is on. Ferux only supports 4-level paging.
@@ -83,19 +90,9 @@ pub enum Error {
     OutsideKernelImage,
 }
 
-/// Returns the index into the table at `level` (4 to 1) for `address`.
-const fn table_index(address: u64, level: u32) -> usize {
-    ((address >> (12 + 9 * (level - 1))) & 0x1ff) as usize
-}
-
 /// Returns `value` rounded up to a multiple of `align`, a power of two.
 const fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
-}
-
-/// The level 2 entry that points to the page table at `table`.
-const fn table_entry(table: u64) -> u64 {
-    table | PRESENT | WRITABLE
 }
 
 /// The page table entry for one page of device registers at `physical`:
@@ -113,6 +110,17 @@ const fn device_entry(physical: u64, no_execute: bool) -> u64 {
 /// Whether PAT entry 3, which [`device_entry`] selects, means uncached.
 const fn pat_entry_3_is_uncached(pat: u64) -> bool {
     (pat >> 24) & 0x7 == PAT_UNCACHED
+}
+
+/// Returns the page that `address` is in, or `None` if it is not mapped. The
+/// answer is what the active page tables say now.
+///
+/// Refused if 5-level paging is on or Limine gave no direct map.
+#[cfg(target_os = "none")]
+pub fn lookup(address: u64) -> Result<Option<MappedPage>, Error> {
+    let _edits = EDITS.lock();
+    let (tables, root) = DirectMapTables::active()?;
+    Ok(find(&tables, root, address))
 }
 
 /// Checks that the memory map does not list the 4 KiB page at `physical` as
@@ -133,76 +141,24 @@ fn check_device_page(
     Ok(())
 }
 
-/// Reads and writes page table entries, by the physical address of their
-/// table.
-trait Tables {
-    /// Returns entry `index` of the table at `table`.
-    ///
-    /// # Safety
-    ///
-    /// `table` must be the physical address of a page table in the active
-    /// hierarchy, and `index` less than 512.
-    unsafe fn read(&self, table: u64, index: usize) -> u64;
-
-    /// Writes entry `index` of the table at `table`.
-    ///
-    /// # Safety
-    ///
-    /// As for [`Tables::read`]. The new entry must not map memory that Rust
-    /// code uses in a way that breaks it.
-    unsafe fn write(&mut self, table: u64, index: usize, entry: u64);
-}
-
-/// Follows the tables from the top-level table at `root` down to the table
-/// at `level` on the way to `address`, and returns its physical address.
-/// Every entry on the way must be present and must not map a large page.
-///
-/// `root` must be the top-level table of the hierarchy that `tables` reads.
-fn walk(tables: &impl Tables, root: u64, address: u64, level: u32) -> Result<u64, Error> {
-    let mut table = root;
-    for current in (level + 1..=4).rev() {
-        // SAFETY: `table` is `root`, or the address in a present entry that
-        // maps no large page, which is the table one level down.
-        let entry = unsafe { tables.read(table, table_index(address, current)) };
-        if entry & PRESENT == 0 {
-            return Err(Error::NotMapped);
-        }
-        if entry & LARGE != 0 {
-            return Err(Error::LargePage);
-        }
-        table = entry & ADDRESS;
-    }
-    Ok(table)
-}
-
-/// Returns the physical address that `address` maps to, through a 4 KiB
-/// page.
-fn translate(tables: &impl Tables, root: u64, address: u64) -> Result<u64, Error> {
-    let table = walk(tables, root, address, 1)?;
-    // SAFETY: `walk` returned the page table on the way to `address`.
-    let entry = unsafe { tables.read(table, table_index(address, 1)) };
-    if entry & PRESENT == 0 {
-        return Err(Error::NotMapped);
-    }
-    Ok((entry & ADDRESS) | (address & (PAGE_SIZE - 1)))
-}
-
 /// Installs the page table at `table` for the 2 MiB slot at `address`. The
 /// level 2 entry for the slot must be empty, or nothing is written.
 ///
 /// # Safety
 ///
 /// `table` must be the physical address of a page table with only empty
-/// entries, which nothing else uses as a page table.
+/// entries, which nothing else uses as a page table. `root` must be the
+/// top-level table of the hierarchy that `tables` reads and changes.
 unsafe fn install_table(
-    tables: &mut impl Tables,
+    tables: &mut impl EditTables,
     root: u64,
     address: u64,
     table: u64,
 ) -> Result<(), Error> {
     let level_2 = walk(tables, root, address, 2)?;
     let index = table_index(address, 2);
-    // SAFETY: `walk` returned the level 2 table on the way to `address`.
+    // SAFETY: `walk` returned the level 2 table on the way to `address`, and
+    // `table_index` returns less than 512.
     if unsafe { tables.read(level_2, index) } != 0 {
         return Err(Error::SlotInUse);
     }
@@ -218,11 +174,13 @@ unsafe fn install_table(
 ///
 /// # Safety
 ///
-/// No Rust code may read or write the page after this.
-unsafe fn unmap(tables: &mut impl Tables, root: u64, address: u64) -> Result<(), Error> {
+/// No Rust code may read or write the page after this. `root` must be the
+/// top-level table of the hierarchy that `tables` reads and changes.
+unsafe fn unmap(tables: &mut impl EditTables, root: u64, address: u64) -> Result<(), Error> {
     let table = walk(tables, root, address, 1)?;
     let index = table_index(address, 1);
-    // SAFETY: `walk` returned the page table on the way to `address`.
+    // SAFETY: `walk` returned the page table on the way to `address`, and
+    // `table_index` returns less than 512.
     let entry = unsafe { tables.read(table, index) };
     if entry & PRESENT == 0 {
         return Err(Error::NotMapped);
@@ -233,47 +191,50 @@ unsafe fn unmap(tables: &mut impl Tables, root: u64, address: u64) -> Result<(),
     Ok(())
 }
 
-/// The active page tables, reached through the higher-half direct map.
+/// Page tables in physical memory, reached through the direct map.
 #[cfg(target_os = "none")]
-struct ActiveTables {
-    /// The offset of the direct map.
-    hhdm: u64,
+struct DirectMapTables {
+    /// The virtual address of physical address 0 in the direct map.
+    direct_map: u64,
 }
 
 #[cfg(target_os = "none")]
-impl ActiveTables {
-    /// Returns the active tables and the physical address of their top-level
-    /// table.
-    fn get() -> Result<(Self, u64), Error> {
+impl DirectMapTables {
+    /// Returns access to the tables, and the physical address of the top-level
+    /// table that the CPU uses.
+    fn active() -> Result<(Self, u64), Error> {
         if cpu::five_level_paging() {
             return Err(Error::FiveLevelPaging);
         }
-        let hhdm = boot::hhdm_offset().ok_or(Error::NoDirectMap)?;
-        Ok((Self { hhdm }, cpu::page_table_root()))
+        let direct_map = boot::hhdm_offset().ok_or(Error::NoDirectMap)?;
+        Ok((Self { direct_map }, cpu::page_table_root()))
     }
 
     /// The virtual address of entry `index` of the table at `table`.
     fn entry(&self, table: u64, index: usize) -> *mut u64 {
-        (self.hhdm + table + 8 * index as u64) as *mut u64
+        (self.direct_map + table + 8 * index as u64) as *mut u64
     }
 }
 
 #[cfg(target_os = "none")]
-impl Tables for ActiveTables {
+impl Tables for DirectMapTables {
     unsafe fn read(&self, table: u64, index: usize) -> u64 {
-        // SAFETY: The caller guarantees that `table` is a page table of the
-        // active hierarchy and that `index` is inside it. Limine's tables
-        // are in bootloader-reclaimable memory, and the device page table is
-        // in the kernel image. The direct map covers both, so the entry is
-        // mapped and 8-byte aligned. The read is volatile, because the CPU
-        // writes the accessed and dirty bits of entries.
+        // SAFETY: The caller guarantees that `table` is a page table and that
+        // `index` is inside it. Limine's tables are in bootloader-reclaimable
+        // memory, and the device page table is in the kernel image. The
+        // direct map covers both, so the entry is mapped and 8-byte aligned.
+        // The read is volatile, because the CPU writes the accessed and dirty
+        // bits of entries.
         unsafe { ptr::read_volatile(self.entry(table, index)) }
     }
+}
 
+#[cfg(target_os = "none")]
+impl EditTables for DirectMapTables {
     unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
-        // SAFETY: As for `read`. The direct map is writable. Every edit
-        // holds the `EDITS` lock, so no other edit writes at the same time.
-        // The caller guarantees that the new entry is sound.
+        // SAFETY: As for `read`. The direct map is writable. Every edit holds
+        // the `EDITS` lock, so no other edit writes at the same time. The
+        // caller guarantees that the new entry is sound.
         unsafe { ptr::write_volatile(self.entry(table, index), entry) };
     }
 }
@@ -284,7 +245,7 @@ impl Tables for ActiveTables {
 struct PageTable(UnsafeCell<[u64; ENTRIES]>);
 
 // SAFETY: Rust code never creates a reference to the table. Only the CPU
-// reads it, and `ActiveTables` writes it through the direct map while it
+// reads it, and `DirectMapTables` writes it through the direct map while it
 // holds the `EDITS` lock.
 #[cfg(target_os = "none")]
 unsafe impl Sync for PageTable {}
@@ -334,12 +295,13 @@ impl DevicePage {
         );
         // SAFETY: `map_device_page` mapped this page, readable and uncached,
         // and never unmaps it. The read is 4-byte aligned and inside the
-        // page. The memory map does not list the page as memory, so no Rust
-        // value lives there. The read is volatile, because the device sees
-        // every access.
+        // page. `map_device_page` checked that the page is not memory, so no
+        // Rust value lives there. `byte_add` is only for memory that Rust
+        // knows, so the offset is added with `wrapping_byte_add`. The read is
+        // volatile, because the device sees every access.
         unsafe {
             (self.address as *const u32)
-                .byte_add(offset)
+                .wrapping_byte_add(offset)
                 .read_volatile()
         }
     }
@@ -364,7 +326,7 @@ impl DevicePage {
         // device does with the value.
         unsafe {
             (self.address as *mut u32)
-                .byte_add(offset)
+                .wrapping_byte_add(offset)
                 .write_volatile(value)
         }
     }
@@ -399,15 +361,19 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
     if cpu::page_attribute_table().is_some_and(|pat| !pat_entry_3_is_uncached(pat)) {
         return Err(Error::PatNotUncached);
     }
-    let (mut tables, root) = ActiveTables::get()?;
+    let (mut tables, root) = DirectMapTables::active()?;
 
     let mut slot = EDITS.lock();
     if slot.is_none() {
         let start = align_up(boot::kernel_image().end, LARGE_PAGE_SIZE);
-        let table = translate(&tables, root, DEVICE_TABLE.0.get() as u64)?;
+        let table = DEVICE_TABLE.0.get() as u64;
+        let table = find(&tables, root, table)
+            .ok_or(Error::NotMapped)?
+            .translate(table);
         // SAFETY: `table` is the physical address of `DEVICE_TABLE`. It
         // starts empty, and this is its only use, because `slot` is set
-        // right after and the table is never installed again.
+        // right after and the table is never installed again. `active`
+        // returned `root` as the top-level table of `tables`.
         unsafe { install_table(&mut tables, root, start, table)? };
         *slot = Some(Slot {
             start,
@@ -428,17 +394,12 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
     if unsafe { tables.read(slot.table, index) } != 0 {
         return Err(Error::SlotInUse);
     }
+    let entry = device_entry(physical, cpu::no_execute_enabled());
     // SAFETY: As above. The entry was empty. The new entry maps a page that
     // the memory map lists as reserved or not at all, so it cannot point at
     // memory that Rust code uses. The direct map leaves such pages out, so
     // no other mapping gives the page a different caching type.
-    unsafe {
-        tables.write(
-            slot.table,
-            index,
-            device_entry(physical, cpu::no_execute_enabled()),
-        );
-    }
+    unsafe { tables.write(slot.table, index, entry) };
     slot.used += 1;
     cpu::flush_page(address);
     Ok(DevicePage { address })
@@ -508,12 +469,13 @@ pub fn unmap_guard_page(page: &'static GuardPage) -> Result<(), Error> {
     if !boot::kernel_image().contains(&address) {
         return Err(Error::OutsideKernelImage);
     }
-    let (mut tables, root) = ActiveTables::get()?;
+    let (mut tables, root) = DirectMapTables::active()?;
     let _edits = EDITS.lock();
     // SAFETY: The contents of a `GuardPage` are private, and no code reads
     // or writes them. The page holds nothing else: a `GuardPage` is
     // page-aligned and one page large, and its `UnsafeCell` keeps the
-    // compiler from placing it in the same memory as a constant.
+    // compiler from placing it in the same memory as a constant. `active`
+    // returned `root` as the top-level table of `tables`.
     unsafe { unmap(&mut tables, root, address)? };
     cpu::flush_page(address);
     Ok(())
@@ -521,70 +483,11 @@ pub fn unmap_guard_page(page: &'static GuardPage) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
+    use super::entry::LARGE;
+    use super::fixtures::{
+        FakeTables, KERNEL, LEVEL_1, LEVEL_2, LEVEL_3, ROOT, SLOT, hierarchy, region,
+    };
     use super::*;
-
-    /// Page tables in a map from physical address to table. Records every
-    /// write.
-    #[derive(Clone, Default)]
-    struct FakeTables {
-        tables: HashMap<u64, [u64; ENTRIES]>,
-        writes: Vec<(u64, usize, u64)>,
-    }
-
-    impl Tables for FakeTables {
-        unsafe fn read(&self, table: u64, index: usize) -> u64 {
-            self.tables[&table][index]
-        }
-
-        unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
-            self.tables.get_mut(&table).unwrap()[index] = entry;
-            self.writes.push((table, index, entry));
-        }
-    }
-
-    const ROOT: u64 = 0x1000;
-    const LEVEL_3: u64 = 0x2000;
-    const LEVEL_2: u64 = 0x3000;
-    const LEVEL_1: u64 = 0x4000;
-    /// A kernel page at the start of the kernel's 2 MiB slot.
-    const KERNEL: u64 = 0xffff_ffff_8000_0000;
-    /// The next 2 MiB slot.
-    const SLOT: u64 = KERNEL + LARGE_PAGE_SIZE;
-
-    /// A hierarchy that maps `KERNEL` to physical 0x10_0000 with 4 KiB pages.
-    fn hierarchy() -> FakeTables {
-        let mut fake = FakeTables::default();
-        let mut table = |address, index, entry| {
-            let t = fake.tables.entry(address).or_insert([0; ENTRIES]);
-            t[index] = entry;
-        };
-        table(ROOT, table_index(KERNEL, 4), LEVEL_3 | PRESENT | WRITABLE);
-        table(
-            LEVEL_3,
-            table_index(KERNEL, 3),
-            LEVEL_2 | PRESENT | WRITABLE,
-        );
-        table(
-            LEVEL_2,
-            table_index(KERNEL, 2),
-            LEVEL_1 | PRESENT | WRITABLE,
-        );
-        table(
-            LEVEL_1,
-            table_index(KERNEL, 1),
-            0x10_0000 | PRESENT | WRITABLE,
-        );
-        fake
-    }
-
-    #[test]
-    fn indices_split_the_address() {
-        let address = 0xffff_ffff_8020_3000;
-        let indices: Vec<usize> = (1..=4).rev().map(|l| table_index(address, l)).collect();
-        assert_eq!(indices, [511, 510, 1, 3]);
-    }
 
     #[test]
     fn device_entries_are_uncached_and_not_executable() {
@@ -605,9 +508,10 @@ mod tests {
 
     #[test]
     fn device_pages_must_not_be_memory() {
-        let region = |base, length, kind| MemoryRegion { base, length, kind };
         let map = [
             region(0, 0x9_f000, MemoryKind::Usable),
+            // Only usable and bootloader memory is always page-aligned.
+            region(0xc000_0800, 0x100, MemoryKind::AcpiNvs),
             region(0xf000_0000, 0x10_0000, MemoryKind::Reserved),
             region(0xfd00_0000, 0x40_0000, MemoryKind::Framebuffer),
         ];
@@ -616,17 +520,9 @@ mod tests {
         assert_eq!(check(0xf000_0000), Ok(()), "reserved");
         assert_eq!(check(0x9_e000), Err(Error::NotDeviceMemory), "usable");
         assert_eq!(check(0x9_f000), Ok(()), "right after usable");
+        assert_eq!(check(0xc000_0000), Err(Error::NotDeviceMemory), "in part");
+        assert_eq!(check(0xfcff_f000), Ok(()), "right before the framebuffer");
         assert_eq!(check(0xfd3f_f000), Err(Error::NotDeviceMemory));
-    }
-
-    #[test]
-    fn translate_follows_the_tables() {
-        let fake = hierarchy();
-        assert_eq!(translate(&fake, ROOT, KERNEL + 0x123), Ok(0x10_0123));
-        assert_eq!(
-            translate(&fake, ROOT, KERNEL + PAGE_SIZE),
-            Err(Error::NotMapped)
-        );
     }
 
     // The edits in these tests change only fake tables in a map. The CPU

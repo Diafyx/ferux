@@ -22,9 +22,10 @@
 //!   needs the [`PanicToken`].
 //!
 //! [`report_and_halt`] disables interrupts for good, so nothing else runs on
-//! this CPU core, and no other output gets into the report. Ferux runs on one
-//! core. Before Ferux starts other cores, this function must be changed to
-//! stop them first.
+//! this CPU core, also no other thread, and no other output gets into the report.
+//! The report can call [`thread::current`](crate::thread::current), which takes no
+//! lock, to say which thread panicked. Ferux runs on one core. Before Ferux starts
+//! other cores, this function must be changed to stop them first.
 
 use core::mem;
 use core::panic::PanicInfo;

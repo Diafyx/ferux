@@ -6,7 +6,7 @@
 //! TSS and IDT, unmaps the guard page below each stack, logs what the
 //! bootloader reports, sets up the frame allocator, switches to its own page
 //! tables, reuses the bootloader's memory, starts the timer, turns interrupts
-//! on, sets up the keyboard, and logs each key press.
+//! on, starts threads, sets up the keyboard, and logs each key press.
 
 #![no_std]
 #![no_main]
@@ -17,7 +17,7 @@ use core::panic::PanicInfo;
 use ferux_core::boot::{self, MemoryKind};
 use ferux_core::cpu::{self, gdt, idt};
 use ferux_core::keyboard::{self, Input};
-use ferux_core::{frames, paging, stack, timer};
+use ferux_core::{frames, paging, stack, thread, timer};
 use kernel::keyboard::{Action, Decoder};
 use kernel::{debug, error, info, log, warning};
 
@@ -111,6 +111,12 @@ fn kernel_main() -> ! {
     );
     cpu::enable_interrupts().expect("the IDT is loaded and no lock is held");
     info!("Interrupts enabled");
+
+    // This code becomes the main thread. It is the only one for now.
+    thread::init().expect("could not start threads");
+    if let Some(main) = thread::current() {
+        info!("Threads: started, the boot goes on in thread {main}");
+    }
 
     let keyboard = keyboard::init();
     match keyboard {

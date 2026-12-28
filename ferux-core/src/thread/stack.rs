@@ -37,6 +37,11 @@ impl Stack {
         start..start + STACK_SIZE as u64
     }
 
+    /// The address of the guard page below the stack.
+    pub(super) fn guard_page(&self) -> u64 {
+        self.addresses().start - PAGE_SIZE
+    }
+
     /// The memory of the stack, to write its first contents. Once code runs on
     /// the stack, only that code may use the memory.
     pub(super) fn memory(&mut self) -> &mut [u8] {

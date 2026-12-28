@@ -97,7 +97,7 @@ A lock guard must be dropped by the thread that took the lock, so it is neither 
 | The number of running handlers | The CPU core |
 | The number of running handlers for device interrupts | The CPU core. The [heap](heap.md#rules-for-code-that-allocates) uses it. |
 
-An interrupt cannot pause a thread yet. It will be able to do that at one place only: at the end of a device interrupt, after the interrupt controller got its end-of-interrupt and after the handler stopped counting as running. The interrupted code had interrupts on, so it holds no lock there. An exception never gets to this place, because it can stop code that holds a lock. For now, the kernel only checks there that no lock is held and that no handler counts as running, and panics otherwise.
+An interrupt can [pause a thread](threads.md#when-a-turn-is-over) at one place only: at the end of a device interrupt, after the interrupt controller got its end-of-interrupt and after the handler stopped counting as running. The interrupted code had interrupts on, so it holds no lock there. An exception never gets to this place, because it can stop code that holds a lock. The kernel checks there that no lock is held and that no handler counts as running, and panics otherwise.
 
 Once Ferux starts other cores, each core needs its own copy of the structure.
 

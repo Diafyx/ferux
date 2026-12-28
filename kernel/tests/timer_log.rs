@@ -58,8 +58,8 @@ fn main() -> ! {
         info!("main line {line}");
         line += 1;
         // Busy-wait for a moment without I/O. In QEMU without hardware
-        // acceleration, no ticks arrive while the code writes log lines
-        // without a pause.
+        // acceleration, only a few ticks arrive in each second while the
+        // code writes log lines without a pause.
         for _ in 0..PAUSE_LOOPS {
             core::hint::spin_loop();
         }

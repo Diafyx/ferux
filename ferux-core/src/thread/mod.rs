@@ -3,13 +3,14 @@
 //! A *thread* is a piece of code with a stack of its own, so it can be paused and
 //! continued later. The *scheduler* gives each thread its turn on the CPU core, in
 //! a fixed order (*round robin*): a thread whose turn is over waits behind all
-//! others. For now, a thread gives up the CPU core only by itself, with
-//! `yield_now` or when it ends.
+//! others. A turn is over when the thread calls `yield_now`, when it ends, or after
+//! two ticks of the timer (*preemption*).
 //!
 //! - `init` starts threads. The code that calls it becomes the thread "main".
 //! - [`spawn`] starts a thread.
 //! - `yield_now` lets the next thread run.
 //! - [`current`] says which thread runs.
+//! - `tick` and `preempt` are for the handlers of device interrupts.
 //!
 //! `table` decides the order. `scheduler` connects it with the memory of the
 //! threads. `context` pauses one thread and continues another one, and `stack`
@@ -95,6 +96,9 @@ impl fmt::Display for Thread {
 /// The code that calls it becomes the thread "main", with the number 0. It goes on
 /// as before, on the kernel stack, and never ends.
 ///
+/// From now on, the timer can pause a thread between any two instructions, unless
+/// interrupts are off. Without a timer, a thread runs until it yields or ends.
+///
 /// On an error, nothing changed.
 #[cfg(target_os = "none")]
 pub fn init() -> Result<(), InitError> {
@@ -103,6 +107,7 @@ pub fn init() -> Result<(), InitError> {
 
 /// Starts a thread that runs `main`, and returns its number. The thread gets its
 /// first turn after all threads that are ready now. It starts with interrupts on.
+/// If the timer pauses the caller, the new thread can run before this returns.
 ///
 /// The thread ends when `main` returns. The next call of `spawn` frees its memory.
 /// Nothing can end a thread from outside.
@@ -198,6 +203,26 @@ where
 #[track_caller]
 pub fn yield_now() {
     scheduler::yield_now();
+}
+
+/// Counts a tick of the timer in the turn of the running thread. The handler of the
+/// timer calls it. It never switches threads, that is done in [`preempt`].
+///
+/// The scheduler does not know which timer sends the ticks.
+pub(crate) fn tick() {
+    #[cfg(target_os = "none")]
+    scheduler::tick();
+}
+
+/// Lets the next thread run if the turn of the running one is over and another one
+/// is ready. Returns when it is the turn of this thread again, or at once.
+///
+/// Only `switch_point` in `cpu` calls it, at the end of a device interrupt. At that
+/// point, the interrupted code holds no lock, no handler counts as running,
+/// and the interrupt controller can already send the next interrupt.
+pub(crate) fn preempt() {
+    #[cfg(target_os = "none")]
+    scheduler::preempt();
 }
 
 /// Returns the thread that runs, or `None` if threads are not started. In an

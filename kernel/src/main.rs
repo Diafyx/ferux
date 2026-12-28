@@ -112,7 +112,8 @@ fn kernel_main() -> ! {
     cpu::enable_interrupts().expect("the IDT is loaded and no lock is held");
     info!("Interrupts enabled");
 
-    // This code becomes the main thread. It is the only one for now.
+    // This code becomes the main thread. It is the only one for now, so the timer
+    // has no other thread to switch to.
     thread::init().expect("could not start threads");
     if let Some(main) = thread::current() {
         info!("Threads: started, the boot goes on in thread {main}");

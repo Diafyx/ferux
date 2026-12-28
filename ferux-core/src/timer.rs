@@ -8,9 +8,9 @@
 //! length, so the rounding adds no error. It falls behind if ticks are lost,
 //! because interrupts were off for too long.
 //!
-//! Each tick adds one to the counter that [`ticks`] returns, then runs the
-//! function given to [`init`], if any. It runs in the interrupt handler,
-//! with interrupts off.
+//! Each tick adds one to the counter that [`ticks`] returns, tells the
+//! scheduler of [`thread`], and then runs the function given to [`init`], if
+//! any. All of this is in the interrupt handler, with interrupts off.
 
 #[cfg(target_os = "none")]
 use core::sync::atomic::AtomicBool;
@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use crate::sync::SpinLock;
+use crate::thread;
 #[cfg(target_os = "none")]
 use crate::{pic, port};
 
@@ -164,10 +165,11 @@ fn poll(limit: u64, now: impl Fn() -> u64, done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Counts a tick and runs the tick function. Only the interrupt handler for
-/// the timer line calls it.
+/// Counts a tick, also in the turn of the running thread, and runs the tick
+/// function. Only the interrupt handler for the timer line calls it.
 pub(crate) fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    thread::tick();
     // Copy the function out, so the lock is not held while it runs.
     let on_tick = *ON_TICK.lock();
     if let Some(on_tick) = on_tick {

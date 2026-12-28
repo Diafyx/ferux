@@ -8,10 +8,13 @@ This chapter describes how hardware interrupts reach Ferux, and the timer tick, 
 2. The PIC passes the interrupt on to its output, which is wired to the LINT0 pin of the CPU core's local APIC.
 3. The local APIC hands the interrupt to the core, which asks the PIC for its vector: 32.
 4. The core runs the entry stub for vector 32 from the IDT, and `dispatch` passes the interrupt to the timer.
-5. The timer counts the tick and runs the tick function, if there is one.
+5. The timer counts the tick, also in the turn of the running [thread](threads.md#when-a-turn-is-over), and runs the tick function, if there is one.
 6. `dispatch` sends the PIC an *end-of-interrupt*, so it can report the next interrupt.
-7. The handler does not count as running any more. This is the one place where another thread can be continued later, see [What belongs to the CPU core and what to a thread](architecture.md#what-belongs-to-the-cpu-core-and-what-to-a-thread).
-8. The interrupted code continues.
+7. The handler does not count as running any more.
+8. If the turn of the running thread is over and another thread is ready, the kernel [switches](threads.md#the-context-switch) to that one. The interrupted thread stays paused here, inside its interrupt, until it is its turn again.
+9. The interrupted code continues, with interrupts on.
+
+The order of steps 6 to 8 matters. The thread may be paused for a long time. If the end-of-interrupt came after the switch, the PIC would hold back all further ticks until the thread continues. So the timer could not pause the next thread. If the handler still counted as running, the next thread could not wait or yield. An interrupt from the keyboard goes through the same steps, so it can switch threads too.
 
 ## The PICs
 
@@ -57,7 +60,7 @@ The kernel calls `timer::init` once, after the IDT is loaded and Ferux's own [pa
 
 ### A timer that gives no interrupts
 
-On some machines the PIT accepts its setup, but its interrupts never arrive. Code that sleeps with `hlt` until the next tick would then sleep forever. So before anything relies on ticks, `timer::wait_for_tick` checks that one arrives. It does not sleep, and it takes its time limit from the time stamp counter, which every x86-64 CPU has and which needs no interrupts. Ferux does not know how fast this counter runs. The limit of 2,000,000,000 cycles is about 0.7 seconds at 3 GHz, and at least 0.2 seconds, or 20 ticks, at any speed up to 10 GHz. If the core did not run for a while, for example because the host paused a virtual machine, that gap counts as at most 1,000,000 cycles. So such a pause does not lead to a false warning. A working timer ends the wait after at most one tick, about 10 ms.
+On some machines the PIT accepts its setup, but its interrupts never arrive. Code that sleeps with `hlt` until the next tick would then sleep forever. So before anything relies on ticks, `timer::wait_for_tick` checks that one arrives. It does not sleep, and it takes its time limit from the time stamp counter, which every x86-64 CPU has and which needs no interrupts. Ferux does not know how fast this counter runs. The limit of 2,000,000,000 cycles is about 0.7 seconds at 3 GHz, and at least 0.2 seconds, or 20 ticks, at any speed up to 10 GHz. If the core did not run for a while, for example because the host paused a virtual machine, that gap counts as at most 1,000,000 cycles. So such a pause does not lead to a false warning. A working timer ends the wait after at most one tick, about 10 ms. If other [threads](threads.md#when-a-turn-is-over) are ready, their turns can come on top.
 
 `keyboard::init` makes this check first, because the time limits of the keyboard setup are counted in ticks. If no tick arrives, the kernel logs a warning and finishes the boot without a keyboard:
 
@@ -76,6 +79,8 @@ This can happen while the kernel writes to the log, because a lock keeps interru
 - The serial lock is held for a whole line. At 115200 baud, one character takes about 87 microseconds, so a line of more than about 115 characters takes longer than one tick, and a second tick can be due before it is finished. From about 230 characters on, at least one tick is always lost.
 - The console lock is held while a line is drawn on the screen. When the screen is full, this includes [scrolling](console.md#the-console), which can be slow on real hardware.
 
+A lost tick also makes the turn of the running thread longer.
+
 So the uptime is not an exact clock. How many ticks are lost on real hardware has not been measured yet.
 
 ## Waiting for interrupts
@@ -85,8 +90,10 @@ The CPU core sleeps with `hlt` while it has nothing to do, instead of spinning. 
 | Function | What it does |
 |---|---|
 | `cpu::wait_for_interrupt()` | Sleeps until one interrupt has been handled. |
-| `cpu::wait_for(ready)` | Sleeps until `ready` returns a value. It calls `ready` at the start and after every interrupt, and never sleeps through the interrupt it waits for. |
+| `cpu::wait_for(ready)` | Sleeps until `ready` returns a value. It calls `ready` at the start and each time that the code continues after an interrupt, and never sleeps through the interrupt it waits for. |
 | `cpu::idle_forever()` | Sleeps between interrupts, for good. |
+
+With several threads, others can run before these functions return: the timer pauses the sleeping thread once its [turn](threads.md#threads-that-sleep) is over.
 
 After boot, the kernel waits for key presses with `wait_for`. Without a keyboard, it calls `idle_forever`.
 
@@ -101,7 +108,7 @@ A PIC line without a driver is masked, so an interrupt on it should never arrive
 | `timer_ticks` | The timer starts, a second `timer::init` is refused, the PICs report only the timer line as unmasked (read with `pic::masked_lines`), and 50 ticks arrive while the kernel sleeps with `hlt`. Their uptime is between 500 and 600 ms. The test does not compare with the host clock, because emulated time on a busy machine is not exact. So it does not notice lost ticks. If the ticks never arrive, the runner stops the test after its time limit. |
 | `timer_log` | The tick function writes 20 log lines while the main code writes log lines in a loop. Both take the serial and console locks. Without locks that turn interrupts off, the tick function would wait forever for a lock that the main code holds. |
 
-The main code in `timer_log` pauses for a few milliseconds after each line, busy-waiting without I/O. In QEMU without hardware acceleration, no ticks arrived while the code wrote log lines without a pause.
+The main code in `timer_log` pauses for a few milliseconds after each line, busy-waiting without I/O. In QEMU without hardware acceleration, only a few ticks arrive in each second while code writes log lines without a pause. If a tick is due while interrupts are off, QEMU often does not deliver it in the short moments when they are on.
 
 The `timer_missing` test case boots the Ferux kernel in a machine without a PIT (`-machine pit=off`). The kernel must log the warning and finish the boot. The case checks the warning. It cannot show an endless wait, because in QEMU the keyboard setup finishes even without ticks.
 

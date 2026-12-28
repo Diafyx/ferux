@@ -1,21 +1,24 @@
 //! Tests of the context switch, for test kernels and a unit test.
 //!
-//! All tests use two stacks: the first one is that of the caller, and the second
+//! [`hold_registers`] is for test kernels with threads: it keeps known values in all
+//! registers while the timer switches threads.
+//!
+//! The other tests use two stacks: the first one is that of the caller, and the second
 //! one is new. [`check_registers`] compares every register that a switch must keep.
 //! [`start`] and [`switch`] let a test kernel run its own checks on both stacks.
 //!
 //! As in the scheduler, the code on both stacks is safe code that shares only what
 //! threads may share: the functions are `fn()`, so they have no values from the
-//! other stack. But the scheduler does not know the second stack, so [`start`] and
+//! other stack. But the scheduler does not know the second stack, and the two
+//! contexts are for one user at a time. So [`check_registers`], [`start`] and
 //! [`switch`] panic once threads are started.
 
 use core::arch::naked_asm;
 use core::array;
+use core::hint;
 #[cfg(target_os = "none")]
 use core::ops::Range;
-#[cfg(target_os = "none")]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(target_os = "none")]
 use super::context;
@@ -69,16 +72,29 @@ pub struct Registers {
 /// # Panics
 ///
 /// Panics if the code on the second stack of [`start`] has not ended, if a lock is
-/// held, or in a handler.
+/// held, in a handler, or if threads are started.
 #[cfg(target_os = "none")]
 pub fn check_registers(rounds: u64) -> Result<Registers, Error> {
+    refuse_threads();
     free();
     let mut stack = Stack::new()?;
     SECOND.prepare(stack.memory(), second_entry);
     // SAFETY: `SECOND` was prepared above with this function, on a stack that
     // nothing else uses, with a guard page below it. `stack` is dropped only after
-    // the call. A stack exists, so the IDT is loaded.
+    // the call. A stack exists, so the IDT is loaded. No thread uses the two
+    // contexts, as checked above. An interrupt handler cannot either: `prepare`
+    // panics while `SECOND` has paused code, and so does a switch in a handler.
     Ok(unsafe { run_rounds(rounds) })
+}
+
+/// Panics if threads are started. Then the timer could let another thread use the
+/// two contexts at any moment.
+#[cfg(target_os = "none")]
+fn refuse_threads() {
+    assert!(
+        super::current().is_none(),
+        "the test of the switch cannot run together with threads"
+    );
 }
 
 /// Does the work of [`check_registers`] on the stack that [`SECOND`] was prepared
@@ -217,6 +233,125 @@ unsafe extern "sysv64" fn switch_with_values(save: *mut u64, next: u64, values: 
     )
 }
 
+/// How many threads have loaded their values in [`hold_registers`].
+static HOLDERS: AtomicU64 = AtomicU64::new(0);
+
+/// How often all threads together went around the loop there.
+static ROUNDS: AtomicU64 = AtomicU64::new(0);
+
+/// Ends that loop.
+static LET_GO: AtomicBool = AtomicBool::new(false);
+
+/// Loads all general-purpose registers except RSP with known values, and runs a loop
+/// that changes none of them until [`watch_registers`] ends it. So all switches in
+/// that time come from the timer. Returns whether every register still has its value
+/// at the end.
+///
+/// The values are `pattern` and the 14 numbers after it. Every thread needs a
+/// pattern of its own, so that a register from another thread is noticed.
+pub fn hold_registers(pattern: u64) -> bool {
+    let expected: [u64; 15] = array::from_fn(|number| pattern + number as u64);
+    let mut values = expected;
+    // SAFETY: `values` is a local variable that nothing else uses until the call
+    // returns.
+    unsafe { hold_values(&raw mut values) };
+    values == expected
+}
+
+/// Waits until `threads` other threads are in [`hold_registers`] and this thread has
+/// had `turns` more turns after that. Then lets them go on. Call it only once.
+///
+/// When all threads take turns, each of the others is paused at least once between
+/// two turns of this one.
+pub fn watch_registers(threads: u64, turns: u64) {
+    while HOLDERS.load(Ordering::Relaxed) < threads {
+        hint::spin_loop();
+    }
+    for _ in 0..turns {
+        // The number grows only while another thread runs.
+        let rounds = ROUNDS.load(Ordering::Relaxed);
+        while ROUNDS.load(Ordering::Relaxed) == rounds {
+            hint::spin_loop();
+        }
+    }
+    LET_GO.store(true, Ordering::Relaxed);
+}
+
+/// Loads `values` into all general-purpose registers except RSP, waits until
+/// [`LET_GO`] is set, and writes the registers back to `values`.
+///
+/// # Safety
+///
+/// `values` must be valid for reads and writes until the function returns, and
+/// nothing else may use it.
+// SAFETY: The function keeps every register that its caller expects to keep: it
+// pushes the six registers first and pops them at the end. The address of `values`
+// waits on the stack during the loop, because every register has a value then.
+// `xchg` takes it back and puts the value of RDI in its place. The first `pop`
+// takes that value, so RSP is right for the other six. The statics are atomic
+// values. The code uses them only with single instructions, and changes them with a
+// `lock` prefix, so it cannot cause a data race.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn hold_values(values: *mut [u64; 15]) {
+    naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "push rdi",
+        "mov rax, [rdi]",
+        "mov rbx, [rdi + 8]",
+        "mov rcx, [rdi + 16]",
+        "mov rdx, [rdi + 24]",
+        "mov rsi, [rdi + 32]",
+        "mov rbp, [rdi + 40]",
+        "mov r8, [rdi + 48]",
+        "mov r9, [rdi + 56]",
+        "mov r10, [rdi + 64]",
+        "mov r11, [rdi + 72]",
+        "mov r12, [rdi + 80]",
+        "mov r13, [rdi + 88]",
+        "mov r14, [rdi + 96]",
+        "mov r15, [rdi + 104]",
+        "mov rdi, [rdi + 112]",
+        "lock inc qword ptr [rip + {holders}]",
+        "2:",
+        "pause",
+        "lock inc qword ptr [rip + {rounds}]",
+        "cmp byte ptr [rip + {let_go}], 0",
+        "je 2b",
+        "xchg rdi, [rsp]",
+        "mov [rdi], rax",
+        "mov [rdi + 8], rbx",
+        "mov [rdi + 16], rcx",
+        "mov [rdi + 24], rdx",
+        "mov [rdi + 32], rsi",
+        "mov [rdi + 40], rbp",
+        "mov [rdi + 48], r8",
+        "mov [rdi + 56], r9",
+        "mov [rdi + 64], r10",
+        "mov [rdi + 72], r11",
+        "mov [rdi + 80], r12",
+        "mov [rdi + 88], r13",
+        "mov [rdi + 96], r14",
+        "mov [rdi + 104], r15",
+        "pop rax",
+        "mov [rdi + 112], rax",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        holders = sym HOLDERS,
+        rounds = sym ROUNDS,
+        let_go = sym LET_GO,
+    )
+}
+
 /// The second stack of [`start`], until [`free`].
 #[cfg(target_os = "none")]
 static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
@@ -258,10 +393,7 @@ pub fn start(main: fn()) -> Result<Range<u64>, Error> {
 /// to them, the scheduler would think that the thread still runs.
 #[cfg(target_os = "none")]
 pub fn switch() {
-    assert!(
-        super::current().is_none(),
-        "the test of the switch cannot run together with threads"
-    );
+    refuse_threads();
     let off = InterruptsOff::new();
     // The running code is the one that is not paused.
     let (from, to) = if SECOND.is_paused() {
@@ -334,5 +466,16 @@ mod tests {
         drop(memory);
         assert_eq!(registers.changed, 0);
         assert_eq!((registers.entry_stack_pointer + 8) % 16, 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run assembly")]
+    fn held_registers_come_back() {
+        let start = |pattern| std::thread::spawn(move || hold_registers(pattern));
+        let holders = [start(1 << 32), start(2 << 32)];
+        watch_registers(2, 10);
+        for holder in holders {
+            assert!(holder.join().unwrap());
+        }
     }
 }

@@ -5,6 +5,9 @@
 //! file connects that table with the memory of the threads and with the context
 //! switch.
 //!
+//! A turn ends in three ways: the thread yields, the thread ends, or the timer
+//! says that the turn is over ([`preempt`]).
+//!
 //! These rules make it sound:
 //!
 //! - **The table owns each [`Record`]**, through a raw pointer. The assembly of the
@@ -24,6 +27,10 @@
 //!   for good, also after the record is freed. A paused thread has the address of
 //!   the thread that it switched to, which may end before it continues. Only raw
 //!   pointers are left there, and nothing uses them again.
+//! - **The timer can pause a thread between any two instructions** while interrupts
+//!   are on, also in this file. So values that several threads change are used only
+//!   behind the lock of the table, or with interrupts off. [`CURRENT`] changes at
+//!   every switch, but when a thread continues, it points to that thread again.
 
 use alloc::boxed::Box;
 use core::ptr::{self, NonNull};
@@ -70,6 +77,10 @@ unsafe impl Send for RecordPointer {}
 /// Locks are taken in this order: the table, the heap, then the locks behind the
 /// heap. The memory of a thread is freed only while the table is not locked. Only
 /// the table itself can grow, and free its old memory, while it is locked.
+///
+/// The handlers of device interrupts take the lock too, in [`tick`] and
+/// [`preempt`]. They never wait for it, because interrupts are off while it is
+/// held.
 static TABLE: SpinLock<Table<RecordPointer>> = SpinLock::new(Table::new());
 
 /// The record of the thread that runs. Null until [`init`] has started threads.
@@ -189,12 +200,40 @@ pub(super) fn yield_now() {
         cpu::may_wait(),
         "a thread must not yield with a lock held, with interrupts off, or in a handler"
     );
+    // The log calls this after each line, also in kernels that never start threads.
+    if !is_started() {
+        return;
+    }
     let off = InterruptsOff::new();
     // A statement of its own, so the table is not locked during the switch.
     let threads = TABLE.lock().next_turn();
     if let Some((from, to)) = threads {
         // SAFETY: The table returned the two threads just now, and `off` has kept
         // interrupts off since then.
+        unsafe { switch(&off, from, to) };
+    }
+}
+
+/// Counts a tick of the timer. See [`tick`](super::tick).
+pub(super) fn tick() {
+    if is_started() {
+        TABLE.lock().tick();
+    }
+}
+
+/// Pauses the running thread if its turn is over. See [`preempt`](super::preempt).
+pub(super) fn preempt() {
+    if !is_started() {
+        return;
+    }
+    // Interrupts are off already, because the interrupt has not returned yet. The
+    // guard remembers that, so they are off again when this thread continues. They
+    // come back on when the interrupt returns.
+    let off = InterruptsOff::new();
+    // A statement of its own, as in `yield_now`.
+    let threads = TABLE.lock().preempt();
+    if let Some((from, to)) = threads {
+        // SAFETY: As in `yield_now`.
         unsafe { switch(&off, from, to) };
     }
 }
@@ -238,8 +277,10 @@ unsafe fn switch(off: &InterruptsOff, from: RecordPointer, to: RecordPointer) {
     //   that. For the kernel stack, `paging::init` leaves it out of the page tables,
     //   and `init` refuses to run before that.
     // - Threads share only what `Send` and `Sync` allow, because `spawn` asks for a
-    //   closure that is `Send` and `'static`. A paused thread holds no lock: the
-    //   switch panics otherwise. No reference to the table exists here.
+    //   closure that is `Send` and `'static`. So whatever another thread can change
+    //   is atomic or behind a lock. This is enough also if the timer pauses the
+    //   thread at any instruction. A paused thread holds no lock: the switch panics
+    //   otherwise. No reference to the table exists here.
     // - `paging::init` also refuses to run before the IDT is loaded.
     unsafe { context::switch(off, from, to) };
 }
@@ -254,9 +295,10 @@ extern "sysv64" fn thread_main() -> ! {
 /// function of its own, so nothing of the closure is left when it returns.
 fn run_closure() {
     let record = CURRENT.load(Ordering::Acquire);
-    // SAFETY: `switch` has set `CURRENT` to the record of this thread. It is freed
-    // only after the thread has ended. The reference is used only in this
-    // statement, and only for a field that no other code uses.
+    // SAFETY: `switch` has set `CURRENT` to the record of this thread, and does so
+    // again each time that the thread continues. The record is freed only after the
+    // thread has ended. The reference is used only in this statement, and only for a
+    // field that no other code uses.
     let main = unsafe { &(*record).main }.lock().take();
     main.expect("a new thread has a closure").run();
 }
@@ -267,7 +309,9 @@ pub(super) fn current() -> Option<Thread> {
     let record = NonNull::new(CURRENT.load(Ordering::Acquire))?.as_ptr();
     // SAFETY: `CURRENT` points to the thread that runs now, or to the next one if
     // an exception stopped a switch. Neither is freed before it has ended and other
-    // code runs. The two fields do not change after `register`.
+    // code runs. If the timer pauses this code after the load, the pointer is still
+    // that of this thread, which has not ended. The two fields do not change after
+    // `register`.
     let (number, name) = unsafe { ((*record).number, (*record).name) };
     Some(Thread { number, name })
 }

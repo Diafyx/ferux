@@ -26,7 +26,7 @@ The PS/2 controller, the i8042, has a data port at `0x60`, and a port at `0x64` 
 
 The controller can also test itself and its keyboard port. Ferux runs neither test, because on some machines they fail or cause problems, although the keyboard works. The steps above check what Ferux needs: the controller answers, translation is on, and the keyboard passes its own test. Unit tests run these steps on a model of a controller, because the controller in QEMU always passes both tests.
 
-Every wait has a time limit, so a missing or broken controller or keyboard cannot stop the boot. The limits are counted in timer ticks: the CPU core checks the status, sleeps until the next interrupt, and checks again. This works only if ticks arrive. So `keyboard::init` first waits for one tick with [`timer::wait_for_tick`](interrupts.md#a-timer-that-gives-no-interrupts), which has a time limit of its own that needs no ticks. If no tick arrives, `keyboard::init` returns the error `NoTicks` and does not touch the controller.
+Every wait has a time limit, so a missing or broken controller or keyboard cannot stop the boot. The limits are counted in timer ticks: the CPU core checks the status, sleeps until the next interrupt, and checks again. It always checks once more after the limit, because other [threads](threads.md#when-a-turn-is-over) can run in between. This works only if ticks arrive. So `keyboard::init` first waits for one tick with [`timer::wait_for_tick`](interrupts.md#a-timer-that-gives-no-interrupts), which has a time limit of its own that needs no ticks. If no tick arrives, `keyboard::init` returns the error `NoTicks` and does not touch the controller.
 
 If the setup fails, the kernel logs a warning with the reason and continues without a keyboard:
 
@@ -88,4 +88,4 @@ To try it, run `cargo xtask run`, click into the QEMU window, and type.
 
 The test runner presses the keys with the `sendkey` command of the QEMU monitor. It listens on a free local TCP port, and QEMU connects to it. See [Testing](testing.md#pressing-keys).
 
-Unit tests check the queue, also with bytes dropped at every place in a sequence of scan codes, the controller configuration, the characters of the main block with Shift and Caps Lock, the number pad, the sequences with more than one byte, and that no byte sequence makes the decoder panic.
+Unit tests check the queue, also with bytes dropped at every place in a sequence of scan codes, a wait during which other threads run for a long time, the controller configuration, the characters of the main block with Shift and Caps Lock, the number pad, the sequences with more than one byte, and that no byte sequence makes the decoder panic.

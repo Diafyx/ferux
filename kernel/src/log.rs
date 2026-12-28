@@ -76,6 +76,10 @@ pub fn init() -> Outputs {
 /// [`warning!`](crate::warning), [`info!`](crate::info) and
 /// [`debug!`](crate::debug) instead of calling this directly.
 ///
+/// Afterwards, this lets the next thread run, if the code may wait. So a thread
+/// that writes many lines does not stop the others, also when hardly any timer
+/// interrupt arrives. That happens in QEMU without hardware acceleration.
+///
 /// The `Display` code of a value in the message must not log. The output is
 /// locked while it runs, so the CPU core would wait forever.
 pub fn write(level: Level, args: fmt::Arguments<'_>) {
@@ -84,6 +88,12 @@ pub fn write(level: Level, args: fmt::Arguments<'_>) {
     if let Some(mut console) = CONSOLE.lock().get().and_then(Option::as_ref) {
         // Writing to the console cannot fail.
         let _ = console.write_fmt(format_args!("[{label}] {args}\n"));
+    }
+    // Not in a handler, and not while the caller holds a lock. Host builds have no
+    // threads.
+    #[cfg(target_os = "none")]
+    if ferux_core::cpu::may_wait() {
+        thread::yield_now();
     }
 }
 

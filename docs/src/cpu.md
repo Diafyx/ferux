@@ -130,7 +130,7 @@ The entry routine then:
 1. Pushes all 15 general-purpose registers. The stack now holds a complete `Frame`: the registers, the vector, the error code, and what the CPU pushed (RIP, CS, RFLAGS, RSP and SS).
 2. Clears the direction flag, which Rust code expects to be clear.
 3. Aligns the stack to 16 bytes, as the calling convention requires, and calls `dispatch` in Rust with the address of the frame.
-4. When `dispatch` returns, restores the registers, drops the vector and the error code, and returns to the interrupted code with `iretq`.
+4. When `dispatch` returns, which can be after [other threads](threads.md#when-a-turn-is-over) have run, restores the registers, drops the vector and the error code, and returns to the interrupted code with `iretq`.
 
 The routine does not save the SSE registers. The kernel is built for a target that uses no SSE registers, and that target has no *red zone*, an area below the stack pointer that functions may use without moving it. So the handler cannot overwrite anything that the interrupted code still needs. If SSE is turned on for the whole kernel, for example with `-C target-feature=+sse`, the build fails.
 

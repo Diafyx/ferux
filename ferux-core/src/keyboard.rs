@@ -365,14 +365,18 @@ fn wait_until_ready(machine: &impl Machine) -> Result<(), Error> {
 
 /// Waits up to `ticks` timer ticks until `ready` accepts the status. Looks
 /// once per interrupt and sleeps in between, so the ticks keep arriving.
+///
+/// Reads the ticks before the status. Other threads can run between the two, for
+/// longer than the limit. So the last look at the status must come after the limit.
 #[cfg(any(target_os = "none", test))]
 fn wait_for_status(machine: &impl Machine, ticks: u64, ready: impl Fn(u8) -> bool) -> bool {
     let start = machine.ticks();
     loop {
+        let too_late = machine.ticks() - start > ticks;
         if ready(machine.status()) {
             return true;
         }
-        if machine.ticks() - start > ticks {
+        if too_late {
             return false;
         }
         machine.sleep();
@@ -665,6 +669,46 @@ mod tests {
             assert!(model.scanning.get());
             assert!(model.output.borrow().is_empty());
         }
+    }
+
+    /// A device that is ready at the second look. Right after the first look, other
+    /// threads run for a long time.
+    struct Paused {
+        looks: Cell<u64>,
+    }
+
+    impl Machine for Paused {
+        fn status(&self) -> u8 {
+            let looks = self.looks.replace(self.looks.get() + 1);
+            if looks == 0 { 0 } else { OUTPUT_FULL }
+        }
+
+        fn ticks(&self) -> u64 {
+            self.looks.get() * 1_000
+        }
+
+        fn sleep(&self) {}
+
+        fn read_data(&self) -> u8 {
+            unreachable!()
+        }
+
+        fn write_command(&self, _: u8) {
+            unreachable!()
+        }
+
+        fn write_data(&self, _: u8) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_wait_looks_once_more_after_a_long_pause() {
+        let machine = Paused {
+            looks: Cell::new(0),
+        };
+        let arrived = wait_for_status(&machine, REPLY_TICKS, |status| status & OUTPUT_FULL != 0);
+        assert!(arrived);
     }
 
     #[test]

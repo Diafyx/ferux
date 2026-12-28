@@ -13,9 +13,11 @@ use crate::panic::{self, PanicToken};
 /// It gives one user at a time access to the value inside. While the lock is
 /// held, interrupts are off on this CPU core, so an interrupt handler never
 /// runs while the code it interrupted holds a lock. Otherwise a handler that
-/// takes the same lock would wait forever. When the last lock is released,
-/// and no [`cpu::without_interrupts`] call is running, interrupts come back
-/// on if they were on before.
+/// takes the same lock would wait forever. No other thread runs in that time
+/// either, so no thread ever has to wait for one that is paused.
+///
+/// When the last lock is released, and no [`cpu::without_interrupts`] call is
+/// running, interrupts come back on if they were on before.
 ///
 /// ```
 /// use ferux_core::sync::SpinLock;

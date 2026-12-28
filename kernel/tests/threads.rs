@@ -187,13 +187,16 @@ fn is_main() -> bool {
     thread::current().is_some_and(|thread| thread.number() == 0 && thread.name() == "main")
 }
 
-/// Logs the result of a check. If it failed, ends the test.
+/// Logs the result of a check. If it failed, ends the test. Interrupts are off, so
+/// that the log does not let another thread run.
 fn check(name: &str, ok: bool) {
-    if !ok {
-        error!("failed: {name}");
-        qemu::exit(Outcome::Failure);
-    }
-    info!("ok: {name}");
+    cpu::without_interrupts(|| {
+        if !ok {
+            error!("failed: {name}");
+            qemu::exit(Outcome::Failure);
+        }
+        info!("ok: {name}");
+    });
 }
 
 #[panic_handler]

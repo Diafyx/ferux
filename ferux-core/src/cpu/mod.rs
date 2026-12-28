@@ -257,6 +257,9 @@ pub(crate) fn time_stamp() -> u64 {
 ///
 /// Turn interrupts on first with `enable_interrupts`. With interrupts
 /// off, the core sleeps until a non-maskable interrupt.
+///
+/// Other threads still get their turns, but the core also sleeps through each
+/// turn of this one.
 pub fn idle_forever() -> ! {
     loop {
         wait_for_interrupt();

@@ -552,6 +552,46 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "preemption",
+        kernel: Kernel::Test("preemption"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "preemption_registers",
+        kernel: Kernel::Test("preemption_registers"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "preemption_breakpoint",
+        kernel: Kernel::Test("preemption_breakpoint"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "thread_log",
+        kernel: Kernel::Test("thread_log"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                concat!(
+                    "[INFO ] thread 0, line 0\n",
+                    "[INFO ] thread 1, line 0\n",
+                    "[INFO ] thread 2, line 0\n",
+                    "[INFO ] thread 0, line 1\n",
+                    "[INFO ] thread 1, line 1\n",
+                    "[INFO ] thread 2, line 1\n",
+                    "[INFO ] thread 0, line 2\n",
+                    "[INFO ] thread 1, line 2\n",
+                    "[INFO ] thread 2, line 2\n",
+                ),
+                "[INFO ] all checks passed\n",
+            ],
+            forbidden: &["[ERROR]", "KERNEL PANIC"],
+        },
+    },
+    Case {
         name: "thread_memory",
         kernel: Kernel::Test("thread_memory"),
         setup: Setup::Plain,

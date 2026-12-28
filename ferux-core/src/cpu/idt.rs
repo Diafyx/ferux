@@ -21,7 +21,9 @@
 //! stack, the report says which stack overflowed.
 //!
 //! At the end of an interrupt from a PIC, and nowhere else, `dispatch` gets to
-//! `switch_point`, where other code can be continued later.
+//! `switch_point`, where another thread can continue. The [`Frame`] of the
+//! interrupted thread then stays on the stack of that thread, and `dispatch`
+//! returns when it is its turn again.
 //!
 //! The stubs and the routine follow these rules:
 //!
@@ -372,7 +374,9 @@ unsafe extern "C" fn stub<const VECTOR: u8>() {
 // SAFETY: The routine has no prologue, so the stack is exactly what the
 // stub left. The pushes complete a `Frame`, and the pops undo them in
 // reverse order. RBX keeps the frame address across the call, because
-// `dispatch` preserves it, as the calling convention requires.
+// `dispatch` preserves it, as the calling convention requires. If `dispatch`
+// lets other threads run before it returns, the switch keeps RBX, and nothing
+// else changes the stack of the paused thread.
 #[unsafe(naked)]
 unsafe extern "C" fn entry_routine() {
     naked_asm!(
@@ -431,7 +435,9 @@ unsafe extern "C" fn entry_routine() {
 /// unchanged until this function returns.
 unsafe extern "C" fn dispatch(frame: *const Frame) {
     // SAFETY: The caller guarantees that `frame` points to a valid frame
-    // that nothing changes while this function runs.
+    // that nothing changes while this function runs. This includes the time in
+    // which the thread is paused in `switch_point`: only the thread itself uses
+    // its stack, and it cannot end before it continues.
     let frame = unsafe { &*frame };
     // Read CR2 first, before anything else can fault and change it. A double
     // fault does not set CR2, but a page fault often causes it, for example
@@ -455,8 +461,9 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     }
     if pic::line(frame.vector).is_some_and(handle_pic_line) {
         // The PIC has any end-of-interrupt that it needs, and after the next line
-        // this handler does not count any more. Both must be true before other code
-        // can continue, because the interrupted code may be paused for a long time.
+        // this handler does not count any more. Both must be true before another
+        // thread continues, because this one may be paused for a long time. Without
+        // the end-of-interrupt, no tick would arrive in the other thread.
         drop(handler);
         switch_point();
         return;

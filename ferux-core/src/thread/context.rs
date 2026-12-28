@@ -41,6 +41,9 @@ const SAVED_SIZE: usize = 7 * 8;
 
 /// Where a piece of code is paused.
 ///
+/// A switch writes to it through a raw pointer, and other code may free it while
+/// the code that switched away still has its address.
+///
 /// Ferux has one CPU core, and only `prepare` and the switch use the value, so
 /// it needs no other protection. With several cores, a core could continue code
 /// that another core is still pausing. Then this needs a lock or a flag.
@@ -153,7 +156,8 @@ pub(super) fn around_switch(off: &InterruptsOff, change: impl FnOnce()) {
 /// # Safety
 ///
 /// - `from` must be the context of the running code, and stay valid until the
-///   switch has stored the stack pointer in it.
+///   switch has stored the stack pointer in it. `to` must be valid at the call. Both
+///   may be freed after that, because the switch does not use them again.
 /// - The stack of the running code must stay mapped, and nothing else may change
 ///   it, until the code continues. If it is never continued, the stack may be
 ///   freed once other code runs. Nothing may use the values on it then.
@@ -168,9 +172,13 @@ pub(super) fn around_switch(off: &InterruptsOff, change: impl FnOnce()) {
 /// - If `to` runs for the first time, the IDT must be loaded, because that code
 ///   starts with interrupts on.
 #[cfg(target_os = "none")]
-pub(super) unsafe fn switch(off: &InterruptsOff, from: &Context, to: &Context) {
+pub(super) unsafe fn switch(off: &InterruptsOff, from: *const Context, to: *const Context) {
     around_switch(off, || {
-        let (save, next) = (from.slot(), to.take());
+        // SAFETY: The caller guarantees that both contexts are valid now. A context
+        // has only an atomic value, so shared references to it are always allowed.
+        // They end with this statement. A reference that lasts until the code
+        // continues would count as used, also after the context is freed.
+        let (save, next) = unsafe { ((*from).slot(), (*to).take()) };
         // SAFETY: `slot` returns the address of an atomic value, so it is
         // aligned and may be written through a shared reference. The caller
         // guarantees that it stays valid for that long. `next` is from `take`, so

@@ -124,6 +124,9 @@ pub fn may_wait() -> bool {
 /// interrupts off. No interrupt can arrive between the check and the sleep,
 /// so the core never sleeps through the one that it waits for.
 ///
+/// The whole core sleeps, so no other thread runs in that time, only interrupt
+/// handlers.
+///
 /// Interrupts are on again when this function returns, unless `ready` left a
 /// lock held, for example in the value. Then they come back on when that lock
 /// is released.
@@ -299,7 +302,7 @@ impl Nesting {
 }
 
 /// What a context switch does with the count and the saved state.
-#[cfg(any(all(feature = "thread-tests", target_os = "none"), test))]
+#[cfg(any(target_os = "none", test))]
 impl Nesting {
     /// Checks that the guard of the switch is the only one, and returns the
     /// value that belongs to the code that is paused.
@@ -369,7 +372,7 @@ impl InterruptsOff {
 /// What a context switch does with the interrupt state. The switch itself is in
 /// `thread::context`. Host builds have no guards to count, so there these
 /// functions do nothing.
-#[cfg(any(all(feature = "thread-tests", target_os = "none"), test))]
+#[cfg(any(target_os = "none", test))]
 impl InterruptsOff {
     /// Call this before a switch. Returns whether interrupts were on before
     /// this guard. The code that is paused keeps this value on its own stack,

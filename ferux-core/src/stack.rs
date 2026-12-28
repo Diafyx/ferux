@@ -1,4 +1,4 @@
-//! The kernel stack, and the guard page below each stack.
+//! The kernel stack, and the guard page below each stack in the kernel image.
 //!
 //! Limine starts the kernel on a stack of its own, in bootloader-reclaimable
 //! memory, with nothing below it that stops an overflow. So the entry point
@@ -21,6 +21,7 @@ use crate::cpu::gdt;
 #[cfg(target_os = "none")]
 use crate::paging;
 use crate::paging::{GuardPage, PAGE_SIZE};
+use crate::thread;
 
 /// The size of the kernel stack.
 pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
@@ -36,8 +37,9 @@ pub(crate) struct GuardedStack<const SIZE: usize> {
 // SAFETY: A shared stack only gives out its addresses and its guard page. Code
 // uses the stack memory only as its stack, and Ferux runs on one CPU core. No
 // two threads run on the same stack: the kernel switches to its own stack only
-// once, and `IST_STACKS` in `cpu::gdt` says why this is true for the exception
-// stacks. So sharing a stack between threads is sound.
+// once, and only the main thread keeps it. All other threads have stacks of
+// another type. `IST_STACKS` in `cpu::gdt` says why this is true for the
+// exception stacks. So sharing a stack between threads is sound.
 unsafe impl<const SIZE: usize> Sync for GuardedStack<SIZE> {}
 
 impl<const SIZE: usize> GuardedStack<SIZE> {
@@ -95,11 +97,15 @@ pub fn guard_pages() -> [(&'static str, &'static GuardPage); 4] {
 /// Returns the name of the stack whose guard page `address` is in, or `None`
 /// if it is in none. No code uses these pages, so a fault there means that the
 /// stack overflowed.
+///
+/// The stack of the running thread is just called "thread". A panic report also
+/// has a line with the number and the name of the thread.
 pub(crate) fn overflowed_stack(address: u64) -> Option<&'static str> {
     let page = address - address % PAGE_SIZE;
     guard_pages()
         .into_iter()
         .find_map(|(name, guard)| (guard.address() == page).then_some(name))
+        .or_else(|| (thread::guard_page() == Some(page)).then_some("thread"))
 }
 
 /// Unmaps the guard page below each stack, so a stack overflow causes a page

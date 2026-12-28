@@ -1,24 +1,246 @@
-//! The base of kernel threads: their stacks and the context switch.
+//! Kernel threads and the scheduler.
 //!
-//! A *thread* is a piece of code with a stack of its own, so it can be paused
-//! and continued later. `context` pauses one piece of code and continues
-//! another one, and `stack` gives each thread its memory.
+//! A *thread* is a piece of code with a stack of its own, so it can be paused and
+//! continued later. The *scheduler* gives each thread its turn on the CPU core, in
+//! a fixed order (*round robin*): a thread whose turn is over waits behind all
+//! others. For now, a thread gives up the CPU core only by itself, with
+//! `yield_now` or when it ends.
 //!
-//! There is no scheduler yet, so the kernel cannot start a thread. Until then,
-//! only tests build this module: [`switch_test`] uses it in test kernels and in a
-//! unit test.
+//! - `init` starts threads. The code that calls it becomes the thread "main".
+//! - [`spawn`] starts a thread.
+//! - `yield_now` lets the next thread run.
+//! - [`current`] says which thread runs.
 //!
-//! The bookkeeping for the scheduler exists already, and only the unit tests build
-//! it: `table` decides the order of the threads, `name` holds the name of a thread,
-//! and `closure` what it runs.
+//! `table` decides the order. `scheduler` connects it with the memory of the
+//! threads. `context` pauses one thread and continues another one, and `stack`
+//! gives each thread its stack.
+//!
+//! Host builds have [`spawn`], so that its examples can be compiled in tests, but
+//! threads never start there.
 
-#[cfg(test)]
+#[cfg(any(target_os = "none", test))]
 mod closure;
+#[cfg(any(target_os = "none", test))]
 mod context;
-#[cfg(test)]
 mod name;
 #[cfg(target_os = "none")]
+mod scheduler;
+#[cfg(target_os = "none")]
 mod stack;
+#[cfg(any(all(feature = "thread-tests", target_os = "none"), test))]
 pub mod switch_test;
-#[cfg(test)]
+#[cfg(any(target_os = "none", test))]
 mod table;
+
+use core::fmt;
+
+use name::Name;
+
+/// Why [`init`] did not start threads.
+#[cfg(target_os = "none")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitError {
+    /// [`init`] succeeded before.
+    AlreadyInitialized,
+    /// [`paging::init`](crate::paging::init) has not run yet. Stacks need the
+    /// memory that it sets up.
+    PageTablesNotSwitched,
+    /// The code does not run on the kernel stack, which the main thread keeps.
+    NotOnKernelStack,
+    /// There is not enough memory.
+    OutOfMemory,
+}
+
+/// Why [`spawn`] did not start a thread. The closure was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnError {
+    /// `init` has not started threads yet.
+    NotStarted,
+    /// There is not enough memory, or no room for one more stack.
+    OutOfMemory,
+}
+
+/// The number and the name of a thread.
+///
+/// It is shown as in `3 "worker"`. Special characters in the name are escaped, so
+/// the text is always one line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Thread {
+    number: u64,
+    name: Name,
+}
+
+impl Thread {
+    /// The number of the thread. The main thread is 0. A number is never used
+    /// again, also not after the thread has ended.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// The name of the thread, as [`spawn`] has stored it.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+}
+
+impl fmt::Display for Thread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {:?}", self.number, self.name())
+    }
+}
+
+/// Starts threads. Call it once, at boot, after
+/// [`paging::init`](crate::paging::init).
+///
+/// The code that calls it becomes the thread "main", with the number 0. It goes on
+/// as before, on the kernel stack, and never ends.
+///
+/// On an error, nothing changed.
+#[cfg(target_os = "none")]
+pub fn init() -> Result<(), InitError> {
+    scheduler::init()
+}
+
+/// Starts a thread that runs `main`, and returns its number. The thread gets its
+/// first turn after all threads that are ready now. It starts with interrupts on.
+///
+/// The thread ends when `main` returns. The next call of `spawn` frees its memory.
+/// Nothing can end a thread from outside.
+///
+/// The name is copied. If it is longer than 32 bytes, it is cut after the last
+/// whole character that fits.
+///
+/// The stack has 64 KiB, and `main` is on it while it runs. A panic in any thread
+/// stops the kernel.
+///
+/// On an error, `main` is dropped before this returns, and no memory is lost.
+/// Like everything that needs the heap, this panics in the handler of a device
+/// interrupt, and must not be called in the breakpoint function.
+///
+/// # Which closures are allowed
+///
+/// The closure and its values move to another thread, and the caller may end
+/// first. So the closure must be [`Send`] and must not borrow from the caller:
+///
+/// ```
+/// use ferux_core::sync::SpinLock;
+/// use ferux_core::thread::{self, SpawnError};
+///
+/// static TOTAL: SpinLock<u32> = SpinLock::new(0);
+/// let number = Box::new(42);
+/// let result = thread::spawn("adder", move || *TOTAL.lock() += *number);
+/// // This example runs on the host, where threads never start.
+/// assert_eq!(result, Err(SpawnError::NotStarted));
+/// ```
+///
+/// Without `move`, the closure only borrows the value, so this does not compile:
+///
+/// ```compile_fail
+/// use ferux_core::sync::SpinLock;
+/// use ferux_core::thread;
+///
+/// static TOTAL: SpinLock<u32> = SpinLock::new(0);
+/// let number = Box::new(42);
+/// let result = thread::spawn("adder", || *TOTAL.lock() += *number);
+/// ```
+///
+/// The guard of a lock must be dropped by the thread that took the lock, so this
+/// does not compile:
+///
+/// ```compile_fail
+/// use ferux_core::sync::SpinLock;
+/// use ferux_core::thread;
+///
+/// static TOTAL: SpinLock<u32> = SpinLock::new(0);
+/// let mut total = TOTAL.lock();
+/// let result = thread::spawn("adder", move || *total += 42);
+/// ```
+///
+/// An `Rc` counts its owners without protection from other threads, so all of them
+/// must stay in one thread. This does not compile either:
+///
+/// ```compile_fail
+/// use std::rc::Rc;
+///
+/// use ferux_core::sync::SpinLock;
+/// use ferux_core::thread;
+///
+/// static TOTAL: SpinLock<u32> = SpinLock::new(0);
+/// let number = Rc::new(42);
+/// let result = thread::spawn("adder", move || *TOTAL.lock() += *number);
+/// ```
+pub fn spawn<F>(name: &str, main: F) -> Result<u64, SpawnError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(target_os = "none")]
+    {
+        scheduler::spawn(name, main)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = name;
+        drop(main);
+        Err(SpawnError::NotStarted)
+    }
+}
+
+/// Lets the next thread run. Returns when all threads that are ready now had a
+/// turn. If no other thread is ready, or threads are not started, it returns at
+/// once.
+///
+/// # Panics
+///
+/// Panics if the code may not wait (see [`cpu::may_wait`](crate::cpu::may_wait)):
+/// if a lock is held, if interrupts are off, or in a handler. This does not depend
+/// on whether another thread is ready, so a mistake shows up early.
+#[cfg(target_os = "none")]
+#[track_caller]
+pub fn yield_now() {
+    scheduler::yield_now();
+}
+
+/// Returns the thread that runs, or `None` if threads are not started. In an
+/// interrupt handler, this is the thread that was interrupted.
+///
+/// It takes no lock, so a panic report can use it.
+pub fn current() -> Option<Thread> {
+    #[cfg(target_os = "none")]
+    {
+        scheduler::current()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        None
+    }
+}
+
+/// Returns the address of the guard page below the stack of the running thread.
+/// `None` for the main thread, which has the kernel stack, and if threads are not
+/// started.
+pub(crate) fn guard_page() -> Option<u64> {
+    #[cfg(target_os = "none")]
+    {
+        scheduler::guard_page()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_is_shown_in_one_line() {
+        let thread = |number, name| Thread {
+            number,
+            name: Name::new(name),
+        };
+        assert_eq!(thread(0, "main").to_string(), r#"0 "main""#);
+        assert_eq!(thread(7, "a\nb \"c\"").to_string(), r#"7 "a\nb \"c\"""#);
+        assert_eq!(thread(3, "worker").name(), "worker");
+    }
+}

@@ -9,10 +9,14 @@ The report goes to the serial port, and in red to the screen:
 ```text
 KERNEL PANIC: index out of bounds: the len is 3 but the index is 5
   at kernel/src/main.rs:42:13
+  in thread 0 "main"
 ```
 
 - The first line has the panic message.
 - The second line has the source file, line and column where the panic happened.
+- The last line has the number and the name of the [thread](threads.md) that ran. It is missing if the kernel has not started threads yet. A panic in an interrupt handler shows the thread that was interrupted. Special characters in the name are escaped, so the name stays on this line.
+
+A panic in any thread stops the whole kernel. The kernel is built without *unwinding*, so nothing would drop the values of the thread: its locks would stay locked, and its data could be half changed.
 
 The report starts on a new line, because the panic may have stopped a log line in the middle. After the report, the CPU core halts for good. QEMU keeps running, so the report stays visible.
 
@@ -43,7 +47,7 @@ The two locks are therefore of the type `ferux_core::sync::PanicLock`, which nev
 
 A `SpinLock` does give out `&mut` references, so a report cannot use its value. While the report runs, taking any lock halts the CPU core.
 
-`report_and_halt` disables interrupts for good, so nothing else runs on this CPU core and no other output gets into the report. Even if the message drops a lock guard, interrupts stay off (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
+`report_and_halt` disables interrupts for good, so nothing else runs on this CPU core, also no other thread, and no other output gets into the report. Even if the message drops a lock guard, interrupts stay off (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
 
 ## Exceptions in the middle of a change
 
@@ -68,5 +72,7 @@ Values that belong together may still not match, for example the row and the col
 | `panic` | A panic prints its message and location. |
 | `panic_serial_lock`, `panic_console_lock` | A panic while the serial or the console lock is held still prints the report. The second one also checks that the report on the screen finishes. |
 | `panic_message_guard` | The panic message owns the guard of a lock whose value the report changes. The message shows the new value, and interrupts stay off when it drops the guard. |
+
+The test kernels of the [threads](threads.md#testing) check that a report has the name of the right thread.
 
 Unit tests use the value of a `PanicLock` during a report while the code that panicked still has a reference to it, write to the console while another write is not finished, and change the pixels from two threads at once. They also run [under Miri](testing.md#unit-tests-under-miri), which stops with an error if two references or two threads break the rules above. The examples in the code documentation of `PanicLock` check that a `Cell` and a change through a `&mut` reference do not compile.

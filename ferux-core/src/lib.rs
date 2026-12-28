@@ -40,7 +40,5 @@ pub mod qemu;
 pub mod serial;
 pub mod stack;
 pub mod sync;
-// Nothing starts a thread yet, so only tests build this module.
-#[cfg(any(all(feature = "thread-tests", target_os = "none"), test))]
 pub mod thread;
 pub mod timer;

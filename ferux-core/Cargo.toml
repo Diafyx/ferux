@@ -16,8 +16,8 @@ exception-tests = []
 # Filling freed heap blocks with a known value. Only the test kernels enable
 # it.
 heap-fill = []
-# Thread stacks, the context switch, and functions that test them. Only the
-# test kernels enable it, because the kernel does not start threads yet.
+# Functions that test the context switch without the scheduler. Only the test
+# kernels enable it.
 thread-tests = []
 
 # The workspace lints without unsafe_code = "forbid". Keep the rest in sync

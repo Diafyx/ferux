@@ -205,6 +205,31 @@ harness = false
 test = false
 
 [[test]]
+name = "threads"
+harness = false
+test = false
+
+[[test]]
+name = "thread_ticks"
+harness = false
+test = false
+
+[[test]]
+name = "thread_memory"
+harness = false
+test = false
+
+[[test]]
+name = "yield_with_lock"
+harness = false
+test = false
+
+[[test]]
+name = "thread_end_with_lock"
+harness = false
+test = false
+
+[[test]]
 name = "thread_stack_overflow"
 harness = false
 test = false

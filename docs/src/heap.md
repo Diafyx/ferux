@@ -15,7 +15,7 @@ for n in 0..100u64 {
 }
 ```
 
-The `unsafe` code for this is all in `ferux-core`. Code in the kernel crate only needs the types, so that crate still contains no `unsafe`. Today only its test kernels allocate, because nothing in the kernel itself needs a list that grows yet.
+The `unsafe` code for this is all in `ferux-core`. Code in the kernel crate only needs the types, so that crate still contains no `unsafe`. Today, the trusted core allocates for [threads](threads.md): their table, and the record and the closure of each one. Except for its test kernels, the kernel crate itself does not allocate yet.
 
 The heap needs no setup of its own. Before `frames::init`, every request is refused as out of memory. Between `frames::init` and `paging::init`, only requests for up to 4096 bytes work.
 

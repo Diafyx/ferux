@@ -14,6 +14,7 @@ use ferux_core::framebuffer::Format;
 use ferux_core::panic::PanicToken;
 use ferux_core::serial::COM1;
 use ferux_core::sync::{PanicLock, SetOnce};
+use ferux_core::thread;
 
 use crate::console::{self, Console};
 
@@ -96,11 +97,15 @@ pub fn write(level: Level, args: fmt::Arguments<'_>) {
 /// ```text
 /// KERNEL PANIC: attempt to divide by zero
 ///   at kernel/src/main.rs:42:13
+///   in thread 0 "main"
 /// ```
+///
+/// The last line is missing if the kernel has not started threads yet.
 pub fn report_panic(token: &mut PanicToken, info: &PanicInfo<'_>) {
     let report = Report {
         message: info.message(),
         location: info.location(),
+        thread: thread::current(),
     };
     // Serial first: it is the simpler output, so the report most likely gets
     // out there even if drawing on the screen fails.
@@ -117,13 +122,14 @@ pub fn report_breakpoint(frame: &Frame) {
     crate::info!("Breakpoint, continuing at RIP={:#018x}", frame.rip);
 }
 
-/// A panic report: the message and where the panic happened.
-struct Report<'a, M> {
+/// A panic report: the message, where the panic happened, and in which thread.
+struct Report<'a, M, T> {
     message: M,
     location: Option<&'a Location<'a>>,
+    thread: Option<T>,
 }
 
-impl<M: fmt::Display> fmt::Display for Report<'_, M> {
+impl<M: fmt::Display, T: fmt::Display> fmt::Display for Report<'_, M, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "KERNEL PANIC: {}", self.message)?;
         match self.location {
@@ -133,9 +139,13 @@ impl<M: fmt::Display> fmt::Display for Report<'_, M> {
                 location.file(),
                 location.line(),
                 location.column()
-            ),
-            None => writeln!(f, "  at an unknown location"),
+            )?,
+            None => writeln!(f, "  at an unknown location")?,
         }
+        if let Some(thread) = &self.thread {
+            writeln!(f, "  in thread {thread}")?;
+        }
+        Ok(())
     }
 }
 
@@ -168,14 +178,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn report_shows_the_message_and_the_location() {
+    fn report_shows_the_message_the_location_and_the_thread() {
         let location = Location::caller();
         let report = Report {
             message: "attempt to divide by zero",
             location: Some(location),
+            thread: Some("3 \"worker\""),
         };
         let expected = format!(
-            "KERNEL PANIC: attempt to divide by zero\n  at {}:{}:{}\n",
+            "KERNEL PANIC: attempt to divide by zero\n  at {}:{}:{}\n  in thread 3 \"worker\"\n",
             location.file(),
             location.line(),
             location.column()
@@ -188,6 +199,7 @@ mod tests {
         let report = Report {
             message: "oops",
             location: None,
+            thread: None::<&str>,
         };
         assert_eq!(
             report.to_string(),

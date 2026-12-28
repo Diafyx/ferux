@@ -8,8 +8,8 @@ The source is one Cargo workspace with three crates:
 
 | Crate | Kind | Purpose |
 |---|---|---|
-| `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, sets up its memory, writes its log to the serial port and the screen, starts the timer, and logs key presses. The library holds the console, its font, the log and the keyboard layout, so their unit tests run on the host. |
-| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the kernel stack, the Limine requests, the GDT, TSS and IDT, the CPU exception handlers, the PIC, local APIC and timer setup, the PS/2 keyboard driver, the frame allocator, the page tables, kernel memory, the kernel heap, framebuffer access, port I/O, the serial driver, the spin locks, which turn interrupts off while they are held, and the support for panic reports. |
+| `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, sets up its memory, writes its log to the serial port and the screen, starts the timer and the scheduler, and logs key presses. The library holds the console, its font, the log and the keyboard layout, so their unit tests run on the host. |
+| `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the kernel stack, the Limine requests, the GDT, TSS and IDT, the CPU exception handlers, the PIC, local APIC and timer setup, the PS/2 keyboard driver, the frame allocator, the page tables, kernel memory, the kernel heap, threads and their scheduler, framebuffer access, port I/O, the serial driver, the spin locks, which turn interrupts off while they are held, and the support for panic reports. |
 | `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files and the [release image](releases.md), runs Ferux in QEMU, and runs the [tests in QEMU](testing.md). |
 
 `x86_64-unknown-none` is a built-in Rust target for 64-bit x86 code that runs without an operating system underneath. Code for this target has no standard library. It uses `core`, the part of the Rust library that needs no operating system, and can use `alloc`, the part that also needs a [heap](heap.md).
@@ -82,22 +82,22 @@ To know the last case, the code that every handler runs through counts the handl
 
 The same code checks that a handler releases every lock that it takes. A handler can keep one, for example if it passes the guard to `mem::forget`. The next code that needs this lock would wait forever, so the kernel panics as soon as the handler returns.
 
-`ferux_core::cpu::may_wait` says whether the running code may wait for something that other code or an interrupt has to do. It may if interrupts are on and no guard exists. So the answer is no while a lock is held, inside `without_interrupts`, and inside a handler. `cpu::wait_for` panics if the answer is no.
+`ferux_core::cpu::may_wait` says whether the running code may wait for something that other code or an interrupt has to do. It may if interrupts are on and no guard exists. So the answer is no while a lock is held, inside `without_interrupts`, and inside a handler. `cpu::wait_for` and `thread::yield_now` panic if the answer is no.
 
 A lock guard must be dropped by the thread that took the lock, so it is neither `Send` nor `Sync`.
 
 ### What belongs to the CPU core and what to a thread
 
-`ferux-core/src/cpu/interrupts.rs` keeps four values about interrupts in one structure. Ferux does not start [threads](threads.md) yet, pieces of code that take turns on the CPU core. The structure is prepared for them, so it matters which value stays with the core and which one goes with the thread:
+`ferux-core/src/cpu/interrupts.rs` keeps four values about interrupts in one structure. [Threads](threads.md) take turns on the CPU core, so it matters which value stays with the core and which one goes with the thread:
 
 | Value | Belongs to |
 |---|---|
-| The number of guards | The CPU core. A thread will only be paused with exactly one guard, the one of the pause itself, so the number is the same for the next thread. |
+| The number of guards | The CPU core. A thread is only paused with exactly one guard, the one of the pause itself, so the number is the same for the next thread. |
 | Whether interrupts were on before the first guard | The thread. Its guard turns interrupts back on when the thread continues, so the thread needs its own value then. |
 | The number of running handlers | The CPU core |
 | The number of running handlers for device interrupts | The CPU core. The [heap](heap.md#rules-for-code-that-allocates) uses it. |
 
-An interrupt will be able to pause a thread at one place only: at the end of a device interrupt, after the interrupt controller got its end-of-interrupt and after the handler stopped counting as running. The interrupted code had interrupts on, so it holds no lock there. An exception never gets to this place, because it can stop code that holds a lock. For now, the kernel only checks there that no lock is held and that no handler counts as running, and panics otherwise.
+An interrupt cannot pause a thread yet. It will be able to do that at one place only: at the end of a device interrupt, after the interrupt controller got its end-of-interrupt and after the handler stopped counting as running. The interrupted code had interrupts on, so it holds no lock there. An exception never gets to this place, because it can stop code that holds a lock. For now, the kernel only checks there that no lock is held and that no handler counts as running, and panics otherwise.
 
 Once Ferux starts other cores, each core needs its own copy of the structure.
 

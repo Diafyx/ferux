@@ -4,9 +4,10 @@
 //! one is new. [`check_registers`] compares every register that a switch must keep.
 //! [`start`] and [`switch`] let a test kernel run its own checks on both stacks.
 //!
-//! Like the scheduler later, the code on both stacks is safe code that shares
-//! only what threads may share: the functions are `fn()`, so they have no
-//! values from the other stack.
+//! As in the scheduler, the code on both stacks is safe code that shares only what
+//! threads may share: the functions are `fn()`, so they have no values from the
+//! other stack. But the scheduler does not know the second stack, so [`start`] and
+//! [`switch`] panic once threads are started.
 
 use core::arch::naked_asm;
 use core::array;
@@ -252,9 +253,15 @@ pub fn start(main: fn()) -> Result<Range<u64>, Error> {
 ///
 /// # Panics
 ///
-/// Panics if there is no code to continue, if a lock is held, or in a handler.
+/// Panics if there is no code to continue, if a lock is held, in a handler, or if
+/// threads are started. The two stacks here are not threads. If a thread switched
+/// to them, the scheduler would think that the thread still runs.
 #[cfg(target_os = "none")]
 pub fn switch() {
+    assert!(
+        super::current().is_none(),
+        "the test of the switch cannot run together with threads"
+    );
     let off = InterruptsOff::new();
     // The running code is the one that is not paused.
     let (from, to) = if SECOND.is_paused() {
@@ -268,7 +275,8 @@ pub fn switch() {
     // second one stays until `free`, which panics if `main` has not returned or if
     // the code after it still runs. Both have a guard page. The two sides share only
     // statics, which are `Sync`, so neither has a reference that the other one
-    // breaks. A stack exists, so the IDT is loaded.
+    // breaks. A stack exists, so the IDT is loaded. No thread uses the two contexts,
+    // as checked above.
     unsafe { context::switch(&off, from, to) };
 }
 

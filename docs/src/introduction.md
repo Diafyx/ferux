@@ -3,7 +3,7 @@
 Ferux is a general-purpose operating system written in Rust, engineered for safety and correctness. This book is its technical documentation. It explains how Ferux is designed, how its parts work, and why.
 
 > [!NOTE]
-> Ferux is pre-alpha. It boots on x86-64 in QEMU, runs on its own page tables, has a kernel heap, writes a log to the serial port and the screen, starts a timer, and logs the keys typed on a PS/2 keyboard. This book describes only what exists today.
+> Ferux is pre-alpha. It boots on x86-64 in QEMU, runs on its own page tables, has a kernel heap, writes a log to the serial port and the screen, starts a timer and a scheduler for kernel threads, and logs the keys typed on a PS/2 keyboard. This book describes only what exists today.
 
 ## Chapters
 
@@ -14,7 +14,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [Memory](memory.md) describes the frame allocator, the page tables, kernel memory, and how Ferux maps device registers and unmaps guard pages.
 - [Kernel heap](heap.md) describes the memory allocator behind `Box`, `Vec` and `String` in the kernel, and the rules for code that allocates.
 - [Interrupts and timer](interrupts.md) describes how hardware interrupts reach Ferux through the legacy PICs and the local APIC, and the timer tick.
-- [Threads](threads.md) describes the stacks of threads and the context switch, the base for running several pieces of code in turns.
+- [Threads](threads.md) describes how several pieces of kernel code take turns on the CPU core: how threads start and end, their order, their stacks and the context switch.
 - [Keyboard](keyboard.md) describes the PS/2 keyboard driver and how scan codes become key events.
 - [Framebuffer console](console.md) describes how the log is drawn on the screen.
 - [Panic reports](panics.md) describes what happens when the kernel panics.

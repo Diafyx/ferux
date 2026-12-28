@@ -60,6 +60,8 @@ KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0
 
 The kernel target uses *stack probes*: a function whose stack frame is larger than a page first touches each page of its frame, from the top down. So a large frame cannot jump over the guard page into the memory below it.
 
+The other [threads](threads.md#stacks) have stacks of their own in kernel memory, also with a guard page. There, the report says `thread stack overflow`, and its last line has the name of the thread.
+
 ### When an exception stack overflows
 
 The three handlers with their own stack end in a [panic report](panics.md), which runs on the same stack. If the handler or the report needs more than the 16 KiB of an IST stack, it touches the guard page and the CPU raises a page fault, instead of silently overwriting other memory. The page fault handler has no stack of its own, so the CPU cannot save its state either, and that gives a double fault, as on the kernel stack.
@@ -134,7 +136,7 @@ The routine does not save the SSE registers. The kernel is built for a target th
 
 ## Exception reports
 
-`dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault or double fault report also has CR2, the address that the code tried to use. A double fault does not set CR2 itself, so there CR2 holds the address of the last page fault, which often caused the double fault. If CR2 is in the guard page below a stack, the report names that stack after the first line, for example `kernel stack overflow: CR2 is in the guard page` (see [The kernel stack](#the-kernel-stack)). A report looks like this:
+`dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault or double fault report also has CR2, the address that the code tried to use. A double fault does not set CR2 itself, so there CR2 holds the address of the last page fault, which often caused the double fault. If CR2 is in the guard page below a stack, the report names that stack after the first line, for example `kernel stack overflow: CR2 is in the guard page` (see [The kernel stack](#the-kernel-stack)). The last line has the [thread](threads.md) that ran, if threads are started. A report from a kernel without threads looks like this:
 
 ```text
 KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0

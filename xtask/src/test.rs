@@ -125,6 +125,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Bootloader memory: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
         "[INFO ] Interrupts enabled",
+        "[INFO ] Threads: started, the boot goes on in thread 0 \"main\"\n",
         "[INFO ] Keyboard: PS/2, US layout",
         "[INFO ] Nothing more to do yet. Waiting for interrupts.",
     ],
@@ -199,7 +200,8 @@ const CASES: &[Case] = &[
         setup: Setup::Plain,
         expect: Expect::Output {
             texts: &["KERNEL PANIC: test panic 42\n", "  at ", "panic.rs:"],
-            forbidden: &[],
+            // This kernel does not start threads.
+            forbidden: &["  in thread "],
         },
     },
     Case {
@@ -538,20 +540,68 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "threads",
+        kernel: Kernel::Test("threads"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "thread_ticks",
+        kernel: Kernel::Test("thread_ticks"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "thread_memory",
+        kernel: Kernel::Test("thread_memory"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "yield_with_lock",
+        kernel: Kernel::Test("yield_with_lock"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a thread may yield after it released a lock\n",
+                "KERNEL PANIC: a thread must not yield with a lock held, ",
+                "  at ",
+                "yield_with_lock.rs:",
+                "\n  in thread 1 \"greedy\"\n",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "thread_end_with_lock",
+        kernel: Kernel::Test("thread_end_with_lock"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a thread may end after it released a lock\n",
+                "KERNEL PANIC: a thread switch while a lock is held\n",
+                "  at ",
+                "interrupts.rs:",
+                "\n  in thread 2 \"forgetful\"\n",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "thread_stack_overflow",
         kernel: Kernel::Test("thread_stack_overflow"),
         setup: Setup::Plain,
         expect: Expect::Output {
             texts: &[
-                "[INFO ] running on the second stack\n",
-                // The guard page of the stack is the first page of the range for
-                // kernel memory. Only the last three digits are left open.
+                "[INFO ] the thread runs\n",
                 concat!(
                     "KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0\n",
-                    "  CR2=0xffffff0000000",
+                    "  thread stack overflow: CR2 is in the guard page\n",
+                    "  CR2=0xffffff",
                 ),
                 "  at ",
                 "idt.rs:",
+                "\n  in thread 2 \"deep\"\n",
             ],
             forbidden: &[],
         },

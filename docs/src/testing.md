@@ -48,7 +48,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, stack guard pages, screen, bootloader, memory map, frame allocator, page tables, bootloader memory, timer, interrupts, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, stack guard pages, screen, bootloader, memory map, frame allocator, page tables, bootloader memory, timer, interrupts, threads, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
 | `boot_cpu_max` | The Ferux kernel, on a CPU with every feature that QEMU has | As for `boot`. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
@@ -86,7 +86,12 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `lock_interrupts` | `kernel/tests/lock_interrupts.rs` | Interrupts are off while a lock is held, also when two locks are released in the order they were taken, and inside `without_interrupts`. They come back on only if they were on before. Enabling them is refused before the IDT, while a lock is held and inside a handler. Code may wait only if interrupts are on, no lock is held, and neither `without_interrupts` nor a handler is running. Code that holds a lock continues after a breakpoint. Interrupts also stay off while a lock is held that `wait_for` returned. See [Locks and interrupts](architecture.md#locks-and-interrupts). |
 | `handler_lock` | `kernel/tests/handler_lock.rs` | A handler that returns without releasing its lock gives a panic report. A lock that the interrupted code holds is allowed. |
 | `context_switch` | `kernel/tests/context_switch.rs` | Every register that a function must keep has its value after 10,000 switches to a second stack and back. Each side has its interrupts on or off as before, and the stack is aligned, has guard pages and is freed. A switch inside a handler gives a panic. See [Threads](threads.md#testing). |
-| `thread_stack_overflow` | `kernel/tests/thread_stack_overflow.rs` | An overflow of the stack of a thread gives a double fault report with an address in its guard page. |
+| `threads` | `kernel/tests/threads.rs` | Threads take turns in a fixed order, know their number and name, and end. Starting them too early or twice is an error, and yielding in a handler gives a panic. See [Threads](threads.md#testing). |
+| `thread_ticks` | `kernel/tests/thread_ticks.rs` | Threads keep their values, and interrupts stay on, while timer interrupts arrive between many switches. |
+| `thread_memory` | `kernel/tests/thread_memory.rs` | Starting a thread without enough memory is an error that loses no memory. After 1,000 threads, as many frames are free as after the first 20. |
+| `yield_with_lock` | `kernel/tests/yield_with_lock.rs` | A thread that yields while it holds a lock gives a panic report with its name. |
+| `thread_end_with_lock` | `kernel/tests/thread_end_with_lock.rs` | A thread that ends while it holds a lock gives a panic report with its name. |
+| `thread_stack_overflow` | `kernel/tests/thread_stack_overflow.rs` | An overflow of the stack of a thread gives a double fault report that says so, with the name of the thread. |
 | `timer_ticks` | `kernel/tests/timer_ticks.rs` | 50 timer ticks arrive, only the timer line is unmasked, and a second `timer::init` is refused. See [Interrupts and timer](interrupts.md#testing). |
 | `timer_log` | `kernel/tests/timer_log.rs` | The tick function and the main code both write to the log, without a deadlock. |
 | `keyboard` | `kernel/tests/keyboard.rs` | The keys that the runner presses arrive as the expected keys and characters. See [Keyboard](keyboard.md#testing). |

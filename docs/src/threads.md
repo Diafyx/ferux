@@ -10,7 +10,9 @@ A thread can give up the CPU core by itself. If it does not, the [timer](#when-a
 
 | Function | What it does |
 |---|---|
-| `thread::spawn(name, closure)` | Starts a thread that runs the closure, and returns its number. |
+| `thread::spawn(name, closure)` | Starts a thread that runs the closure, and returns a `JoinHandle`. |
+| `JoinHandle::join()` | Lets other threads run until the thread has ended, and returns the value of its closure. See [Waiting for the end of a thread](#waiting-for-the-end-of-a-thread). |
+| `JoinHandle::number()` | Returns the number of the thread. |
 | `thread::yield_now()` | Lets the next thread run. Returns when it is the turn of this thread again, or at once if no other thread is ready. |
 | `WaitQueue::wait_until(check)` | Lets other threads run until `check` returns a value. See [Waiting for an event](#waiting-for-an-event). |
 | `thread::wait_forever()` | Lets other threads run, for good. |
@@ -19,9 +21,9 @@ A thread can give up the CPU core by itself. If it does not, the [timer](#when-a
 ```rust,ignore
 use ferux_core::thread;
 
-let number = 42;
-thread::spawn("answer", move || info!("the answer is {number}"))?;
-thread::yield_now();
+let number = 6;
+let handle = thread::spawn("answer", move || number * 7)?;
+info!("the answer is {}", handle.join());
 ```
 
 A new thread starts with interrupts on. If the timer pauses the thread that calls `spawn`, the new one can run, and even end, before `spawn` returns. Its name is copied, up to 32 bytes. A longer name is cut after the last whole character that fits. Its number is never used again, also not after the thread has ended.
@@ -35,9 +37,11 @@ The closure and its values move to another thread, and the code that calls `spaw
 - has a value that must stay in its thread. In Rust, such a type is not `Send`. Examples are an `Rc` and the guard of a lock;
 - borrows a local variable. In Rust, the closure is not `'static` then. `move` gives it the values themselves.
 
+The same rules hold for the value that the closure returns, because it goes to the thread that calls `join`.
+
 ### When a thread may yield or wait
 
-`yield_now` and `wait_until` panic if a lock is held, if interrupts are off, and inside a handler, because then `cpu::may_wait` is false (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Another thread could otherwise wait for a lock forever, because the thread that holds it is paused. The check does not depend on whether another thread is ready. So a mistake shows up in the first test, and not only when many threads run. In the same way, `wait_until` panics even if the event has happened already.
+`yield_now`, `wait_until` and `join` panic if a lock is held, if interrupts are off, and inside a handler, because then `cpu::may_wait` is false (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Another thread could otherwise wait for a lock forever, because the thread that holds it is paused. The check does not depend on whether another thread is ready. So a mistake shows up in the first test, and not only when many threads run. In the same way, `wait_until` and `join` panic even if there is nothing left to wait for.
 
 ## The order of the threads
 
@@ -120,6 +124,17 @@ The check runs with interrupts off, so it should be short. It may take locks, bu
 
 `wait_until` also panics if threads are not started, because then no other thread could run meanwhile.
 
+### Waiting for the end of a thread
+
+`spawn` returns a `JoinHandle`. Its function `join` waits until the thread has ended, and returns the value of the closure. If the thread has ended already, `join` returns at once.
+
+- **Only one thread can wait** for the end of another one, because `join` uses up the handle and a handle cannot be copied. So no queue is needed: the slot of a thread has the number of the slot that waits for it.
+- **A slot can be in use again** when `join` is called. The handle also has the number of the thread, which is never used again. If the number in the slot is a different one, the thread has ended.
+- **The result** is in a small block of memory that the thread and the handle share. The one that gives up its share last frees the block. So the memory of the thread itself can be freed before anybody asks for the result.
+- **If the handle is dropped,** the thread runs on. Its result is dropped at its end by the thread itself, or together with the handle if the thread has ended before. The idle thread never drops a result.
+
+A thread that waits for its own end causes a panic. Two threads that wait for the end of each other are not noticed, and both wait forever.
+
 ### The idle thread
 
 If every other thread waits, the *idle thread* runs. It is the only thread that is never in the line of ready threads, so it never takes a turn from another one. It does two things, again and again:
@@ -141,7 +156,7 @@ A thread ends when its closure returns. Nothing can end it from outside, because
 
 A thread cannot free the stack that it stands on. So its end has two parts:
 
-1. The closure returns, and its values are dropped. The thread turns interrupts off, goes into the line of finished threads, and switches to the next thread. It is never picked again.
+1. The closure returns, and its values are dropped. The thread leaves its result for the [handle](#waiting-for-the-end-of-a-thread). It turns interrupts off, wakes the thread that waits for its end, goes into the line of finished threads, and switches to the next thread. It is never picked again.
 2. The [idle thread](#the-idle-thread) frees the memory, as soon as no other thread is ready. If a new thread is started before that, `spawn` frees the memory of all finished threads first. In both cases, the CPU core runs another thread by then, so it has left the old stack.
 
 If other threads are always ready and none is started, the memory of the finished threads stays in use. This is never more than what they used while they were running.
@@ -237,12 +252,14 @@ With several CPU cores, a second core must not continue code before the first co
 | `preemption_breakpoint` | The turn of the main thread is over, another thread is ready, and interrupts are off. A breakpoint must not switch, once with a lock held and once without. The first device interrupt afterwards must switch. |
 | `thread_log` | Three threads write log lines without a pause. Without the timer, each line lets the next thread run, so the order is fixed. With the timer, no line starts in the middle of another one, and all threads make progress. |
 | `wait_queue` | One thread sends 10,000 numbers to another one through a buffer for four, with two queues. Every number arrives once and in order. A tick that is due right after a check has failed still wakes the thread. The timer interrupt wakes the main thread 20 times while the idle thread runs. Three threads wait for one event: if they are woken too early, they wait again, and later one call wakes all of them. The idle thread frees the memory of a thread that has ended. |
+| `join` | A result arrives if the thread ends before the wait begins, also when its memory is free already, and if it ends later. Every result is dropped once: by the thread if the handle is gone at its end, and otherwise with the handle. More than 400 threads run in groups, where each one waits for the one before. All sums are right, and all memory is free again after each group. |
+| `join_itself` | A thread that waits for its own end causes a panic report with its name. |
 | `yield_with_lock`, `wait_with_lock`, `thread_end_with_lock` | A thread that yields or waits with a lock held, or ends with one, causes a panic report with its name. |
 | `thread_stack_overflow` | A function that calls itself without end in a thread gives a double fault report. It says that the stack of a thread overflowed, and has the name of that thread. |
 | `context_switch` | 10,000 switches to a second stack and back. Before each one, the six registers get new values, and after it every one must have its value, on both stacks. RSP + 8 is a multiple of 16 at the first instruction of the function given to the new stack. Then code on both stacks takes turns, with interrupts on in one and off in the other, and each has its own state after every switch. On the new stack, a lock can be taken and released, timer ticks arrive, and a breakpoint returns. The stack has a guard page on each side, its memory is free again at the end, and a stack without memory is an error. At the end, a breakpoint function tries to switch, which must panic. |
 
 `context_switch` has no scheduler. Like `preemption_registers`, it uses `ferux_core::thread::switch_test`, which the Cargo feature `thread-tests` turns on.
 
-Unit tests check the table of threads: the order, that a thread waits for one turn of each thread ahead of it, and that slots are used again but numbers are not. They also check that a turn ends after two ticks, that a thread alone runs on, that each thread starts with a full turn, and that threads which are always ready get equally many turns, with a difference of at most one. For waiting, they check that a blocked thread gets no turn, that the one that waits longest is woken first, and that the idle thread runs only if no other thread is ready, gives way at once, and can neither wait nor end. One test makes about 20,000 steps in an order that looks random but is the same in every run, and compares the table with plain lists after each one. Other unit tests check that a closure is run or dropped exactly once, how names are cut, the first contents of a stack, that paused code continues only once, and the saved interrupt state. All of them also run [under Miri](testing.md#unit-tests-under-miri), one with fewer steps. Two more unit tests run on the host: one does the switch itself and compares the registers, and one tries the loop of `preemption_registers`. Miri cannot run them, because they need assembly.
+Unit tests check the table of threads: the order, that a thread waits for one turn of each thread ahead of it, and that slots are used again but numbers are not. They also check that a turn ends after two ticks, that a thread alone runs on, that each thread starts with a full turn, and that threads which are always ready get equally many turns, with a difference of at most one. For waiting, they check that a blocked thread gets no turn, that the one that waits longest is woken first, and that the idle thread runs only if no other thread is ready, gives way at once, and can neither wait nor end. For `join`, they check that the end of a thread wakes the one that waits for it, and that a thread that has ended is not mixed up with the next one in its slot. Others check that a result is taken or dropped once, also when two threads give up their shares at the same time. One test makes about 20,000 steps in an order that looks random but is the same in every run, and compares the table with plain lists after each one. Other unit tests check that a closure is run or dropped exactly once, how names are cut, the first contents of a stack, that paused code continues only once, and the saved interrupt state. All of them also run [under Miri](testing.md#unit-tests-under-miri), one with fewer steps. Two more unit tests run on the host: one does the switch itself and compares the registers, and one tries the loop of `preemption_registers`. Miri cannot run them, because they need assembly.
 
 The examples in the code documentation of `spawn` check that a closure with an `Rc`, with the guard of a lock or with a borrowed variable does not compile.

@@ -6,8 +6,8 @@
 //! switch.
 //!
 //! A turn ends in four ways: the thread yields, it waits for an event
-//! ([`wait_until`]), it ends, or the timer says that the turn is over
-//! ([`preempt`]).
+//! ([`wait_until`]) or for the end of another thread, it ends, or the timer says
+//! that the turn is over ([`preempt`]).
 //!
 //! The *idle thread* runs when no other thread is ready. It frees the memory of
 //! threads that have ended, and lets the CPU core sleep.
@@ -48,7 +48,7 @@ use super::closure::{Main, try_box};
 use super::context::{self, Context};
 use super::name::Name;
 use super::stack::Stack;
-use super::table::{Table, Waiting};
+use super::table::{Id, Table, Waiting};
 use super::{InitError, SpawnError, Thread};
 use crate::cpu::{self, InterruptsOff};
 use crate::sync::SpinLock;
@@ -132,14 +132,15 @@ fn start() -> Option<()> {
     let mut table = TABLE.lock();
     [main[0].number, idle[0].number] = table.reserve_first().ok()?;
     let main = into_pointer(main);
-    table.add_running(main);
-    table.add_idle(into_pointer(idle));
+    // The table does not need the numbers of these two: they have no handle.
+    table.add_running(0, main);
+    table.add_idle(1, into_pointer(idle));
     CURRENT.store(main.0.as_ptr(), Ordering::Release);
     Some(())
 }
 
 /// Starts a thread. See [`spawn`](super::spawn).
-pub(super) fn spawn<F>(name: &str, main: F) -> Result<u64, SpawnError>
+pub(super) fn spawn<F>(name: &str, main: F) -> Result<Id, SpawnError>
 where
     F: FnOnce() + Send + 'static,
 {
@@ -153,11 +154,11 @@ where
 }
 
 /// Makes a thread that runs `main`, and puts it behind all threads that are ready.
-/// Returns its number.
+/// Returns its id.
 ///
 /// If there is no memory at any step, gives back what the earlier steps took,
 /// drops the closure, and returns `None`.
-fn add_thread(name: &str, main: Box<dyn Main + Send>) -> Option<u64> {
+fn add_thread(name: &str, main: Box<dyn Main + Send>) -> Option<Id> {
     let mut record = new_record(name, main)?;
     // Declared after `record`, so it is unlocked first if there is no memory. The
     // record owns the closure of a caller, which can do anything when it is
@@ -165,8 +166,7 @@ fn add_thread(name: &str, main: Box<dyn Main + Send>) -> Option<u64> {
     let mut table = TABLE.lock();
     let number = table.reserve().ok()?;
     record[0].number = number;
-    table.add_ready(into_pointer(record));
-    Some(number)
+    Some(table.add_ready(number, into_pointer(record)))
 }
 
 /// Makes the record of a thread that will run `main`, with a stack of its own. It
@@ -264,6 +264,22 @@ pub(super) fn wait_until<R>(
             let mut waiting = waiting.lock();
             TABLE.lock().block(&mut waiting)
         };
+        // SAFETY: As in `yield_now`.
+        unsafe { switch(&off, from, to) };
+    }
+}
+
+/// Lets other threads run until the thread `id` has ended.
+#[track_caller]
+pub(super) fn wait_for_end(id: Id) {
+    assert!(
+        cpu::may_wait(),
+        "a thread must not wait with a lock held, with interrupts off, or in a handler"
+    );
+    let off = InterruptsOff::new();
+    // A statement of its own, as in `yield_now`.
+    let threads = TABLE.lock().block_until_end(id);
+    if let Some((from, to)) = threads {
         // SAFETY: As in `yield_now`.
         unsafe { switch(&off, from, to) };
     }

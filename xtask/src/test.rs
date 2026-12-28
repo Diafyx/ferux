@@ -604,6 +604,25 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "join",
+        kernel: Kernel::Test("join"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "join_itself",
+        kernel: Kernel::Test("join_itself"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a thread has its own handle\n",
+                "KERNEL PANIC: a thread must not wait for its own end\n",
+                "\n  in thread 2 \"circle\"\n",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "wait_with_lock",
         kernel: Kernel::Test("wait_with_lock"),
         setup: Setup::Plain,

@@ -127,7 +127,7 @@ fn check_failures() {
             }
             failures += 1;
             dropped += 1;
-            let undone = result == Err(SpawnError::OutOfMemory)
+            let undone = result.err() == Some(SpawnError::OutOfMemory)
                 && memory() == before
                 && DROPPED.load(Ordering::Relaxed) == dropped;
             if !undone {

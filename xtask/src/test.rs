@@ -532,6 +532,31 @@ const CASES: &[Case] = &[
         },
     },
     Case {
+        name: "context_switch",
+        kernel: Kernel::Test("context_switch"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "thread_stack_overflow",
+        kernel: Kernel::Test("thread_stack_overflow"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] running on the second stack\n",
+                // The guard page of the stack is the first page of the range for
+                // kernel memory. Only the last three digits are left open.
+                concat!(
+                    "KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0\n",
+                    "  CR2=0xffffff0000000",
+                ),
+                "  at ",
+                "idt.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "timer_ticks",
         kernel: Kernel::Test("timer_ticks"),
         setup: Setup::Plain,

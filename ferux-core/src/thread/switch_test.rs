@@ -1,0 +1,330 @@
+//! Tests of the context switch, for test kernels and a unit test.
+//!
+//! All tests use two stacks: the first one is that of the caller, and the second
+//! one is new. [`check_registers`] compares every register that a switch must keep.
+//! [`start`] and [`switch`] let a test kernel run its own checks on both stacks.
+//!
+//! Like the scheduler later, the code on both stacks is safe code that shares
+//! only what threads may share: the functions are `fn()`, so they have no
+//! values from the other stack.
+
+use core::arch::naked_asm;
+use core::array;
+#[cfg(target_os = "none")]
+use core::ops::Range;
+#[cfg(target_os = "none")]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(target_os = "none")]
+use super::context;
+use super::context::{Context, around_switch, switch_stacks};
+#[cfg(target_os = "none")]
+use super::stack::Stack;
+use crate::cpu::InterruptsOff;
+#[cfg(target_os = "none")]
+use crate::paging::pages::Error;
+#[cfg(target_os = "none")]
+use crate::sync::SpinLock;
+
+/// Where the code of the caller is paused, while the other code runs.
+static FIRST: Context = Context::new();
+
+/// Where the code on the second stack is paused.
+static SECOND: Context = Context::new();
+
+/// The values that a switch must keep, on the first and on the second stack. Each
+/// register gets the pattern plus its own number, and every round has a new
+/// pattern. So no register of one stack ever has a value of the other stack, of
+/// another register, or of another round.
+const FIRST_PATTERN: u64 = 0x1111_1111_0000_0000;
+const SECOND_PATTERN: u64 = 0x2222_2222_0000_0000;
+
+/// The registers that a switch must keep, in the order of the bits in
+/// [`Registers::changed`].
+pub const SAVED_REGISTERS: [&str; 6] = ["RBX", "RBP", "R12", "R13", "R14", "R15"];
+
+/// The registers that did not keep their value, one bit for each.
+static CHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// RSP at the first instruction of the function that a new stack runs.
+static ENTRY_STACK_POINTER: AtomicU64 = AtomicU64::new(0);
+
+/// What [`check_registers`] saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registers {
+    /// A bit for each register of [`SAVED_REGISTERS`] that had another value
+    /// after a switch, on any of the two stacks. Bit 0 is the first register.
+    pub changed: u64,
+    /// The stack pointer at the first instruction of the function that ran on the
+    /// new stack. The calling convention says that this plus 8 is a multiple of
+    /// 16.
+    pub entry_stack_pointer: u64,
+}
+
+/// Switches `rounds` times to a second stack and back, and compares every register
+/// that a switch must keep, on both stacks and after every switch.
+///
+/// # Panics
+///
+/// Panics if the code on the second stack of [`start`] has not ended, if a lock is
+/// held, or in a handler.
+#[cfg(target_os = "none")]
+pub fn check_registers(rounds: u64) -> Result<Registers, Error> {
+    free();
+    let mut stack = Stack::new()?;
+    SECOND.prepare(stack.memory(), second_entry);
+    // SAFETY: `SECOND` was prepared above with this function, on a stack that
+    // nothing else uses, with a guard page below it. `stack` is dropped only after
+    // the call. A stack exists, so the IDT is loaded.
+    Ok(unsafe { run_rounds(rounds) })
+}
+
+/// Does the work of [`check_registers`] on the stack that [`SECOND`] was prepared
+/// with.
+///
+/// # Safety
+///
+/// - `SECOND` must be prepared with [`second_entry`], on a stack that nothing else
+///   uses until this function returns. No other code may use `FIRST` or `SECOND`
+///   in that time.
+/// - That stack must have a guard page below it, or be large enough for
+///   [`second_side`] and for interrupt handlers.
+/// - In a kernel, the IDT must be loaded.
+unsafe fn run_rounds(rounds: u64) -> Registers {
+    CHANGED.store(0, Ordering::Relaxed);
+    ENTRY_STACK_POINTER.store(0, Ordering::Relaxed);
+    let off = InterruptsOff::new();
+    // One switch more than `rounds`, so that the other side also compares its
+    // registers after its last switch that counts.
+    for round in 0..=rounds {
+        // SAFETY: This code is what `FIRST` stands for, and it stays on its stack
+        // until it continues. The caller guarantees that the second stack stays
+        // too, and that it cannot overflow into other memory. The second side only
+        // uses its own values and atomic ones.
+        unsafe { checked_switch(&off, &FIRST, &SECOND, FIRST_PATTERN + round * 8) };
+    }
+    drop(off);
+    // The second side is paused for good now, and its stack can be freed.
+    SECOND.take();
+    Registers {
+        changed: CHANGED.load(Ordering::Relaxed),
+        entry_stack_pointer: ENTRY_STACK_POINTER.load(Ordering::Relaxed),
+    }
+}
+
+/// The function that [`check_registers`] runs on the second stack. It stores its
+/// stack pointer before anything can change it, and goes on in [`second_side`].
+// SAFETY: The function starts with the stack as its caller left it, and changes no
+// register. So `second_side` starts as if the caller had called it, and never
+// returns. The static is an atomic value of 8 bytes, and no other code uses it at
+// the same time.
+#[unsafe(naked)]
+extern "sysv64" fn second_entry() -> ! {
+    naked_asm!(
+        "mov [rip + {entry}], rsp",
+        "jmp {second_side}",
+        entry = sym ENTRY_STACK_POINTER,
+        second_side = sym second_side,
+    )
+}
+
+/// Switches back to the first stack again and again, and compares the registers
+/// each time that it continues. Only [`second_entry`] leads here.
+extern "sysv64" fn second_side() -> ! {
+    let off = InterruptsOff::new();
+    let mut pattern = SECOND_PATTERN;
+    loop {
+        // SAFETY: This code is what `SECOND` stands for. `run_rounds` has paused
+        // the code of `FIRST`, whose stack stays until that code continues. When
+        // the second stack is freed, nothing continues this code any more. Both
+        // sides only use their own values and atomic ones.
+        unsafe { checked_switch(&off, &SECOND, &FIRST, pattern) };
+        pattern += 8;
+    }
+}
+
+/// Switches from `from` to `to` with known values in the registers that must be
+/// kept. When `from` continues, marks each register with another value in
+/// [`CHANGED`].
+///
+/// # Safety
+///
+/// As for `context::switch`.
+unsafe fn checked_switch(off: &InterruptsOff, from: &Context, to: &Context, pattern: u64) {
+    let expected: [u64; 6] = array::from_fn(|number| pattern + number as u64);
+    let mut values = expected;
+    around_switch(off, || {
+        let (save, next) = (from.slot(), to.take());
+        // SAFETY: The caller guarantees what `switch_stacks` needs, as described in
+        // `context::switch`. `values` is a local variable that nothing else uses
+        // until the call returns.
+        unsafe { switch_with_values(save, next, &raw mut values) };
+    });
+    for (number, (value, expected)) in values.iter().zip(&expected).enumerate() {
+        if value != expected {
+            CHANGED.fetch_or(1 << number, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Loads the registers that a switch must keep with `values`, calls
+/// `switch_stacks`, and writes the registers back to `values` when the code
+/// continues.
+///
+/// # Safety
+///
+/// As for `switch_stacks`. `values` must be valid for reads and writes until the
+/// function returns.
+// SAFETY: The function keeps every register that its caller expects to keep: it
+// pushes the six registers first and pops them at the end. It has pushed 7 values
+// and its return address is on the stack, so RSP is a multiple of 16 before the
+// `call`, as the calling convention requires. `save` and `next` are still in RDI
+// and RSI there. `switch_stacks` may change RDX, so its value waits on the stack.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn switch_with_values(save: *mut u64, next: u64, values: *mut [u64; 6]) {
+    naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "push rdx",
+        "mov rbx, [rdx]",
+        "mov rbp, [rdx + 8]",
+        "mov r12, [rdx + 16]",
+        "mov r13, [rdx + 24]",
+        "mov r14, [rdx + 32]",
+        "mov r15, [rdx + 40]",
+        "call {switch_stacks}",
+        "pop rdx",
+        "mov [rdx], rbx",
+        "mov [rdx + 8], rbp",
+        "mov [rdx + 16], r12",
+        "mov [rdx + 24], r13",
+        "mov [rdx + 32], r14",
+        "mov [rdx + 40], r15",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        switch_stacks = sym switch_stacks,
+    )
+}
+
+/// The second stack of [`start`], until [`free`].
+#[cfg(target_os = "none")]
+static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
+
+/// The function that [`start`] runs on the second stack.
+#[cfg(target_os = "none")]
+static MAIN: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+/// Whether that function has returned.
+#[cfg(target_os = "none")]
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Runs `main` on a new second stack, until it calls [`switch`] or returns. Returns
+/// the addresses of the stack, without its guard pages. The memory stays in use
+/// until [`free`] or the next `start`.
+///
+/// # Panics
+///
+/// Panics if an earlier `main` has not returned, if a lock is held, or in a
+/// handler.
+#[cfg(target_os = "none")]
+pub fn start(main: fn()) -> Result<Range<u64>, Error> {
+    free();
+    let mut stack = Stack::new()?;
+    let addresses = stack.addresses();
+    SECOND.prepare(stack.memory(), run_main);
+    *STACK.lock() = Some(stack);
+    *MAIN.lock() = Some(main);
+    switch();
+    Ok(addresses)
+}
+
+/// Pauses the running code and continues the code on the other stack.
+///
+/// # Panics
+///
+/// Panics if there is no code to continue, if a lock is held, or in a handler.
+#[cfg(target_os = "none")]
+pub fn switch() {
+    let off = InterruptsOff::new();
+    // The running code is the one that is not paused.
+    let (from, to) = if SECOND.is_paused() {
+        (&FIRST, &SECOND)
+    } else {
+        (&SECOND, &FIRST)
+    };
+    // SAFETY: Only one of the two pieces of code runs, so `from` stands for the
+    // running one. If `to` is not paused, `switch` panics. Both contexts are
+    // statics. The first stack is the kernel stack, which is never freed. The
+    // second one stays until `free`, which panics if `main` has not returned or if
+    // the code after it still runs. Both have a guard page. The two sides share only
+    // statics, which are `Sync`, so neither has a reference that the other one
+    // breaks. A stack exists, so the IDT is loaded.
+    unsafe { context::switch(&off, from, to) };
+}
+
+/// Frees the second stack, if there is one.
+///
+/// # Panics
+///
+/// Panics if the code on it has not ended.
+#[cfg(target_os = "none")]
+pub fn free() {
+    let stack = STACK.lock().take();
+    if let Some(stack) = stack {
+        assert!(
+            ENDED.swap(false, Ordering::Relaxed),
+            "the code on the second stack has not ended"
+        );
+        // Nothing can continue that code after this. If `free` was called in an
+        // interrupt handler while that code runs its last lines, this panics,
+        // because the code is not paused. So the stack is never in use below.
+        SECOND.take();
+        drop(stack);
+    }
+}
+
+/// The function that a stack from [`start`] runs. It never returns, because a new
+/// stack has nothing to return to.
+#[cfg(target_os = "none")]
+extern "sysv64" fn run_main() -> ! {
+    let main = MAIN.lock().take().expect("`start` has set the function");
+    main();
+    ENDED.store(true, Ordering::Relaxed);
+    switch();
+    unreachable!("the code on the second stack continued after its end");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(align(16))]
+    struct Memory([u8; 64 * 1024]);
+
+    /// The switch is the same code in a test on the host as in the kernel.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run assembly")]
+    fn a_switch_keeps_the_registers_and_aligns_a_new_stack() {
+        let mut memory = Box::new(Memory([0; 64 * 1024]));
+        SECOND.prepare(&mut memory.0, second_entry);
+        // SAFETY: `SECOND` was prepared above, with memory that is used only as the
+        // stack until the call returns. 64 KiB is far more than the few small
+        // functions there need. No other test uses the two contexts. Windows still
+        // has the limits of the first stack, but looks at them only for a panic or
+        // for a stack frame of a page or more, and the second side has neither.
+        let registers = unsafe { run_rounds(1_000) };
+        drop(memory);
+        assert_eq!(registers.changed, 0);
+        assert_eq!((registers.entry_stack_pointer + 8) % 16, 0);
+    }
+}

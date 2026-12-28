@@ -245,6 +245,16 @@ harness = false
 test = false
 
 [[test]]
+name = "join"
+harness = false
+test = false
+
+[[test]]
+name = "join_itself"
+harness = false
+test = false
+
+[[test]]
 name = "wait_with_lock"
 harness = false
 test = false

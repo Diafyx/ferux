@@ -10,7 +10,7 @@
 //! is woken. If no thread is ready, the *idle thread* lets the CPU core sleep.
 //!
 //! - `init` starts threads. The code that calls it becomes the thread "main".
-//! - [`spawn`] starts a thread.
+//! - [`spawn`] starts a thread, and returns a [`JoinHandle`] to wait for its end.
 //! - `yield_now` lets the next thread run.
 //! - [`current`] says which thread runs.
 //! - `tick` and `preempt` are for the handlers of device interrupts.
@@ -26,7 +26,10 @@
 mod closure;
 #[cfg(any(target_os = "none", test))]
 mod context;
+mod join;
 mod name;
+#[cfg(any(target_os = "none", test))]
+mod result;
 #[cfg(target_os = "none")]
 mod scheduler;
 #[cfg(target_os = "none")]
@@ -39,6 +42,7 @@ mod wait;
 
 use core::fmt;
 
+pub use join::JoinHandle;
 use name::Name;
 pub use wait::WaitQueue;
 
@@ -111,9 +115,13 @@ pub fn init() -> Result<(), InitError> {
     scheduler::init()
 }
 
-/// Starts a thread that runs `main`, and returns its number. The thread gets its
-/// first turn after all threads that are ready now. It starts with interrupts on.
-/// If the timer pauses the caller, the new thread can run before this returns.
+/// Starts a thread that runs `main`, and returns a handle. With the handle, another
+/// thread can wait for the end and get the value that `main` returns. If the handle
+/// is dropped, the thread runs on.
+///
+/// The thread gets its first turn after all threads that are ready now. It starts
+/// with interrupts on. If the timer pauses the caller, the new thread can run before
+/// this returns.
 ///
 /// The thread ends when `main` returns. The idle thread frees its memory, or the
 /// next call of `spawn` if that comes first. Nothing can end a thread from outside.
@@ -141,7 +149,7 @@ pub fn init() -> Result<(), InitError> {
 /// let number = Box::new(42);
 /// let result = thread::spawn("adder", move || *TOTAL.lock() += *number);
 /// // This example runs on the host, where threads never start.
-/// assert_eq!(result, Err(SpawnError::NotStarted));
+/// assert_eq!(result.err(), Some(SpawnError::NotStarted));
 /// ```
 ///
 /// Without `move`, the closure only borrows the value, so this does not compile:
@@ -180,13 +188,14 @@ pub fn init() -> Result<(), InitError> {
 /// let number = Rc::new(42);
 /// let result = thread::spawn("adder", move || *TOTAL.lock() += *number);
 /// ```
-pub fn spawn<F>(name: &str, main: F) -> Result<u64, SpawnError>
+pub fn spawn<F, T>(name: &str, main: F) -> Result<JoinHandle<T>, SpawnError>
 where
-    F: FnOnce() + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
 {
     #[cfg(target_os = "none")]
     {
-        scheduler::spawn(name, main)
+        join::spawn(name, main)
     }
     #[cfg(not(target_os = "none"))]
     {

@@ -53,9 +53,21 @@ enum State {
     Free,
 }
 
+/// Says which thread is meant, also after it has ended and its slot is in use again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Id {
+    slot: usize,
+    /// The number of the thread, which is never used again.
+    pub(super) number: u64,
+}
+
 /// A place in the table.
 struct Slot<T> {
     state: State,
+    /// The number of the last thread that got this slot.
+    number: u64,
+    /// The slot of the thread that waits for the end of this one, if there is one.
+    joining: Option<usize>,
     /// The number of the next slot in the same list.
     next: Option<usize>,
     /// The thread, unless the slot is free.
@@ -171,14 +183,15 @@ impl<T: Copy> Table<T> {
     /// # Panics
     ///
     /// Panics if there is a running thread already.
-    pub(super) fn add_running(&mut self, thread: T) {
-        self.add(thread, State::Running);
+    pub(super) fn add_running(&mut self, number: u64, thread: T) {
+        self.add(number, thread, State::Running);
     }
 
     /// Adds a thread that waits for its turn, behind all others. Call
     /// [`reserve`](Self::reserve) first, so that this does not need memory.
-    pub(super) fn add_ready(&mut self, thread: T) {
-        self.add(thread, State::Ready);
+    pub(super) fn add_ready(&mut self, number: u64, thread: T) -> Id {
+        let slot = self.add(number, thread, State::Ready);
+        Id { slot, number }
     }
 
     /// Adds the idle thread. It gets a turn when no other thread is ready. Call
@@ -187,9 +200,9 @@ impl<T: Copy> Table<T> {
     /// # Panics
     ///
     /// Panics if there is an idle thread already.
-    pub(super) fn add_idle(&mut self, thread: T) {
+    pub(super) fn add_idle(&mut self, number: u64, thread: T) {
         assert!(self.idle.is_none(), "there is only one idle thread");
-        self.idle = Some(self.add(thread, State::Idle));
+        self.idle = Some(self.add(number, thread, State::Idle));
     }
 
     /// Ends the turn of the running thread and starts that of the next one.
@@ -224,7 +237,8 @@ impl<T: Copy> Table<T> {
     }
 
     /// Ends the running thread and starts the turn of the next one. Returns the
-    /// two threads, in this order.
+    /// two threads, in this order. The thread that waits for the end, if there is
+    /// one, becomes ready first.
     ///
     /// # Panics
     ///
@@ -232,6 +246,10 @@ impl<T: Copy> Table<T> {
     /// idle thread runs.
     pub(super) fn finish(&mut self) -> (T, T) {
         assert!(!self.idle_runs(), "the idle thread must not end");
+        let running = self.running.expect("a thread is running");
+        if let Some(joining) = self.slots[running].joining.take() {
+            self.change(joining, State::Blocked, State::Ready);
+        }
         let next = self.ready_or_idle();
         self.replace_running(State::Finished, next)
     }
@@ -245,12 +263,42 @@ impl<T: Copy> Table<T> {
     /// idle thread runs. If that one could wait, there might be no thread left to
     /// run.
     pub(super) fn block(&mut self, waiting: &mut Waiting) -> (T, T) {
+        let (running, threads) = self.block_running();
+        waiting.0.push(&mut self.slots, running);
+        threads
+    }
+
+    /// Lets the running thread wait for the end of the thread `id`, and starts the
+    /// turn of the next one. Returns the two threads, in this order. If the thread
+    /// `id` has ended already, nothing changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the running thread is `id` itself, if another thread waits for its
+    /// end already, or in the same cases as [`block`](Self::block).
+    pub(super) fn block_until_end(&mut self, id: Id) -> Option<(T, T)> {
+        let slot = &self.slots[id.slot];
+        if slot.number != id.number || matches!(slot.state, State::Finished | State::Free) {
+            return None;
+        }
+        assert!(
+            self.running != Some(id.slot),
+            "a thread must not wait for its own end"
+        );
+        assert!(slot.joining.is_none(), "two threads wait for the same end");
+        let (running, threads) = self.block_running();
+        self.slots[id.slot].joining = Some(running);
+        Some(threads)
+    }
+
+    /// Blocks the running thread, and starts the turn of the next one. Returns the
+    /// slot of the blocked thread, which the caller has to remember, and the two
+    /// threads.
+    fn block_running(&mut self) -> (usize, (T, T)) {
         assert!(!self.idle_runs(), "the idle thread must not wait");
         let running = self.running.expect("a thread is running");
         let next = self.ready_or_idle();
-        let threads = self.replace_running(State::Blocked, next);
-        waiting.0.push(&mut self.slots, running);
-        threads
+        (running, self.replace_running(State::Blocked, next))
     }
 
     /// Takes the thread that waits longest out of `waiting`, and puts it behind all
@@ -300,20 +348,23 @@ impl<T: Copy> Table<T> {
         next.expect("there is no other thread to run")
     }
 
-    /// Puts `thread` in a free slot, with the state `state`. Returns the number of
-    /// the slot.
-    fn add(&mut self, thread: T, state: State) -> usize {
-        let number = self.free.pop(&mut self.slots).unwrap_or_else(|| {
+    /// Puts `thread`, which has the number `number`, in a free slot, with the state
+    /// `state`. Returns the number of the slot.
+    fn add(&mut self, number: u64, thread: T, state: State) -> usize {
+        let slot = self.free.pop(&mut self.slots).unwrap_or_else(|| {
             self.slots.push(Slot {
                 state: State::Free,
+                number,
+                joining: None,
                 next: None,
                 thread: None,
             });
             self.slots.len() - 1
         });
-        self.slots[number].thread = Some(thread);
-        self.change(number, State::Free, state);
-        number
+        self.slots[slot].number = number;
+        self.slots[slot].thread = Some(thread);
+        self.change(slot, State::Free, state);
+        slot
     }
 
     /// Gives the running thread the state `state`, and lets the thread in slot
@@ -339,7 +390,8 @@ impl<T: Copy> Table<T> {
     /// Changes the state of slot `number`, and puts the slot where that state
     /// belongs. The slot must be out of its old list already. All changes go
     /// through here, so the state and the list always match. Only the list of a
-    /// blocked thread is not in the table, so [`block`](Self::block) puts it there.
+    /// blocked thread is not in the table, so [`block`](Self::block) puts it there. A
+    /// thread that waits for the end of another one is in no list.
     fn change(&mut self, number: usize, from: State, to: State) {
         let slot = &mut self.slots[number];
         assert!(slot.state == from, "a thread has the wrong state");
@@ -368,7 +420,7 @@ mod tests {
     /// Adds a thread with its own number as its value, and returns it.
     fn spawn(table: &mut Table<u64>) -> u64 {
         let number = table.reserve().unwrap();
-        table.add_ready(number);
+        table.add_ready(number, number);
         number
     }
 
@@ -377,7 +429,7 @@ mod tests {
         let mut table = Table::new();
         let main = table.reserve().unwrap();
         assert_eq!(main, 0);
-        table.add_running(main);
+        table.add_running(main, main);
         for expected in 1..=others {
             assert_eq!(spawn(&mut table), expected);
         }
@@ -591,7 +643,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "two threads run at the same time")]
     fn a_second_running_thread_is_refused() {
-        table_with(0).add_running(1);
+        table_with(0).add_running(1, 1);
     }
 
     #[test]
@@ -611,8 +663,8 @@ mod tests {
     fn table_with_idle(others: u64) -> Table<u64> {
         let mut table = Table::new();
         assert_eq!(table.reserve_first().unwrap(), [0, 1]);
-        table.add_running(0);
-        table.add_idle(1);
+        table.add_running(0, 0);
+        table.add_idle(1, 1);
         for expected in 2..2 + others {
             assert_eq!(spawn(&mut table), expected);
         }
@@ -697,7 +749,61 @@ mod tests {
     #[test]
     #[should_panic(expected = "there is only one idle thread")]
     fn a_second_idle_thread_is_refused() {
-        table_with_idle(0).add_idle(2);
+        table_with_idle(0).add_idle(2, 2);
+    }
+
+    /// Adds a thread, and returns its id.
+    fn spawn_id(table: &mut Table<u64>) -> Id {
+        let number = table.reserve().unwrap();
+        table.add_ready(number, number)
+    }
+
+    #[test]
+    fn a_thread_can_wait_for_the_end_of_another_one() {
+        let mut table = table_with_idle(0);
+        let id = spawn_id(&mut table);
+        assert_eq!(table.block_until_end(id), Some((0, 2)));
+        // The main thread gets no turn before the other one has ended.
+        assert_eq!(table.next_turn(), None);
+        assert_eq!(table.finish(), (2, 0));
+        assert_eq!(table.block_until_end(id), None);
+        assert_eq!(table.next_turn(), None);
+    }
+
+    #[test]
+    fn a_thread_that_has_ended_is_not_mixed_up_with_the_next_one_in_its_slot() {
+        let mut table = table_with_idle(0);
+        let old = spawn_id(&mut table);
+        assert_eq!(table.next_turn(), Some((0, 2)));
+        assert_eq!(table.finish(), (2, 0));
+        // Its memory is not free yet.
+        assert_eq!(table.block_until_end(old), None);
+        assert_eq!(table.take_finished(), Some(2));
+        assert_eq!(table.block_until_end(old), None);
+        let new = spawn_id(&mut table);
+        assert_eq!((new.slot, new.number), (old.slot, 3));
+        assert_eq!(table.block_until_end(old), None);
+        assert_eq!(table.block_until_end(new), Some((0, 3)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a thread must not wait for its own end")]
+    fn a_thread_cannot_wait_for_its_own_end() {
+        let mut table = table_with_idle(0);
+        let id = spawn_id(&mut table);
+        table.next_turn();
+        table.block_until_end(id);
+    }
+
+    #[test]
+    #[should_panic(expected = "two threads wait for the same end")]
+    fn only_one_thread_can_wait_for_an_end() {
+        let mut table = table_with_idle(0);
+        let id = spawn_id(&mut table);
+        spawn_id(&mut table);
+        assert_eq!(table.block_until_end(id), Some((0, 2)));
+        assert_eq!(table.next_turn(), Some((2, 3)));
+        table.block_until_end(id);
     }
 
     /// Compares the table with plain lists, over many steps in an order that

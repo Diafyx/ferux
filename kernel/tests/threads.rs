@@ -70,7 +70,7 @@ fn main() -> ! {
     let value = Value;
     check(
         "no thread starts before `init`",
-        thread::spawn("early", move || drop(value)) == Err(SpawnError::NotStarted),
+        thread::spawn("early", move || drop(value)).err() == Some(SpawnError::NotStarted),
     );
     check("its closure is dropped", dropped() == 1);
     check("no thread is running", thread::current().is_none());
@@ -100,12 +100,13 @@ fn main() -> ! {
 fn check_order() {
     // Number 1 is the idle thread.
     for expected in 2..=4 {
-        let number = thread::spawn("turns", || {
+        let result = thread::spawn("turns", || {
             let _value = Value;
             for _ in 0..4 {
                 take_turn();
             }
         });
+        let number = result.map(|handle| handle.number());
         check("a thread gets the next number", number == Ok(expected));
     }
     check("a new thread waits for its turn", TURNS.lock().is_empty());
@@ -143,7 +144,8 @@ fn check_names() {
         (longest, longest),
         (too_long, "a name with thirty-three bytes,"),
     ] {
-        let number = thread::spawn(name, || *SEEN.lock() = thread::current());
+        let result = thread::spawn(name, || *SEEN.lock() = thread::current());
+        let number = result.map(|handle| handle.number());
         thread::yield_now();
         let seen = SEEN.lock().take().expect("the thread had its turn");
         info!("thread {seen}");
@@ -161,7 +163,7 @@ fn check_ends() {
         check("a thread can start a thread", child.is_ok());
         take_turn();
     });
-    let parent = parent.expect("there is enough memory");
+    let parent = parent.expect("there is enough memory").number();
     // The first turn of the parent, then that of the child.
     thread::yield_now();
     thread::yield_now();

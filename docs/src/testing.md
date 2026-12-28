@@ -88,6 +88,10 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `context_switch` | `kernel/tests/context_switch.rs` | Every register that a function must keep has its value after 10,000 switches to a second stack and back. Each side has its interrupts on or off as before, and the stack is aligned, has guard pages and is freed. A switch inside a handler gives a panic. See [Threads](threads.md#testing). |
 | `threads` | `kernel/tests/threads.rs` | Threads take turns in a fixed order, know their number and name, and end. Starting them too early or twice is an error, and yielding in a handler gives a panic. See [Threads](threads.md#testing). |
 | `thread_ticks` | `kernel/tests/thread_ticks.rs` | Threads keep their values, and interrupts stay on, while timer interrupts arrive between many switches. |
+| `preemption` | `kernel/tests/preemption.rs` | The timer pauses threads that never give up the CPU core, and each of them gets at least 10 turns. See [Threads](threads.md#testing). |
+| `preemption_registers` | `kernel/tests/preemption_registers.rs` | All general-purpose registers of three threads keep their values while the timer switches between them. |
+| `preemption_breakpoint` | `kernel/tests/preemption_breakpoint.rs` | A breakpoint does not switch threads when the turn is over, with a lock held or with interrupts off. The next device interrupt does. |
+| `thread_log` | `kernel/tests/thread_log.rs` | Lines of threads that log without a pause do not mix, and all threads make progress. |
 | `thread_memory` | `kernel/tests/thread_memory.rs` | Starting a thread without enough memory is an error that loses no memory. After 1,000 threads, as many frames are free as after the first 20. |
 | `yield_with_lock` | `kernel/tests/yield_with_lock.rs` | A thread that yields while it holds a lock gives a panic report with its name. |
 | `thread_end_with_lock` | `kernel/tests/thread_end_with_lock.rs` | A thread that ends while it holds a lock gives a panic report with its name. |

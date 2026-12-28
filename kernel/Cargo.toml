@@ -215,6 +215,26 @@ harness = false
 test = false
 
 [[test]]
+name = "preemption"
+harness = false
+test = false
+
+[[test]]
+name = "preemption_registers"
+harness = false
+test = false
+
+[[test]]
+name = "preemption_breakpoint"
+harness = false
+test = false
+
+[[test]]
+name = "thread_log"
+harness = false
+test = false
+
+[[test]]
 name = "thread_memory"
 harness = false
 test = false

@@ -23,6 +23,9 @@
 //! All counts are in one place, [`CoreState`]. Ferux runs on one CPU core for
 //! now. Once it starts other cores, each core needs its own state.
 //!
+//! A device interrupt can let another thread run only at its end, in
+//! `switch_point`. So while interrupts are off, the running thread is not paused.
+//!
 //! `may_wait` says whether the running code may wait for something that other
 //! code or an interrupt has to do.
 
@@ -31,6 +34,8 @@ use core::marker::PhantomData;
 #[cfg(target_os = "none")]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::thread;
 
 /// The RFLAGS bit of the interrupt flag.
 #[cfg(target_os = "none")]
@@ -96,6 +101,8 @@ pub fn enable_interrupts() -> Result<(), EnableError> {
 
 /// Runs `f` with interrupts disabled on this CPU core. Afterwards,
 /// interrupts are on again if they were on before.
+///
+/// No other thread runs in that time.
 pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     let _off = InterruptsOff::new();
     f()
@@ -120,12 +127,13 @@ pub fn may_wait() -> bool {
 
 /// Lets the CPU core sleep until `ready` returns a value, and returns it.
 ///
-/// `ready` runs once at the start and again after every interrupt, with
-/// interrupts off. No interrupt can arrive between the check and the sleep,
-/// so the core never sleeps through the one that it waits for.
+/// `ready` runs once at the start and again each time that this code continues
+/// after an interrupt, with interrupts off. No interrupt can arrive between the
+/// check and the sleep, so the core never sleeps through the one that it waits
+/// for.
 ///
-/// The whole core sleeps, so no other thread runs in that time, only interrupt
-/// handlers.
+/// The whole core sleeps, so this uses up the turn of the thread. Other threads
+/// run only when that turn is over.
 ///
 /// Interrupts are on again when this function returns, unless `ready` left a
 /// lock held, for example in the value. Then they come back on when that lock
@@ -152,9 +160,9 @@ pub fn wait_for<R>(mut ready: impl FnMut() -> Option<R>) -> R {
 fn set_interrupt_flag() {
     // SAFETY: `sti` only sets the interrupt flag, and the kernel runs in ring
     // 0, where it is allowed. An interrupt can run a handler right after it,
-    // so the block has no `nomem` option, and the compiler does not move
-    // memory accesses across it. The callers make sure that the IDT is
-    // loaded, so every interrupt reaches a handler.
+    // and then other threads, so the block has no `nomem` option, and the
+    // compiler does not move memory accesses across it. The callers make sure
+    // that the IDT is loaded, so every interrupt reaches a handler.
     unsafe { asm!("sti", options(nostack)) };
 }
 
@@ -163,8 +171,11 @@ fn set_interrupt_flag() {
 /// It describes the code that runs on the core now. There is one exception: right
 /// after a context switch, `were_enabled` is still the value of the code that was
 /// paused, until `InterruptsOff::after_switch`. Only that core changes the state.
-/// A handler that interrupts a change puts the counts back before it returns, so
-/// `Relaxed` is enough for all of them.
+///
+/// Every change is made with interrupts off, so no thread is ever paused in the
+/// middle of one. Only an exception can interrupt a change. It never lets another
+/// thread run, and its handler puts the counts back before it returns. So `Relaxed`
+/// is enough for all of them.
 struct CoreState {
     /// The number of [`InterruptsOff`] guards of the running code.
     #[cfg(target_os = "none")]
@@ -244,12 +255,14 @@ impl Drop for HandlerGuard {
     }
 }
 
-/// The one place where an interrupt will be able to pause the running code and
-/// continue other code. For now, it only checks that this would be allowed.
+/// The one place where an interrupt can pause the running thread and continue
+/// another one, see [`thread::preempt`]. Returns when it is the turn of this thread
+/// again.
 ///
 /// `dispatch` calls it at the end of a device interrupt, with interrupts off.
 /// They were on before the interrupt, so the code that it stopped holds no lock.
-/// An exception can stop code that holds one, so it must never get here.
+/// An exception can stop code that holds one, so it must never get here. Its
+/// handler can also be on an IST stack, which the next exception would overwrite.
 ///
 /// # Panics
 ///
@@ -260,6 +273,7 @@ pub(super) fn switch_point() {
         CORE.handlers.load(Ordering::Relaxed) == 0,
         "an interrupt ended inside a handler"
     );
+    thread::preempt();
 }
 
 /// The count of guards and the saved interrupt state, without the effect on

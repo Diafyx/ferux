@@ -6,6 +6,11 @@
 //! calling convention: RBX, RBP, R12 to R15 and the stack pointer. The compiler
 //! expects every other general-purpose register to change in a call.
 //!
+//! This is also true for a thread that the timer pauses. There, the handler of the
+//! interrupt calls the switch. The registers of the interrupted code are all in the
+//! `Frame` that the entry routine of `cpu::idt` has saved on the stack of the
+//! thread.
+//!
 //! [`switch_stacks`] pushes the six registers on the stack of the running code
 //! and stores the stack pointer in its [`Context`]. Then it loads the stack
 //! pointer of the other code, and takes the registers of that code from its
@@ -168,7 +173,8 @@ pub(super) fn around_switch(off: &InterruptsOff, change: impl FnOnce()) {
 /// - While the running code is paused, other code must not break its references:
 ///   it must not use a value that the paused code has a `&mut` to, and not change
 ///   or free one that it has a `&` to. Values that threads may share are fine. For
-///   example, a caller must not hold a reference into the scheduler.
+///   example, a caller must not hold a reference into the scheduler. If a handler
+///   calls this, the code that it interrupted is paused too, at any instruction.
 /// - If `to` runs for the first time, the IDT must be loaded, because that code
 ///   starts with interrupts on.
 #[cfg(target_os = "none")]

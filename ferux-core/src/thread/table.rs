@@ -7,6 +7,9 @@
 //! frees memory, and an interrupt handler may do it. Only [`Table::reserve`]
 //! allocates.
 //!
+//! The table also counts the ticks of the timer that the running thread has left
+//! in its turn. It does not know what sends the ticks, or how long one is.
+//!
 //! The table does not start, switch or free anything. It holds one value for each
 //! thread and hands it out. In the kernel, that is a pointer to the memory of the
 //! thread, and in the unit tests a number.
@@ -18,6 +21,14 @@
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+
+/// How many ticks of the timer a turn has. After the last one, the next ready
+/// thread is due.
+///
+/// A turn can start right before a tick. So it takes between one and two times the
+/// time from one tick to the next. With 1 instead of 2, a thread could get almost no
+/// time.
+const TURN_TICKS: u32 = 2;
 
 /// What a thread does now. It also says which list its slot is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +100,9 @@ pub(super) struct Table<T> {
     free: List,
     /// The slot of the thread that runs. `None` before the first thread.
     running: Option<usize>,
+    /// How many ticks the running thread has left. One number is enough for all
+    /// threads, because every turn starts with [`TURN_TICKS`].
+    ticks_left: u32,
     /// The number for the next thread.
     next_number: u64,
 }
@@ -102,6 +116,7 @@ impl<T: Copy> Table<T> {
             finished: List::new(),
             free: List::new(),
             running: None,
+            ticks_left: 0,
             next_number: 0,
         }
     }
@@ -144,6 +159,25 @@ impl<T: Copy> Table<T> {
         // Taken out first, so the running thread is never its own successor.
         let next = self.ready.pop(&mut self.slots)?;
         Some(self.replace_running(State::Ready, next))
+    }
+
+    /// Counts a tick of the timer in the turn of the running thread. This never
+    /// ends the turn, see [`preempt`](Self::preempt).
+    pub(super) fn tick(&mut self) {
+        // It stays 0 while no other thread is ready.
+        self.ticks_left = self.ticks_left.saturating_sub(1);
+    }
+
+    /// Does the same as [`next_turn`](Self::next_turn), but only if the running
+    /// thread has no ticks left.
+    ///
+    /// If no other thread is ready then, the running thread goes on without a new
+    /// turn. So the first call after another thread is ready ends its turn.
+    pub(super) fn preempt(&mut self) -> Option<(T, T)> {
+        if self.ticks_left > 0 {
+            return None;
+        }
+        self.next_turn()
     }
 
     /// Ends the running thread and starts the turn of the next one. Returns the
@@ -208,6 +242,7 @@ impl<T: Copy> Table<T> {
             State::Running => {
                 let old = self.running.replace(number);
                 assert!(old.is_none(), "two threads run at the same time");
+                self.ticks_left = TURN_TICKS;
                 return;
             }
         };
@@ -259,6 +294,7 @@ mod tests {
     #[derive(Default)]
     struct Model {
         running: u64,
+        ticks_left: u32,
         ready: VecDeque<u64>,
         finished: VecDeque<u64>,
     }
@@ -278,6 +314,7 @@ mod tests {
             let running = &table.slots[table.running.unwrap()];
             assert_eq!(running.state, State::Running);
             assert_eq!((running.next, running.thread), (None, Some(self.running)));
+            assert_eq!(table.ticks_left, self.ticks_left);
             let in_lists = ready.len() + finished.len() + free.len();
             assert_eq!(in_lists + 1, table.slots.len());
         }
@@ -340,6 +377,70 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_ends_after_two_ticks() {
+        let mut table = table_with(2);
+        for turn in [(0, 1), (1, 2), (2, 0), (0, 1)] {
+            assert_eq!(table.preempt(), None);
+            table.tick();
+            assert_eq!(table.preempt(), None);
+            table.tick();
+            assert_eq!(table.preempt(), Some(turn));
+        }
+    }
+
+    #[test]
+    fn a_thread_alone_goes_on_after_its_turn() {
+        let mut table = table_with(0);
+        // More ticks than a turn has.
+        for _ in 0..5 {
+            table.tick();
+            assert_eq!(table.preempt(), None);
+        }
+        // Its turn is over already, so this needs no more ticks.
+        spawn(&mut table);
+        assert_eq!(table.preempt(), Some((0, 1)));
+        assert_eq!(table.preempt(), None);
+    }
+
+    #[test]
+    fn a_thread_always_continues_with_a_full_turn() {
+        let mut table = table_with(2);
+        // The main thread yields after one tick, and then thread 1 ends after one.
+        table.tick();
+        assert_eq!(table.next_turn(), Some((0, 1)));
+        table.tick();
+        assert_eq!(table.preempt(), None);
+        assert_eq!(table.finish(), (1, 2));
+        table.tick();
+        assert_eq!(table.preempt(), None);
+        table.tick();
+        assert_eq!(table.preempt(), Some((2, 0)));
+    }
+
+    #[test]
+    fn threads_that_are_always_ready_get_equally_many_turns() {
+        for others in 1..10 {
+            let mut table = table_with(others);
+            let mut turns = vec![0u32; others as usize + 1];
+            // The main thread runs already.
+            turns[0] = 1;
+            for interrupt in 0..500 {
+                // Some interrupts are from another device than the timer.
+                if interrupt % 3 != 0 {
+                    table.tick();
+                }
+                if let Some((_, next)) = table.preempt() {
+                    turns[next as usize] += 1;
+                }
+                let least = *turns.iter().min().unwrap();
+                let most = *turns.iter().max().unwrap();
+                assert!(most - least <= 1, "{turns:?}");
+            }
+            assert!(turns.iter().all(|&count| count > 10), "{turns:?}");
+        }
+    }
+
+    #[test]
     fn a_finished_thread_never_runs_again() {
         let mut table = table_with(2);
         assert_eq!(table.next_turn(), Some((0, 1)));
@@ -383,7 +484,10 @@ mod tests {
         const ROUNDS: usize = if cfg!(miri) { 500 } else { 20_000 };
         const MOST: usize = 24;
         let mut table = table_with(0);
-        let mut model = Model::default();
+        let mut model = Model {
+            ticks_left: TURN_TICKS,
+            ..Model::default()
+        };
         let mut seed = 1u64;
         // A linear congruential generator, with the constants of MMIX.
         let mut random = |limit: usize| {
@@ -394,7 +498,7 @@ mod tests {
         };
         let mut started = 0;
         for _ in 0..ROUNDS {
-            match random(4) {
+            match random(6) {
                 0 if model.ready.len() + model.finished.len() < MOST => {
                     started += 1;
                     assert_eq!(spawn(&mut table), started);
@@ -405,14 +509,27 @@ mod tests {
                     assert_eq!(table.finish(), (model.running, next));
                     model.finished.push_back(model.running);
                     model.running = next;
+                    model.ticks_left = TURN_TICKS;
                 }
                 2 => assert_eq!(table.take_finished(), model.finished.pop_front()),
-                _ => {
+                3 => {
+                    table.tick();
+                    model.ticks_left = model.ticks_left.saturating_sub(1);
+                }
+                4 if model.ticks_left > 0 => assert_eq!(table.preempt(), None),
+                choice => {
                     let expected = model.ready.pop_front().map(|next| {
                         model.ready.push_back(model.running);
+                        model.ticks_left = TURN_TICKS;
                         (std::mem::replace(&mut model.running, next), next)
                     });
-                    assert_eq!(table.next_turn(), expected);
+                    // Both ways to end a turn choose the same thread.
+                    let turn = if choice == 4 {
+                        table.preempt()
+                    } else {
+                        table.next_turn()
+                    };
+                    assert_eq!(turn, expected);
                 }
             }
             model.check(&table);

@@ -2,11 +2,11 @@
 
 A *thread* is a piece of code that has its own stack, so it can be paused and continued later. Several threads take turns on the CPU core. So the kernel can do several things side by side, although only one of them runs at any moment. The *scheduler* decides which one is next. The code is in `ferux-core/src/thread/`.
 
-For now, a thread gives up the CPU core only by itself. The timer does not pause it. A thread that never gives up the CPU core keeps all others from running, also while the core sleeps in `cpu::wait_for`.
+A thread can give up the CPU core by itself. If it does not, the [timer](#when-a-turn-is-over) pauses it after its turn. So no thread can keep the others from running for good, unless it turns interrupts off or the timer gives no interrupts.
 
 ## Using threads
 
-`thread::init` starts threads. The kernel calls it once at boot, after it has switched to its own page tables. The code that runs becomes the thread `main`, with the number 0. It keeps the [kernel stack](cpu.md#the-kernel-stack) and never ends. A second call is an error, and so is a call before the switch of the page tables, on another stack than the kernel stack, or without enough memory. Without this call, nothing changes: a kernel that does not need threads works as before.
+`thread::init` starts threads. The kernel calls it once at boot, after it has switched to its own page tables. The code that runs becomes the thread `main`, with the number 0. It keeps the [kernel stack](cpu.md#the-kernel-stack) and never ends. A second call is an error, and so is a call before the switch of the page tables, on another stack than the kernel stack, or without enough memory. From then on, the timer can pause the thread between any two instructions, unless interrupts are off. Without this call, nothing changes: a kernel that does not need threads works as before.
 
 | Function | What it does |
 |---|---|
@@ -22,7 +22,7 @@ thread::spawn("answer", move || info!("the answer is {number}"))?;
 thread::yield_now();
 ```
 
-A new thread starts with interrupts on. Its name is copied, up to 32 bytes. A longer name is cut after the last whole character that fits. Its number is never used again, also not after the thread has ended.
+A new thread starts with interrupts on. If the timer pauses the thread that calls `spawn`, the new one can run, and even end, before `spawn` returns. Its name is copied, up to 32 bytes. A longer name is cut after the last whole character that fits. Its number is never used again, also not after the thread has ended.
 
 `spawn` returns an error if threads are not started or if there is not enough memory. Then the closure is dropped, everything that was allocated for the thread is given back, and the kernel goes on.
 
@@ -44,7 +44,7 @@ A thread is in one of these states:
 | State | Meaning | What comes next |
 |---|---|---|
 | Ready | It waits for its turn. | The scheduler picks it: running |
-| Running | The CPU core runs it. There is exactly one such thread. | It yields: ready. Its closure returns: finished |
+| Running | The CPU core runs it. There is exactly one such thread. | It yields, or its turn is over: ready. Its closure returns: finished |
 | Finished | It has ended, but its memory is not free yet. | The next `spawn` frees it. |
 
 All ready threads are in one line. A thread that becomes ready goes to the end, and the scheduler always takes the first one. This is called *round robin*. With `n` threads that are ready or running, a thread waits for at most `n - 1` turns of others, so none is forgotten. There are no priorities.
@@ -54,6 +54,42 @@ The threads are in one table, and each has a slot there. The line of ready threa
 The table is in `table.rs`, which forbids `unsafe` code. A mistake there can give a wrong order or a panic, but no access to wrong memory. `scheduler.rs` connects the table with the memory of the threads and has the `unsafe` code.
 
 One lock protects the table. It is released before each switch, but interrupts stay off until the switch is done. So nothing can happen in between on one CPU core. With several cores, this will not be enough: another core could continue a thread before the first one has left its stack.
+
+## When a turn is over
+
+The timer pauses a thread that does not give up the CPU core. This is called *preemption*. It works like this:
+
+1. Each thread starts with a full turn of 2 ticks when it continues. It does not matter how much of its last turn it used.
+2. The handler of each [timer interrupt](interrupts.md#the-path-of-a-timer-interrupt) takes one tick off. The scheduler only learns that a tick has passed, not where it came from.
+3. At the end of a device interrupt, the kernel checks whether the running thread has ticks left. If it has none and another thread is ready, the kernel switches. This can be the interrupt of any device, not only of the timer.
+4. The interrupted thread goes to the end of the line, as if it had yielded.
+5. When it is its turn again, the interrupt returns, and the thread continues at the next instruction.
+
+At step 3, all general-purpose registers of the interrupted code are already in the [frame](cpu.md#entry-stubs) that the interrupt has put on the stack of that thread. They stay there until step 5. So the [context switch](#the-context-switch) is the same as for a thread that yields, and the code does not notice that it was paused. A thread has at most one such frame from a device interrupt, because interrupts stay off from the interrupt to step 5.
+
+A turn can start right before a tick, so 2 ticks are between about 10 and 20 ms. If no other thread is ready at the end of the turn, the thread runs on. Once another one is ready, the next device interrupt switches.
+
+### What is never paused
+
+- **Code with interrupts off**, so code that holds a lock and code in `cpu::without_interrupts`. The interrupt waits until interrupts are on again. A thread can therefore run longer than its turn, for example while it writes a long log line. Ticks can also [get lost](interrupts.md#lost-ticks) then, which makes the turn even longer.
+- **Exception handlers.** The code that they interrupt continues first. A breakpoint can stop code that holds a lock, so an exception never switches threads, also when the turn is over.
+- **Interrupt handlers.** The switch comes after the handler has ended.
+
+On a machine whose timer [gives no interrupts](interrupts.md#a-timer-that-gives-no-interrupts), threads only take turns when they give up the CPU core by themselves.
+
+### Data that threads share
+
+Another thread can run between any two instructions where interrupts are on. So a value that several threads change must be behind a lock or atomic. The compiler checks this with `Send` and `Sync`. It does not check steps that belong together: if a thread reads an atomic value and then writes a new one, another thread can change the value in between.
+
+### Threads and the log
+
+After each log line, the thread lets the next one run, if it [may wait](#when-a-thread-may-yield). In QEMU without hardware acceleration, very few ticks arrive while code writes log lines without a pause, so the timer alone would not be enough there. A thread that logs next to a thread that only calculates writes one line for each turn of that thread.
+
+A line goes to the serial port first and then to the screen. Each output has a lock of its own, so lines never mix. But the timer can pause a thread between the two outputs. So two lines of different threads can have a different order on the serial port and on the screen.
+
+### Threads that sleep
+
+`cpu::wait_for` and `cpu::idle_forever` let the whole CPU core sleep, not only the thread. The other threads run once the turn of the sleeping thread is over, but it uses up each of its turns asleep.
 
 ## The end of a thread
 
@@ -130,7 +166,7 @@ The `ret` of the first switch leads to the start routine. It is written in assem
 Interrupts are off during a switch. The code that switches holds one interrupt guard, as described in [Locks and interrupts](architecture.md#locks-and-interrupts). The switch panics if there is a second guard, because then the code holds a lock, and nobody could release it while the code is paused. It also panics inside an interrupt or exception handler. A handler would stay counted as running while other code runs. Some handlers also run on an [IST stack](cpu.md#the-task-state-segment-and-the-ist-stacks), which the next exception would overwrite.
 
 - **The number of guards** is 1 before the switch and stays 1. The paused code has its guard on its own stack, and so has the code that continues.
-- **Whether interrupts were on before the guard** belongs to the code. The switch keeps it in a local variable, on the stack of the paused code, and puts it back when that code continues. Without this, code that had interrupts on could continue after code that had them off, and they would then stay off for good.
+- **Whether interrupts were on before the guard** belongs to the code. The switch keeps it in a local variable, on the stack of the paused code, and puts it back when that code continues. If the timer paused the code, interrupts were already off before the guard, and they come on again when the interrupt returns. Without this, code that had interrupts on could continue after code that had them off, and they would then stay off for good.
 - **New code** has no guard on its stack and no such variable. So it takes over the guard that the paused code has left in the count, with "interrupts were on" as its state, and gives it up. It starts with interrupts on.
 
 ### Rules
@@ -152,12 +188,16 @@ With several CPU cores, a second core must not continue code before the first co
 | `threads` | Starting threads twice, starting them before the switch of the page tables, and `spawn` before that are errors. Four threads take turns, and the order is the same in every round. Each thread sees its own number and name, and a name that is too long is cut between two characters. Closures are dropped once. A thread can start another one, and can end with interrupts off. `yield_now` returns if there is only the main thread. At the end, a breakpoint function yields, which must panic. The timer is off, so the order is the same in every run. |
 | `thread_ticks` | Three threads yield all the time while 20 timer ticks arrive. Each thread keeps its values, and interrupts are on after every switch. |
 | `thread_memory` | Threads start while almost no memory is free, with one more free frame for each try. Every failed start drops the closure and gives all memory back. Then 1,000 threads start and end in groups of 20. Each one keeps the values on its stack, and after the last group as many frames are free as after the first one. The next `spawn` frees the stacks of the threads that have ended. |
+| `preemption` | Three threads and the main thread loop without giving up the CPU core. Each gets at least 10 turns. Ticks arrive in a thread that the timer started, so the PIC got its end-of-interrupt before the switch. After each step of the loop, interrupts are on and no handler counts as running. |
+| `preemption_registers` | Three threads fill all general-purpose registers except RSP with known values and wait in a loop. Every register still has its value after the main thread had 20 turns. |
+| `preemption_breakpoint` | The turn of the main thread is over, another thread is ready, and interrupts are off. A breakpoint must not switch, once with a lock held and once without. The first device interrupt afterwards must switch. |
+| `thread_log` | Three threads write log lines without a pause. Without the timer, each line lets the next thread run, so the order is fixed. With the timer, no line starts in the middle of another one, and all threads make progress. |
 | `yield_with_lock`, `thread_end_with_lock` | A thread that yields with a lock held, or ends with one, causes a panic report with its name. |
 | `thread_stack_overflow` | A function that calls itself without end in a thread gives a double fault report. It says that the stack of a thread overflowed, and has the name of that thread. |
 | `context_switch` | 10,000 switches to a second stack and back. Before each one, the six registers get new values, and after it every one must have its value, on both stacks. RSP + 8 is a multiple of 16 at the first instruction of the function given to the new stack. Then code on both stacks takes turns, with interrupts on in one and off in the other, and each has its own state after every switch. On the new stack, a lock can be taken and released, timer ticks arrive, and a breakpoint returns. The stack has a guard page on each side, its memory is free again at the end, and a stack without memory is an error. At the end, a breakpoint function tries to switch, which must panic. |
 
-`context_switch` has no scheduler. It uses `ferux_core::thread::switch_test`, which the Cargo feature `thread-tests` turns on.
+`context_switch` has no scheduler. Like `preemption_registers`, it uses `ferux_core::thread::switch_test`, which the Cargo feature `thread-tests` turns on.
 
-Unit tests check the table of threads: the order, that a thread waits for one turn of each thread ahead of it, and that slots are used again but numbers are not. One test makes about 20,000 steps in an order that looks random but is the same in every run, and compares the table with plain lists after each one. Other unit tests check that a closure is run or dropped exactly once, how names are cut, the first contents of a stack, that paused code continues only once, and the saved interrupt state. All of them also run [under Miri](testing.md#unit-tests-under-miri), one with fewer steps. Another unit test runs the switch itself on the host and compares the registers. Miri cannot run it, because it is assembly.
+Unit tests check the table of threads: the order, that a thread waits for one turn of each thread ahead of it, and that slots are used again but numbers are not. They also check that a turn ends after two ticks, that a thread alone runs on, that each thread starts with a full turn, and that threads which are always ready get equally many turns, with a difference of at most one. One test makes about 20,000 steps in an order that looks random but is the same in every run, and compares the table with plain lists after each one. Other unit tests check that a closure is run or dropped exactly once, how names are cut, the first contents of a stack, that paused code continues only once, and the saved interrupt state. All of them also run [under Miri](testing.md#unit-tests-under-miri), one with fewer steps. Two more unit tests run on the host: one does the switch itself and compares the registers, and one tries the loop of `preemption_registers`. Miri cannot run them, because they need assembly.
 
 The examples in the code documentation of `spawn` check that a closure with an `Rc`, with the guard of a lock or with a borrowed variable does not compile.

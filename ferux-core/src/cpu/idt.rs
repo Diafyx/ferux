@@ -20,6 +20,9 @@
 //! prints it and halts the CPU core. If CR2 is in the guard page below a
 //! stack, the report says which stack overflowed.
 //!
+//! At the end of an interrupt from a PIC, and nowhere else, `dispatch` gets to
+//! `switch_point`, where other code can be continued later.
+//!
 //! The stubs and the routine follow these rules:
 //!
 //! - Every entry is an interrupt gate, so the CPU disables interrupts before
@@ -36,9 +39,10 @@ use core::fmt;
 use core::mem::{offset_of, size_of};
 #[cfg(target_os = "none")]
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
+use super::interrupts::{HandlerGuard, run_device_handler, switch_point};
 use crate::{apic, keyboard, pic, stack, timer};
 
 /// The number of vectors, and so of IDT entries.
@@ -419,47 +423,6 @@ unsafe extern "C" fn entry_routine() {
     )
 }
 
-/// The number of handlers that are running on this CPU core. It is more than
-/// 1 when an exception happens inside a handler. Once Ferux starts other
-/// cores, each core needs its own count.
-static HANDLERS: AtomicUsize = AtomicUsize::new(0);
-
-/// Whether an interrupt or exception handler is running.
-#[cfg(target_os = "none")]
-pub(crate) fn in_handler() -> bool {
-    HANDLERS.load(Ordering::Relaxed) != 0
-}
-
-/// Counts a handler for as long as it exists. At the end, it checks that the
-/// handler released every lock that it took. Otherwise the next code that needs
-/// such a lock would wait forever.
-struct HandlerGuard {
-    /// How many locks were held when the handler started. This is not 0 if an
-    /// exception stopped code that holds a lock.
-    held: usize,
-}
-
-impl HandlerGuard {
-    fn new() -> Self {
-        // Only this CPU core uses the count. A handler that interrupts this
-        // one puts the count back before it returns, so `Relaxed` is enough.
-        HANDLERS.fetch_add(1, Ordering::Relaxed);
-        Self {
-            held: super::interrupts::held(),
-        }
-    }
-}
-
-impl Drop for HandlerGuard {
-    fn drop(&mut self) {
-        assert!(
-            super::interrupts::held() == self.held,
-            "a handler returned without releasing a lock"
-        );
-        HANDLERS.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 /// Handles an exception or interrupt. Only `entry_routine` calls it.
 ///
 /// # Safety
@@ -475,7 +438,7 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     // when a stack overflow leaves no room for the page fault's frame.
     let cr2 = matches!(frame.vector, PAGE_FAULT | DOUBLE_FAULT).then(read_cr2);
     // A fatal exception never returns from here, so its handler stays counted.
-    let _handler = HandlerGuard::new();
+    let handler = HandlerGuard::new();
     if frame.vector == BREAKPOINT {
         // SAFETY: `init` wrote the breakpoint function before it loaded the
         // IDT, and nothing writes it again (see `StateCell`). This copies the
@@ -491,6 +454,11 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
         return;
     }
     if pic::line(frame.vector).is_some_and(handle_pic_line) {
+        // The PIC has any end-of-interrupt that it needs, and after the next line
+        // this handler does not count any more. Both must be true before other code
+        // can continue, because the interrupted code may be paused for a long time.
+        drop(handler);
+        switch_point();
         return;
     }
     let stack_overflow = cr2.and_then(stack::overflowed_stack);
@@ -502,17 +470,6 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
             stack_overflow
         }
     );
-}
-
-/// The number of device interrupt handlers that are running on this CPU core.
-/// Unlike in [`HANDLERS`], exceptions do not count. Once Ferux starts other
-/// cores, each core needs its own count.
-static DEVICE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
-
-/// Whether the handler of a device interrupt is running.
-#[cfg(target_os = "none")]
-pub(crate) fn in_interrupt() -> bool {
-    DEVICE_HANDLERS.load(Ordering::Relaxed) != 0
 }
 
 /// Handles an interrupt on PIC line `line`. Returns `false` for a real
@@ -527,10 +484,7 @@ fn handle_pic_line(line: u8) -> bool {
         pic::KEYBOARD_LINE => keyboard::on_interrupt,
         _ => return false,
     };
-    // Only this CPU core uses the count, so `Relaxed` is enough.
-    DEVICE_HANDLERS.fetch_add(1, Ordering::Relaxed);
-    handler();
-    DEVICE_HANDLERS.fetch_sub(1, Ordering::Relaxed);
+    run_device_handler(handler);
     pic::end_of_interrupt(line);
     true
 }

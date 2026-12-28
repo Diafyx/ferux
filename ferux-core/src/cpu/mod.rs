@@ -14,12 +14,12 @@ pub mod target;
 #[cfg(feature = "exception-tests")]
 pub mod trigger;
 
-#[cfg(target_os = "none")]
-pub(crate) use idt::in_interrupt;
 pub(crate) use interrupts::InterruptsOff;
+#[cfg(target_os = "none")]
+pub(crate) use interrupts::in_interrupt;
 pub use interrupts::{EnableError, disable_interrupts, without_interrupts};
 #[cfg(target_os = "none")]
-pub use interrupts::{enable_interrupts, interrupts_enabled, wait_for};
+pub use interrupts::{enable_interrupts, interrupts_enabled, may_wait, wait_for};
 
 /// The model-specific register (MSR) with the local APIC base address.
 const IA32_APIC_BASE: u32 = 0x1b;

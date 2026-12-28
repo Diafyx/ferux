@@ -85,7 +85,7 @@ impl<T> SpinLock<T> {
 /// lock, then turns interrupts back on if no other lock is held and they
 /// were on before.
 ///
-/// It must be dropped on the CPU core that took the lock, so it is neither
+/// It must be dropped by the thread that took the lock, so it is neither
 /// `Send` nor `Sync`. A function that takes any value can have it:
 ///
 /// ```

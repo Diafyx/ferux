@@ -3,8 +3,9 @@
 //! Turns interrupts on, then checks the interrupt flag around locks taken
 //! and released in different orders, around `without_interrupts`, and when
 //! interrupts were off before. Also checks when `enable_interrupts` is
-//! refused, for example inside a handler, and that interrupts stay off while
-//! a lock is held that `wait_for` returned. Limine masks the interrupts of the
+//! refused, for example inside a handler, when code may wait, that code with a
+//! lock continues after a breakpoint, and that interrupts stay off while a lock
+//! is held that `wait_for` returned. Limine masks the interrupts of the
 //! legacy PICs, the I/O APIC and the local APIC, and this test starts neither
 //! the timer nor the keyboard, so no interrupt arrives while they are on. One
 //! that did would end the test with a panic report.
@@ -33,10 +34,14 @@ static SECOND: SpinLock<u32> = SpinLock::new(0);
 /// What `enable_interrupts` returned in the breakpoint handler.
 static IN_HANDLER: SpinLock<Option<Result<(), EnableError>>> = SpinLock::new(None);
 
+/// What `may_wait` returned in the breakpoint handler.
+static MAY_WAIT_IN_HANDLER: AtomicBool = AtomicBool::new(true);
+
 /// Set when every other check has passed.
 static LAST_CHECK: AtomicBool = AtomicBool::new(false);
 
 fn on_breakpoint(_frame: &Frame) {
+    MAY_WAIT_IN_HANDLER.store(cpu::may_wait(), Ordering::Relaxed);
     let result = cpu::enable_interrupts();
     *IN_HANDLER.lock() = Some(result);
 }
@@ -54,6 +59,7 @@ fn main() -> ! {
     };
 
     check("interrupts are off at entry", !cpu::interrupts_enabled());
+    check("code may not wait with interrupts off", !cpu::may_wait());
     check(
         "enable is refused before the IDT",
         cpu::enable_interrupts() == Err(EnableError::IdtNotLoaded) && !cpu::interrupts_enabled(),
@@ -65,15 +71,18 @@ fn main() -> ! {
         "enable works after the IDT",
         cpu::enable_interrupts() == Ok(()) && cpu::interrupts_enabled(),
     );
+    check("code may wait with interrupts on", cpu::may_wait());
 
     let first = FIRST.lock();
     check("off while a lock is held", !cpu::interrupts_enabled());
+    check("code may not wait while a lock is held", !cpu::may_wait());
     check(
         "enable is refused while a lock is held",
         cpu::enable_interrupts() == Err(EnableError::HeldOff) && !cpu::interrupts_enabled(),
     );
     drop(first);
     check("on again after the lock", cpu::interrupts_enabled());
+    check("code may wait after the lock", cpu::may_wait());
 
     // Released in the order taken, not the reverse.
     let first = FIRST.lock();
@@ -92,6 +101,8 @@ fn main() -> ! {
         cpu::interrupts_enabled()
     });
     check("off inside without_interrupts, also after a lock", !inside);
+    let may_wait = cpu::without_interrupts(cpu::may_wait);
+    check("code may not wait inside without_interrupts", !may_wait);
     check(
         "on again after without_interrupts",
         cpu::interrupts_enabled(),
@@ -104,9 +115,22 @@ fn main() -> ! {
         in_handler == Some(Err(EnableError::InHandler)),
     );
     check(
-        "on and allowed again after the handler",
-        cpu::interrupts_enabled() && cpu::enable_interrupts() == Ok(()),
+        "code may not wait inside a handler",
+        !MAY_WAIT_IN_HANDLER.load(Ordering::Relaxed),
     );
+    check(
+        "on and allowed again after the handler",
+        cpu::may_wait() && cpu::enable_interrupts() == Ok(()),
+    );
+
+    let first = FIRST.lock();
+    let restored = trigger::breakpoint();
+    check(
+        "code with a lock continues after a breakpoint",
+        restored && !cpu::interrupts_enabled(),
+    );
+    drop(first);
+    check("on again after that lock", cpu::interrupts_enabled());
 
     let guard = cpu::wait_for(|| Some(FIRST.lock()));
     check(

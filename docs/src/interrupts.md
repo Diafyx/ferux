@@ -9,7 +9,9 @@ This chapter describes how hardware interrupts reach Ferux, and the timer tick, 
 3. The local APIC hands the interrupt to the core, which asks the PIC for its vector: 32.
 4. The core runs the entry stub for vector 32 from the IDT, and `dispatch` passes the interrupt to the timer.
 5. The timer counts the tick and runs the tick function, if there is one.
-6. `dispatch` sends the PIC an *end-of-interrupt*, so it can report the next interrupt, and the interrupted code continues.
+6. `dispatch` sends the PIC an *end-of-interrupt*, so it can report the next interrupt.
+7. The handler does not count as running any more. This is the one place where another thread can be continued later, see [What belongs to the CPU core and what to a thread](architecture.md#what-belongs-to-the-cpu-core-and-what-to-a-thread).
+8. The interrupted code continues.
 
 ## The PICs
 

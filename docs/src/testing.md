@@ -93,6 +93,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `preemption_breakpoint` | `kernel/tests/preemption_breakpoint.rs` | A breakpoint does not switch threads when the turn is over, with a lock held or with interrupts off. The next device interrupt does. |
 | `thread_log` | `kernel/tests/thread_log.rs` | Lines of threads that log without a pause do not mix, and all threads make progress. |
 | `thread_memory` | `kernel/tests/thread_memory.rs` | Starting a thread without enough memory is an error that loses no memory. After 1,000 threads, as many frames are free as after the first 20. |
+| `wait_queue` | `kernel/tests/wait_queue.rs` | Threads wait for events and are woken by other threads and by the timer interrupt, and no event is missed. The idle thread runs only while all others wait. See [Threads](threads.md#testing). |
+| `wait_with_lock` | `kernel/tests/wait_with_lock.rs` | A thread that waits while it holds a lock gives a panic report with its name. |
 | `yield_with_lock` | `kernel/tests/yield_with_lock.rs` | A thread that yields while it holds a lock gives a panic report with its name. |
 | `thread_end_with_lock` | `kernel/tests/thread_end_with_lock.rs` | A thread that ends while it holds a lock gives a panic report with its name. |
 | `thread_stack_overflow` | `kernel/tests/thread_stack_overflow.rs` | An overflow of the stack of a thread gives a double fault report that says so, with the name of the thread. |

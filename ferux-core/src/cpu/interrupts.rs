@@ -133,7 +133,8 @@ pub fn may_wait() -> bool {
 /// for.
 ///
 /// The whole core sleeps, so this uses up the turn of the thread. Other threads
-/// run only when that turn is over.
+/// run only when that turn is over. Once threads are started, use a
+/// [`WaitQueue`](crate::thread::WaitQueue) instead.
 ///
 /// Interrupts are on again when this function returns, unless `ready` left a
 /// lock held, for example in the value. Then they come back on when that lock
@@ -369,7 +370,7 @@ impl InterruptsOff {
     /// Panics if this is not the last guard, or if interrupts were off before
     /// it.
     #[cfg(target_os = "none")]
-    fn sleep(self) {
+    pub(crate) fn sleep(self) {
         let (nesting, enable) = load().pop();
         assert!(enable, "waiting while a lock is held");
         store(nesting);

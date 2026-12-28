@@ -15,7 +15,7 @@ use core::panic::PanicInfo;
 use ferux_core::cpu::{self, gdt, idt};
 use ferux_core::keyboard::{self, Error, Input};
 use ferux_core::qemu::{self, Outcome};
-use ferux_core::{frames, paging, pic, timer};
+use ferux_core::{frames, paging, pic, thread, timer};
 use kernel::keyboard::{Action, Decoder, Key};
 use kernel::{error, info, log};
 
@@ -71,6 +71,8 @@ fn main() -> ! {
         qemu::exit(Outcome::Failure)
     }
 
+    // Only a thread can wait for a key.
+    thread::init().expect("threads are started only once, here");
     info!("READY");
     let mut decoder = Decoder::new();
     for &(key, character) in EXPECTED {

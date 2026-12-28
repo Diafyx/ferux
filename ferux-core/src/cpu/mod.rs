@@ -259,7 +259,7 @@ pub(crate) fn time_stamp() -> u64 {
 /// off, the core sleeps until a non-maskable interrupt.
 ///
 /// Other threads still get their turns, but the core also sleeps through each
-/// turn of this one.
+/// turn of this one. Once threads are started, use `thread::wait_forever` instead.
 pub fn idle_forever() -> ! {
     loop {
         wait_for_interrupt();

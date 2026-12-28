@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::port;
 use crate::sync::SpinLock;
+use crate::thread::WaitQueue;
 #[cfg(target_os = "none")]
 use crate::{cpu, pic, timer};
 
@@ -110,6 +111,9 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// The bytes from the keyboard that [`read`] has not taken yet.
 static QUEUE: SpinLock<Queue> = SpinLock::new(Queue::new());
 
+/// The threads that wait in [`read`].
+static READERS: WaitQueue = WaitQueue::new();
+
 /// Why [`init`] did not start the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -200,23 +204,27 @@ fn set_up(machine: &impl Machine) -> Result<(), Error> {
     write_config(machine, config | CONFIG_KEYBOARD_INTERRUPT)
 }
 
-/// Waits for the next byte from the keyboard and returns it. The CPU core
-/// sleeps while it waits.
+/// Waits for the next byte from the keyboard and returns it. Other threads run
+/// while it waits.
 ///
 /// # Panics
 ///
-/// Panics if interrupts are off, because then no byte would ever arrive.
+/// Panics if threads are not started, or if the code may not wait, see
+/// [`WaitQueue::wait_until`].
 #[cfg(target_os = "none")]
+#[track_caller]
 pub fn read() -> Input {
-    cpu::wait_for(|| QUEUE.lock().pop())
+    READERS.wait_until(|| QUEUE.lock().pop())
 }
 
-/// Moves a byte from the controller to the queue. Only the interrupt handler
-/// for the keyboard line calls it, and [`init`] once, with interrupts off.
+/// Moves a byte from the controller to the queue, and wakes a thread that waits
+/// for it. Only the interrupt handler for the keyboard line calls it, and [`init`]
+/// once, with interrupts off.
 pub(crate) fn on_interrupt() {
     if status() & OUTPUT_FULL != 0 {
         let byte = read_data();
         QUEUE.lock().push(byte);
+        READERS.wake_one();
     }
 }
 

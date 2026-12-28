@@ -200,6 +200,16 @@ harness = false
 test = false
 
 [[test]]
+name = "context_switch"
+harness = false
+test = false
+
+[[test]]
+name = "thread_stack_overflow"
+harness = false
+test = false
+
+[[test]]
 name = "timer_ticks"
 harness = false
 test = false
@@ -228,7 +238,7 @@ test = false
 ferux-core = { path = "../ferux-core" }
 
 [dev-dependencies]
-ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests", "heap-fill"] }
+ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests", "heap-fill", "thread-tests"] }
 
 [lints]
 workspace = true

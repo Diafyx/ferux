@@ -157,9 +157,11 @@ fn set_interrupt_flag() {
 
 /// The interrupt state of a CPU core.
 ///
-/// It always describes the code that runs on the core now. Only that core
-/// changes it. A handler that interrupts a change puts the counts back before it
-/// returns, so `Relaxed` is enough for all of them.
+/// It describes the code that runs on the core now. There is one exception: right
+/// after a context switch, `were_enabled` is still the value of the code that was
+/// paused, until `InterruptsOff::after_switch`. Only that core changes the state.
+/// A handler that interrupts a change puts the counts back before it returns, so
+/// `Relaxed` is enough for all of them.
 struct CoreState {
     /// The number of [`InterruptsOff`] guards of the running code.
     #[cfg(target_os = "none")]
@@ -296,6 +298,26 @@ impl Nesting {
     }
 }
 
+/// What a context switch does with the count and the saved state.
+#[cfg(any(all(feature = "thread-tests", target_os = "none"), test))]
+impl Nesting {
+    /// Checks that the guard of the switch is the only one, and returns the
+    /// value that belongs to the code that is paused.
+    fn before_switch(self) -> bool {
+        assert!(self.held == 1, "a thread switch while a lock is held");
+        self.were_enabled
+    }
+
+    /// The state when code continues whose own value is `were_enabled`. The
+    /// count stays, because this code has one guard too.
+    fn after_switch(self, were_enabled: bool) -> Self {
+        Self {
+            were_enabled,
+            ..self
+        }
+    }
+}
+
 /// While this guard exists, interrupts are off on this CPU core.
 ///
 /// It must be dropped by the thread that created it, so it is neither `Send`
@@ -341,6 +363,57 @@ impl InterruptsOff {
         // between `sti` and the next instruction, so one that is already
         // pending ends the `hlt`.
         unsafe { asm!("sti", "hlt", options(nostack)) };
+    }
+}
+
+/// What a context switch does with the interrupt state. The switch itself is in
+/// `thread::context`. Host builds have no guards to count, so there these
+/// functions do nothing.
+#[cfg(any(all(feature = "thread-tests", target_os = "none"), test))]
+impl InterruptsOff {
+    /// Call this before a switch. Returns whether interrupts were on before
+    /// this guard. The code that is paused keeps this value on its own stack,
+    /// and gives it to [`after_switch`](Self::after_switch) when it continues.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is another guard, because then the code that is paused
+    /// holds a lock, or if a handler is running. A handler would stay counted
+    /// while other code runs, and it can be on an IST stack.
+    pub(crate) fn before_switch(&self) -> bool {
+        #[cfg(target_os = "none")]
+        {
+            assert!(
+                CORE.handlers.load(Ordering::Relaxed) == 0,
+                "a thread switch inside a handler"
+            );
+            load().before_switch()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    }
+
+    /// Call this first after a switch. Between the switch and this call, the
+    /// saved state is still that of the code that was paused.
+    pub(crate) fn after_switch(&self, were_enabled: bool) {
+        #[cfg(target_os = "none")]
+        store(load().after_switch(were_enabled));
+        #[cfg(not(target_os = "none"))]
+        let _ = were_enabled;
+    }
+
+    /// Takes over the guard of a switch, for code that runs on a new stack for
+    /// the first time. The code that was paused has left its guard in the
+    /// count, but the guard itself is on the other stack. Without this, the
+    /// count would never go back to 0 here.
+    ///
+    /// Does not change the count. Call it only there, and only once.
+    pub(crate) fn adopt() -> Self {
+        Self {
+            _not_send: PhantomData,
+        }
     }
 }
 
@@ -416,6 +489,41 @@ mod tests {
         assert!(!one.may_wait(false));
         assert!(!one.may_wait(true));
         assert!(one.pop().0.may_wait(true));
+    }
+
+    #[test]
+    fn a_thread_gets_its_own_interrupt_state_back() {
+        // The first thread was stopped by an interrupt, so interrupts were off
+        // before its guard. The second one has paused itself with interrupts on.
+        for (first, second) in [(false, true), (true, false)] {
+            let core = NONE.push(first);
+            let saved = core.before_switch();
+            // The second thread continues, and gives up its guard.
+            let (none, enable) = core.after_switch(second).pop();
+            assert_eq!((none.held, enable), (0, second));
+            // Then it is paused, and the first one continues.
+            let core = none.push(second);
+            assert_eq!(core.before_switch(), second);
+            let (none, enable) = core.after_switch(saved).pop();
+            assert_eq!((none.held, enable), (0, first));
+        }
+    }
+
+    #[test]
+    fn a_handler_between_a_switch_and_its_end_changes_nothing() {
+        // An exception handler that takes a lock before `after_switch`.
+        for enabled in [false, true] {
+            let core = NONE.push(enabled);
+            let (after_handler, enable) = core.push(false).pop();
+            assert!(!enable);
+            assert_eq!(after_handler, core);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a thread switch while a lock is held")]
+    fn a_switch_with_a_second_guard_panics() {
+        NONE.push(true).push(false).before_switch();
     }
 
     #[test]

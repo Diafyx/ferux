@@ -9,6 +9,7 @@
 - [Memory](memory.md)
 - [Kernel heap](heap.md)
 - [Interrupts and timer](interrupts.md)
+- [Threads](threads.md)
 - [Keyboard](keyboard.md)
 - [Framebuffer console](console.md)
 - [Panic reports](panics.md)

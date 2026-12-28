@@ -14,6 +14,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [Memory](memory.md) describes the frame allocator, the page tables, kernel memory, and how Ferux maps device registers and unmaps guard pages.
 - [Kernel heap](heap.md) describes the memory allocator behind `Box`, `Vec` and `String` in the kernel, and the rules for code that allocates.
 - [Interrupts and timer](interrupts.md) describes how hardware interrupts reach Ferux through the legacy PICs and the local APIC, and the timer tick.
+- [Threads](threads.md) describes the stacks of threads and the context switch, the base for running several pieces of code in turns.
 - [Keyboard](keyboard.md) describes the PS/2 keyboard driver and how scan codes become key events.
 - [Framebuffer console](console.md) describes how the log is drawn on the screen.
 - [Panic reports](panics.md) describes what happens when the kernel panics.

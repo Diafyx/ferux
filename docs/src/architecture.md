@@ -88,7 +88,7 @@ A lock guard must be dropped by the thread that took the lock, so it is neither 
 
 ### What belongs to the CPU core and what to a thread
 
-`ferux-core/src/cpu/interrupts.rs` keeps four values about interrupts in one structure. Ferux does not have *threads* yet, pieces of code that take turns on the CPU core. The structure is prepared for them, so it matters which value stays with the core and which one goes with the thread:
+`ferux-core/src/cpu/interrupts.rs` keeps four values about interrupts in one structure. Ferux does not start [threads](threads.md) yet, pieces of code that take turns on the CPU core. The structure is prepared for them, so it matters which value stays with the core and which one goes with the thread:
 
 | Value | Belongs to |
 |---|---|

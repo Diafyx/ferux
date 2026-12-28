@@ -1,8 +1,8 @@
 # Threads
 
-A *thread* is a piece of code that has its own stack, so it can be paused and continued later. This chapter describes the two parts that exist so far: the stacks of threads, and the *context switch*, which pauses one piece of code and continues another one. The code is in `ferux-core/src/thread/`.
+A *thread* is a piece of code that has its own stack, so it can be paused and continued later. This chapter describes the parts that exist so far: the stacks of threads, the *context switch*, which pauses one piece of code and continues another one, and the bookkeeping that decides the order of the threads. The code is in `ferux-core/src/thread/`.
 
-There is no scheduler yet, which would decide what runs next, and the kernel does not start any threads. So the stacks and the switch are private to the trusted core, and they are built only for tests.
+There is no scheduler yet, which would connect these parts, and the kernel does not start any threads. So all of them are private to the trusted core, and they are built only for tests.
 
 ## Stacks
 
@@ -65,6 +65,22 @@ The switch is an `unsafe` function. The code that calls it has to make sure that
 
 With several CPU cores, a second core must not continue code before the first core has left its stack. Ferux runs on one core for now.
 
+## The order of the threads
+
+A thread will be in one of these states:
+
+| State | Meaning | What comes next |
+|---|---|---|
+| Ready | It waits for its turn. | The scheduler picks it: running |
+| Running | The CPU core runs it. There is exactly one such thread. | It gives up the CPU core: ready. It ends: finished |
+| Finished | It has ended, but its memory is not free yet. | Its memory is freed. |
+
+All ready threads are in one line. A thread that becomes ready goes to the end, and the first one is always next. This is called *round robin*. With `n` threads that are ready or running, a thread waits for at most `n - 1` turns of others, so none is forgotten. There are no priorities.
+
+The threads are in one table, and each has a slot there. The line of ready threads and that of finished ones need no memory of their own, because each slot has the number of the next one. So a thread can move from one line to another without the heap. A slot is used again after its thread has been freed, but the number of a thread is never used again.
+
+The table is in `table.rs`, which forbids `unsafe` code. A mistake there can give a wrong order or a panic, but no access to wrong memory.
+
 ## Testing
 
 The test kernels use `ferux_core::thread::switch_test`, which the Cargo feature `thread-tests` turns on.
@@ -74,4 +90,4 @@ The test kernels use `ferux_core::thread::switch_test`, which the Cargo feature 
 | `context_switch` | 10,000 switches to a second stack and back. Before each one, the six registers get new values, and after it every one must have its value, on both stacks. RSP + 8 is a multiple of 16 at the first instruction of the function given to the new stack. Then code on both stacks takes turns, with interrupts on in one and off in the other, and each has its own state after every switch. On the new stack, a lock can be taken and released, timer ticks arrive, and a breakpoint returns. The stack has a guard page on each side, its memory is free again at the end, and a stack without memory is an error. At the end, a breakpoint function tries to switch, which must panic. |
 | `thread_stack_overflow` | A function that calls itself without end on a second stack gives a double fault report with an address in the guard page of that stack. |
 
-Unit tests check the first contents of a stack, that paused code continues only once, and the saved interrupt state. They also run [under Miri](testing.md#unit-tests-under-miri). Another unit test runs the switch itself on the host and compares the registers. Miri cannot run it, because it is assembly.
+Unit tests check the table of threads: the order, that a thread waits for one turn of each thread ahead of it, and that slots are used again but numbers are not. One test makes about 20,000 steps in an order that looks random but is the same in every run, and compares the table with plain lists after each one. Other unit tests check that a closure is run or dropped exactly once, how names are cut, the first contents of a stack, that paused code continues only once, and the saved interrupt state. All of them also run [under Miri](testing.md#unit-tests-under-miri), one with fewer steps. Another unit test runs the switch itself on the host and compares the registers. Miri cannot run it, because it is assembly.

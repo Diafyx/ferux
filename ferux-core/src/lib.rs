@@ -12,6 +12,8 @@
 // Host tests use the standard library. Every other build is `no_std`.
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 pub mod apic;
 mod bitmap;
 pub mod boot;

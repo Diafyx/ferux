@@ -1,13 +1,14 @@
-//! The kernel stack, with a guard page below it.
+//! The kernel stack, and the guard page below each stack.
 //!
 //! Limine starts the kernel on a stack of its own, in bootloader-reclaimable
 //! memory, with nothing below it that stops an overflow. So the entry point
 //! switches to the kernel stack before it runs the kernel's main function.
 //!
 //! The kernel stack is in the kernel image, with one [`GuardPage`] right
-//! below it. Once [`protect`] has unmapped the guard page, a stack overflow
-//! touches the guard page and the CPU raises a page fault, instead of
-//! silently overwriting the memory below the stack.
+//! below it. So are the stacks for exceptions in [`gdt`]. Once [`protect`] has
+//! unmapped the guard pages, a stack overflow touches one of them and the CPU
+//! raises a page fault, instead of silently overwriting the memory below the
+//! stack.
 //!
 //! The kernel target uses stack probes: a function whose stack frame is
 //! larger than a page first touches each page of the frame, from the top
@@ -16,6 +17,7 @@
 use core::cell::UnsafeCell;
 use core::ops::Range;
 
+use crate::cpu::gdt;
 #[cfg(target_os = "none")]
 use crate::paging;
 use crate::paging::{GuardPage, PAGE_SIZE};
@@ -23,51 +25,94 @@ use crate::paging::{GuardPage, PAGE_SIZE};
 /// The size of the kernel stack.
 pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 
-/// The guard page and the stack memory, in this order, so the guard page is
-/// right below the stack. The stack grows down, toward the guard page.
+/// A guard page and a stack of `SIZE` bytes, in this order, so the guard page
+/// is right below the stack. The stack grows down, toward the guard page.
 #[repr(C, align(4096))]
-struct KernelStack {
+pub(crate) struct GuardedStack<const SIZE: usize> {
     guard: GuardPage,
-    memory: UnsafeCell<[u8; KERNEL_STACK_SIZE]>,
+    memory: UnsafeCell<[u8; SIZE]>,
 }
 
-// Both parts are whole pages, so the stack starts right at the end of the
-// guard page, and its top is page-aligned.
-const _: () = assert!(size_of::<KernelStack>() == PAGE_SIZE as usize + KERNEL_STACK_SIZE);
-const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(PAGE_SIZE as usize));
+// SAFETY: A shared stack only gives out its addresses and its guard page. Code
+// uses the stack memory only as its stack, and Ferux runs on one CPU core. No
+// two threads run on the same stack: the kernel switches to its own stack only
+// once, and `IST_STACKS` in `cpu::gdt` says why this is true for the exception
+// stacks. So sharing a stack between threads is sound.
+unsafe impl<const SIZE: usize> Sync for GuardedStack<SIZE> {}
 
-// SAFETY: Code uses the stack memory only as its stack, and only one CPU core
-// runs on it. No code reads or writes the guard page. So sharing the stack
-// between threads is sound.
-unsafe impl Sync for KernelStack {}
+impl<const SIZE: usize> GuardedStack<SIZE> {
+    /// A stack, for a `static`.
+    pub(crate) const fn new() -> Self {
+        // The size of the type is a whole number of pages. So `SIZE` is one
+        // too, the stack starts right at the end of the guard page, and its top
+        // is page-aligned.
+        const { assert!(size_of::<Self>() == PAGE_SIZE as usize + SIZE) };
+        Self {
+            guard: GuardPage::new(),
+            memory: UnsafeCell::new([0; SIZE]),
+        }
+    }
 
-static KERNEL_STACK: KernelStack = KernelStack {
-    guard: GuardPage::new(),
-    memory: UnsafeCell::new([0; KERNEL_STACK_SIZE]),
-};
+    /// Returns the address range of the stack, without the guard page. The
+    /// stack starts at the end of the range and grows down.
+    pub(crate) fn addresses(&'static self) -> Range<u64> {
+        let start = self.memory.get() as u64;
+        start..start + SIZE as u64
+    }
+
+    /// Returns the guard page below the stack.
+    pub(crate) fn guard(&'static self) -> &'static GuardPage {
+        &self.guard
+    }
+}
+
+static KERNEL_STACK: GuardedStack<KERNEL_STACK_SIZE> = GuardedStack::new();
 
 /// Returns the address range of the kernel stack. The stack starts at the end
 /// of the range and grows down.
 pub fn kernel_stack() -> Range<u64> {
-    let start = KERNEL_STACK.memory.get() as u64;
-    start..start + KERNEL_STACK_SIZE as u64
+    KERNEL_STACK.addresses()
 }
 
 /// Returns the address range of the guard page below the kernel stack.
 pub fn guard_page() -> Range<u64> {
-    let start = KERNEL_STACK.guard.address();
+    let start = KERNEL_STACK.guard().address();
     start..start + PAGE_SIZE
 }
 
-/// Unmaps the guard page below the kernel stack, so a stack overflow causes a
-/// page fault. Call it once, at boot.
+/// Returns the name of each stack, as reports show it, and the guard page
+/// below that stack.
+pub fn guard_pages() -> [(&'static str, &'static GuardPage); 4] {
+    let [double_fault, non_maskable_interrupt, machine_check] = gdt::ist_guard_pages();
+    [
+        ("kernel", KERNEL_STACK.guard()),
+        ("double fault", double_fault),
+        ("non-maskable interrupt", non_maskable_interrupt),
+        ("machine check", machine_check),
+    ]
+}
+
+/// Returns the name of the stack whose guard page `address` is in, or `None`
+/// if it is in none. No code uses these pages, so a fault there means that the
+/// stack overflowed.
+pub(crate) fn overflowed_stack(address: u64) -> Option<&'static str> {
+    let page = address - address % PAGE_SIZE;
+    guard_pages()
+        .into_iter()
+        .find_map(|(name, guard)| (guard.address() == page).then_some(name))
+}
+
+/// Unmaps the guard page below each stack, so a stack overflow causes a page
+/// fault. Call it once, at boot.
 ///
-/// Refused, with nothing written, in the cases that
-/// [`paging::unmap_guard_page`] lists. A second call returns
-/// [`paging::Error::NotMapped`].
+/// Refused in the cases that [`paging::unmap_guard_page`] lists. Guard pages
+/// that were unmapped before the error stay unmapped. A second call writes
+/// nothing and returns [`paging::Error::NotMapped`].
 #[cfg(target_os = "none")]
 pub fn protect() -> Result<(), paging::Error> {
-    paging::unmap_guard_page(&KERNEL_STACK.guard)
+    guard_pages()
+        .into_iter()
+        .try_for_each(|(_, guard)| paging::unmap_guard_page(guard))
 }
 
 /// Switches to the kernel stack and runs `main` on it. Only
@@ -124,5 +169,19 @@ mod tests {
         assert_eq!(guard.start % PAGE_SIZE, 0);
         assert_eq!(stack.end % PAGE_SIZE, 0);
         assert_eq!(stack.end - stack.start, 64 * 1024);
+    }
+
+    #[test]
+    fn an_address_in_a_guard_page_names_the_stack() {
+        for (name, guard) in guard_pages() {
+            let guard = guard.address();
+            assert_eq!(overflowed_stack(guard), Some(name));
+            assert_eq!(overflowed_stack(guard + PAGE_SIZE - 1), Some(name));
+            // The lowest byte of the stack itself.
+            assert_eq!(overflowed_stack(guard + PAGE_SIZE), None);
+        }
+        assert_eq!(overflowed_stack(guard_page().start), Some("kernel"));
+        assert_eq!(overflowed_stack(0), None);
+        assert_eq!(overflowed_stack(u64::MAX), None);
     }
 }

@@ -79,7 +79,7 @@ impl<Old: Tables, New: Tables> Comparison<'_, Old, New> {
     ///
     /// Each page must lead to the same memory with the same rights as before.
     /// The only allowed differences are that constants with addresses in them
-    /// become read-only, and that the page at `stack_guard` is not mapped.
+    /// become read-only, and that the pages at `stack_guards` are not mapped.
     ///
     /// The same memory also has an address in the direct map. There, a page
     /// must have the same write access as in the image, must never be
@@ -90,7 +90,7 @@ impl<Old: Tables, New: Tables> Comparison<'_, Old, New> {
         &self,
         image: Range<u64>,
         headers: &[u8],
-        stack_guard: u64,
+        stack_guards: &[u64],
     ) -> Result<(), u64> {
         let start = image.start;
         let relro = relro_pages(headers, start).ok_or(start)?;
@@ -102,7 +102,7 @@ impl<Old: Tables, New: Tables> Comparison<'_, Old, New> {
             let old = find(self.old, self.old_root, address);
             let new = find(self.new, self.new_root, address);
             let correct = match (old, new) {
-                (_, new) if address == stack_guard => new.is_none(),
+                (_, new) if stack_guards.contains(&address) => new.is_none(),
                 // Another guard page, or a gap between two segments.
                 (None, None) => true,
                 (Some(old), Some(new)) => {
@@ -210,7 +210,7 @@ mod tests {
         change(&mut plan);
         let new = plan.build().expect("the check against the plan passes");
         let headers = elf_headers(&release_program_headers());
-        comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD)
+        comparison(&old, &new).image(IMAGE, &headers, &[STACK_GUARD])
     }
 
     /// As `compare_image`, for memory in the direct map.
@@ -293,6 +293,24 @@ mod tests {
     }
 
     #[test]
+    fn each_stack_guard_page_must_be_unmapped() {
+        let guards = [STACK_GUARD, IMAGE.start + 0x2_0000];
+        let old = limine_tables();
+        let headers = elf_headers(&release_program_headers());
+        for (left_out, expected) in [
+            (vec![guards[0]], Err(guards[1])),
+            (vec![guards[1]], Err(guards[0])),
+            (guards.to_vec(), Ok(())),
+        ] {
+            let mut plan = Plan::new(small_memory_map());
+            plan.left_out = left_out;
+            let new = plan.build().unwrap();
+            let result = comparison(&old, &new).image(IMAGE, &headers, &guards);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
     fn guard_pages_and_gaps_stay_unmapped() {
         // Two pages that the old tables do not have: the stack guard page and
         // another one.
@@ -304,12 +322,12 @@ mod tests {
         let mut plan = Plan::new(small_memory_map());
         plan.left_out.push(page);
         let new = plan.build().unwrap();
-        let result = comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD);
+        let result = comparison(&old, &new).image(IMAGE, &headers, &[STACK_GUARD]);
         assert_eq!(result, Ok(()));
 
         plan.left_out.pop();
         let new = plan.build().unwrap();
-        let result = comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD);
+        let result = comparison(&old, &new).image(IMAGE, &headers, &[STACK_GUARD]);
         assert_eq!(result, Err(page));
     }
 
@@ -320,7 +338,7 @@ mod tests {
         let mut new = Plan::new(small_memory_map()).build().unwrap();
         *new.entry_mut(page, 1) |= CACHE_DISABLE;
         let headers = elf_headers(&release_program_headers());
-        let result = comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD);
+        let result = comparison(&old, &new).image(IMAGE, &headers, &[STACK_GUARD]);
         assert_eq!(result, Err(page));
     }
 
@@ -353,7 +371,7 @@ mod tests {
             let second = DIRECT_MAP + IMAGE_PHYSICAL + offset;
             let entry = new.entry_mut(second, 1);
             *entry = change(*entry);
-            let result = comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD);
+            let result = comparison(&old, &new).image(IMAGE, &headers, &[STACK_GUARD]);
             assert_eq!(result, Err(second), "change {number}");
         }
     }
@@ -376,7 +394,7 @@ mod tests {
         let second = DIRECT_MAP + IMAGE_PHYSICAL + 0x1_3000;
         for page in [data, second] {
             let new = tables_with(page);
-            let result = comparison(&old, &new).image(IMAGE, &headers, STACK_GUARD);
+            let result = comparison(&old, &new).image(IMAGE, &headers, &[STACK_GUARD]);
             assert_eq!(result, Err(page), "{page:#x}");
         }
 

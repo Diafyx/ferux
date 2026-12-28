@@ -35,7 +35,7 @@ Ferux has three IST stacks of 16 KiB each, static in the kernel image:
 | 2 | Non-maskable interrupt |
 | 3 | Machine check |
 
-The [IDT entries](#the-interrupt-descriptor-table) for these three exceptions select these stacks. The IST stacks have no guard pages.
+The [IDT entries](#the-interrupt-descriptor-table) for these three exceptions select these stacks. Each IST stack has a [guard page](memory.md#guard-pages) right below it, like the kernel stack. See [When an exception stack overflows](#when-an-exception-stack-overflows).
 
 A non-maskable interrupt (NMI) can reach the CPU core through the LINT1 pin of its local APIC, or as a message from a device or from another core. Limine masks the pin, and Ferux does not unmask it yet, so nothing arrives that way. The mask has no effect on messages. An NMI that does arrive is fatal and ends in a report, unless another panic report is already running.
 
@@ -47,7 +47,7 @@ Limine starts the kernel on a stack of at least 64 KiB, in bootloader-reclaimabl
 
 So the entry point switches to Ferux's own kernel stack before it calls the kernel's main function. The kernel stack is 64 KiB, static in the kernel image, with one [guard page](memory.md#guard-pages) right below it. The switch happens only once: a second call of the entry code panics, because the kernel stack is in use by then.
 
-The kernel calls `ferux_core::stack::protect` once, right after `idt::init`, and logs `Kernel stack guard page unmapped`. It unmaps the guard page with `unmap_guard_page`, so it is refused in the same cases, and a second call is refused because the page is no longer mapped.
+The kernel calls `ferux_core::stack::protect` once, right after `idt::init`, and logs `Stack guard pages unmapped`. It unmaps the guard pages of the kernel stack and of the three IST stacks with `unmap_guard_page`, so it is refused in the same cases, and a second call is refused because the pages are no longer mapped.
 
 When the stack overflows, the next access to the stack touches the guard page, and the CPU raises a page fault. To start the page fault handler, the CPU pushes the exception frame on the same stack, which faults again. A page fault while the CPU starts the handler of a page fault is a *double fault*. The double fault handler runs on its own IST stack, so it can still print a report:
 
@@ -60,7 +60,23 @@ KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0
 
 The kernel target uses *stack probes*: a function whose stack frame is larger than a page first touches each page of its frame, from the top down. So a large frame cannot jump over the guard page into the memory below it.
 
-Only the kernel stack has a guard page. The IST stacks have none.
+### When an exception stack overflows
+
+The three handlers with their own stack end in a [panic report](panics.md), which runs on the same stack. If the handler or the report needs more than the 16 KiB of an IST stack, it touches the guard page and the CPU raises a page fault, instead of silently overwriting other memory. The page fault handler has no stack of its own, so the CPU cannot save its state either, and that gives a double fault, as on the kernel stack.
+
+The CPU starts every double fault handler at the top of IST stack 1. This is also true if a double fault handler is already running there:
+
+| Stack that overflows | Where the next double fault handler runs |
+|---|---|
+| Non-maskable interrupt or machine check | On the double fault stack |
+| Double fault | At the top of the same stack. It overwrites what the first handler left there. The first handler never runs again, so nothing needs that. |
+
+So the CPU does not reset, also when the double fault stack overflows. It would go into its [shutdown state](#machine-checks) only if another fault stopped it from *starting* the double fault handler. That needs something worse than an overflow, such as a broken IDT.
+
+What appears on the serial port and the screen depends on when the overflow happens:
+
+- **Before a panic report has started:** the new double fault prints a full report. It names the stack, for example `double fault stack overflow: CR2 is in the guard page`.
+- **While a panic report is running:** the second panic halts the CPU core without a message (see [Panics during a report](panics.md#panics-during-a-report)). The first report ends in the middle, and nothing says why. The computer does not reset.
 
 ## Loading the tables
 
@@ -118,7 +134,7 @@ The routine does not save the SSE registers. The kernel is built for a target th
 
 ## Exception reports
 
-`dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault or double fault report also has CR2, the address that the code tried to use. A double fault does not set CR2 itself, so there CR2 holds the address of the last page fault, which often caused the double fault. If CR2 is in the guard page below the kernel stack, the report has the line `kernel stack overflow: CR2 is in the guard page` after the first line (see [The kernel stack](#the-kernel-stack)). A report looks like this:
+`dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault or double fault report also has CR2, the address that the code tried to use. A double fault does not set CR2 itself, so there CR2 holds the address of the last page fault, which often caused the double fault. If CR2 is in the guard page below a stack, the report names that stack after the first line, for example `kernel stack overflow: CR2 is in the guard page` (see [The kernel stack](#the-kernel-stack)). A report looks like this:
 
 ```text
 KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
@@ -163,11 +179,13 @@ The `machine_check` test kernel switches to Ferux's own page tables, loads the r
 
 The `non_maskable_interrupt` test kernel also switches to Ferux's own page tables and sets the stack pointer to an address without memory, then runs the handler with the instruction `int 2`. The report must show the values of RAX, RBX and RCX and the broken stack pointer, which proves that this handler runs on its own IST stack too. The test does not cover how a real non-maskable interrupt reaches the CPU core.
 
-Two more test kernels overflow the kernel stack with plain Rust code, without `trigger`. Both unmap the guard page first, and both must end with a double fault report that has the `kernel stack overflow` line and CR2:
+Two more test kernels overflow the kernel stack with plain Rust code, without `trigger`. Both unmap the guard pages first, and both must end with a double fault report that has the `kernel stack overflow` line and CR2:
 
 | Test kernel | How it overflows the stack |
 |---|---|
 | `stack_overflow` | A function calls itself without end. Each call has a small stack frame, so the stack reaches the guard page one call at a time. |
 | `stack_probe` | A function has a stack frame twice as large as the kernel stack. Without stack probes, the frame would reach past the guard page. |
 
-Unit tests check the encoding of the descriptors and the IDT entries, which vectors have an error code and switch stacks, the text of the reports, and that the guard page is right below the kernel stack.
+The `exception_stacks` test kernel overflows all three IST stacks in one boot, with a panic handler that starts an endless chain of calls. The test runner raises a machine check, and its stack overflows. The double fault handler then raises a non-maskable interrupt, whose stack overflows too, and at last the double fault stack overflows. Each overflow must give a double fault report that names the right stack. After the last report, the double fault stack overflows once more while the report is still running. The CPU core must halt then, and the machine must not reset.
+
+Unit tests check the encoding of the descriptors and the IDT entries, which vectors have an error code and switch stacks, the text of the reports, that a guard page is right below each stack, and that an address in a guard page gives the name of its stack.

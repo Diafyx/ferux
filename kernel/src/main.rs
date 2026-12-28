@@ -3,7 +3,7 @@
 //! Limine loads the kernel and starts it at the entry point that
 //! [`ferux_core::entry_point!`] defines, which switches to the kernel stack.
 //! The kernel then sets up the serial port and the screen, loads its own GDT,
-//! TSS and IDT, unmaps the guard page below the kernel stack, logs what the
+//! TSS and IDT, unmaps the guard page below each stack, logs what the
 //! bootloader reports, sets up the frame allocator, switches to its own page
 //! tables, reuses the bootloader's memory, starts the timer, turns interrupts
 //! on, sets up the keyboard, and logs each key press.
@@ -32,8 +32,8 @@ fn kernel_main() -> ! {
     info!("GDT and TSS loaded");
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here, after the GDT");
     info!("IDT loaded");
-    stack::protect().expect("the kernel stack guard page is unmapped only once, here");
-    info!("Kernel stack guard page unmapped");
+    stack::protect().expect("the stack guard pages are unmapped only once, here");
+    info!("Stack guard pages unmapped");
 
     match outputs.screen {
         Some((format, columns, rows)) => info!(

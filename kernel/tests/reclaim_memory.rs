@@ -49,7 +49,7 @@ fn main() -> ! {
     let on_old_gdt = frames::reclaim_bootloader_memory();
     gdt::init().expect("the GDT is loaded only once, here");
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
-    stack::protect().expect("the kernel stack guard page is unmapped only once, here");
+    stack::protect().expect("the stack guard pages are unmapped only once, here");
     frames::init().expect("the memory map has usable memory");
     let on_old_tables = frames::reclaim_bootloader_memory();
     paging::init().expect("the page tables are switched only once, here");

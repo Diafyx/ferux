@@ -36,9 +36,6 @@ mod port;
 #[cfg(feature = "qemu-exit")]
 pub mod qemu;
 pub mod serial;
-// The kernel stack only exists in kernel builds. Host builds only compile it
-// for its unit tests.
-#[cfg(any(target_os = "none", test))]
 pub mod stack;
 pub mod sync;
 pub mod timer;

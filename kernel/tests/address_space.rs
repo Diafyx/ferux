@@ -48,7 +48,7 @@ fn main() -> ! {
     gdt::init().expect("the GDT is loaded only once, here");
     let early_init = paging::init();
     idt::init(log::report_breakpoint).expect("the IDT is loaded only once, here");
-    stack::protect().expect("the kernel stack guard page is unmapped only once, here");
+    stack::protect().expect("the stack guard pages are unmapped only once, here");
     frames::init().expect("the memory map has usable memory");
     let first_init = paging::init();
     let second_init = paging::init();
@@ -133,20 +133,23 @@ fn main() -> ! {
         );
     }
 
-    let kernel_stack = stack::kernel_stack();
     check(
         "the whole kernel stack is writable",
-        every_page(kernel_stack.clone(), |page| page.writable),
+        every_page(stack::kernel_stack(), |page| page.writable),
     );
-    let guard = stack::guard_page().start;
-    check("the guard page is not mapped", lookup(guard).is_none());
-    let stack_physical = lookup(kernel_stack.start).map(|page| page.translate(kernel_stack.start));
-    check(
-        "the guard page is not in the direct map",
-        // The image is in one piece, so the guard page is right below.
-        stack_physical
-            .is_some_and(|physical| lookup(direct_map() + physical - PAGE_SIZE).is_none()),
-    );
+    for (name, guard) in stack::guard_pages() {
+        let guard = guard.address();
+        info!("the guard page of the {name} stack: {guard:#x}");
+        check("the guard page is not mapped", lookup(guard).is_none());
+        let stack = guard + PAGE_SIZE;
+        let stack_physical = lookup(stack).map(|page| page.translate(stack));
+        check(
+            "the guard page is not in the direct map",
+            // The image is in one piece, so the guard page is right below.
+            stack_physical
+                .is_some_and(|physical| lookup(direct_map() + physical - PAGE_SIZE).is_none()),
+        );
+    }
 
     let normal = |page: &MappedPage| page.writable && page.pat_entry == WRITE_BACK;
     check(

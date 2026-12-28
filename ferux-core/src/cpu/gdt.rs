@@ -33,6 +33,9 @@ use core::mem::{offset_of, size_of};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::paging::GuardPage;
+use crate::stack::GuardedStack;
+
 /// The selector of the 64-bit kernel code segment.
 pub const KERNEL_CODE: u16 = 0x08;
 
@@ -129,20 +132,13 @@ static TABLES: TablesCell = TablesCell(UnsafeCell::new(Tables {
     tss: TaskStateSegment::new([0; 7]),
 }));
 
-/// One IST stack. Only the CPU and the handler that runs on it use it, as a
-/// stack.
-#[repr(C, align(16))]
-struct Stack(UnsafeCell<[u8; IST_STACK_SIZE]>);
-
-// SAFETY: Code uses this memory only as its stack, and Ferux runs on one CPU
-// core. The handlers of the exceptions that use these stacks never return. So
-// if a second one starts on the same stack, the first one never runs again. No
-// two threads use the memory at the same time, so sharing it between them is
-// sound.
-unsafe impl Sync for Stack {}
-
-static IST_STACKS: [Stack; IST_STACK_COUNT] =
-    [const { Stack(UnsafeCell::new([0; IST_STACK_SIZE])) }; IST_STACK_COUNT];
+/// The IST stacks, in the order of [`IstStack`]. Each one has a guard page.
+///
+/// Only the CPU and the handler that runs on a stack use it. The handlers of
+/// the exceptions that use these stacks never return. So if a second one starts
+/// on the same stack, the first one never runs again.
+static IST_STACKS: [GuardedStack<IST_STACK_SIZE>; IST_STACK_COUNT] =
+    [const { GuardedStack::new() }; IST_STACK_COUNT];
 
 /// Set by the first call to [`init`].
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -164,6 +160,11 @@ pub(super) fn is_loaded() -> bool {
     LOADED.load(Ordering::Acquire)
 }
 
+/// Returns the guard page below each IST stack, in the order of [`IstStack`].
+pub(crate) fn ist_guard_pages() -> [&'static GuardPage; IST_STACK_COUNT] {
+    IST_STACKS.each_ref().map(GuardedStack::guard)
+}
+
 /// Builds Ferux's GDT and TSS, loads them, and reloads every segment
 /// register and the task register. Call it once, at boot, on the CPU core
 /// that boots.
@@ -177,8 +178,9 @@ pub fn init() -> Result<(), AlreadyLoaded> {
     let mut ist = [0; 7];
     for (entry, stack) in ist.iter_mut().zip(&IST_STACKS) {
         // The stack grows down, so the CPU starts at the end of the memory.
-        // The end is 16-byte aligned, as the CPU and Rust code expect.
-        *entry = (stack.0.get() as usize + IST_STACK_SIZE) as u64;
+        // The end is page-aligned, so it is 16-byte aligned too, as the CPU
+        // and Rust code expect.
+        *entry = stack.addresses().end;
     }
 
     let tables = TABLES.0.get();
@@ -353,6 +355,17 @@ const fn tss_base(low: u64, high: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paging::PAGE_SIZE;
+
+    #[test]
+    fn a_guard_page_is_right_below_each_ist_stack() {
+        for (stack, guard) in IST_STACKS.iter().zip(ist_guard_pages()) {
+            let stack = stack.addresses();
+            assert_eq!(guard.address() + PAGE_SIZE, stack.start);
+            assert_eq!(stack.end - stack.start, 16 * 1024);
+            assert_eq!(stack.end % PAGE_SIZE, 0);
+        }
+    }
 
     #[test]
     fn tss_descriptor_has_the_base_limit_and_type() {

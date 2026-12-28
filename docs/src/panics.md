@@ -24,6 +24,12 @@ A failed allocation also ends in a panic, if the code that asked has no way to h
 
 A fatal CPU exception, such as a page fault, also ends in a panic. Its message has the exception and the saved CPU registers, see [Exception reports](cpu.md#exception-reports).
 
+## Panics during a report
+
+If a second panic happens while a report is running, the CPU core halts at once, without a second report. Otherwise a mistake in the report code could cause panics without end. So the first report can end in the middle.
+
+One possible reason is the size of the stack. A report about a double fault, a non-maskable interrupt or a machine check runs on a stack of 16 KiB. If it needs more, it touches the [guard page](cpu.md#when-an-exception-stack-overflows) below that stack, which causes a second panic.
+
 ## Panics while a lock is held
 
 The serial port and the console each have a lock, so lines from different callers do not mix. A panic can happen while one of these locks is held, for example inside the log code. Waiting for that lock would hang forever, and no report would appear.
@@ -53,7 +59,7 @@ So the value of a `PanicLock` must be `Sync`, the Rust trait for values that sev
 | The pixels | `framebuffer::Pixels`. Every access is atomic for each byte. |
 | The console, which only exists once the screen is set up | `sync::SetOnce`. It has no value until it is completely written. |
 
-Values that belong together may still not match, for example the row and the column of the cursor. That is safe, and the report can deal with it: a wrong cursor only puts the text in the wrong place. If the report itself panics, the second panic halts at once without a report. The report is written to the serial port first, so it most likely gets out there even if the screen fails.
+Values that belong together may still not match, for example the row and the column of the cursor. That is safe, and the report can deal with it: a wrong cursor only puts the text in the wrong place. If the report itself panics, the [second panic](#panics-during-a-report) halts at once without a report. The report is written to the serial port first, so it most likely gets out there even if the screen fails.
 
 ## Testing
 

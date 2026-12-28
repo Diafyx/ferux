@@ -318,7 +318,7 @@ pub fn start(main: fn() -> !) -> ! {
         crate::cpu::halt_forever();
     }
     copy_from_bootloader();
-    // Host builds have no kernel stack. They only compile this function.
+    // Host builds only compile this function. They never switch stacks.
     #[cfg(target_os = "none")]
     crate::stack::run_on_kernel_stack(main);
     #[cfg(not(target_os = "none"))]

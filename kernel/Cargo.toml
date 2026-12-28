@@ -240,6 +240,16 @@ harness = false
 test = false
 
 [[test]]
+name = "wait_queue"
+harness = false
+test = false
+
+[[test]]
+name = "wait_with_lock"
+harness = false
+test = false
+
+[[test]]
 name = "yield_with_lock"
 harness = false
 test = false

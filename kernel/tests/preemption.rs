@@ -72,12 +72,14 @@ fn main() -> ! {
 fn take_turns() {
     let thread = thread::current().expect("threads are started");
     let number = thread.number();
+    // Thread 1 is the idle thread, which gets no turn here.
+    let index = number.saturating_sub(1) as usize;
     while COUNTS
         .iter()
         .any(|count| count.load(Ordering::Relaxed) < TURNS)
     {
         if LAST.swap(number, Ordering::Relaxed) != number {
-            COUNTS[number as usize].fetch_add(1, Ordering::Relaxed);
+            COUNTS[index].fetch_add(1, Ordering::Relaxed);
         }
         if thread::current() != Some(thread) {
             check("a thread sees itself as the running one", false);

@@ -6,7 +6,8 @@
 //! TSS and IDT, unmaps the guard page below each stack, logs what the
 //! bootloader reports, sets up the frame allocator, switches to its own page
 //! tables, reuses the bootloader's memory, starts the timer, turns interrupts
-//! on, starts threads, sets up the keyboard, and logs each key press.
+//! on, starts threads, and sets up the keyboard. A thread of its own logs each key
+//! press.
 
 #![no_std]
 #![no_main]
@@ -112,16 +113,17 @@ fn kernel_main() -> ! {
     cpu::enable_interrupts().expect("the IDT is loaded and no lock is held");
     info!("Interrupts enabled");
 
-    // This code becomes the main thread. It is the only one for now, so the timer
-    // has no other thread to switch to.
+    // This code becomes the main thread.
     thread::init().expect("could not start threads");
     if let Some(main) = thread::current() {
         info!("Threads: started, the boot goes on in thread {main}");
     }
 
-    let keyboard = keyboard::init();
-    match keyboard {
-        Ok(()) => info!("Keyboard: PS/2, US layout"),
+    match keyboard::init() {
+        Ok(()) => match thread::spawn("keyboard", log_keys) {
+            Ok(_) => info!("Keyboard: PS/2, US layout"),
+            Err(error) => warning!("No thread for the keyboard: {error:?}"),
+        },
         Err(keyboard::Error::NoTicks) => {
             warning!("The timer gives no interrupts, so the keyboard is not started");
         }
@@ -129,16 +131,12 @@ fn kernel_main() -> ! {
     }
 
     info!("Nothing more to do yet. Waiting for interrupts.");
-    if keyboard.is_ok() {
-        log_keys()
-    } else {
-        cpu::idle_forever()
-    }
+    thread::wait_forever()
 }
 
-/// Logs one line for each key press, for good. The CPU core sleeps between
-/// key presses.
-fn log_keys() -> ! {
+/// Logs one line for each key press, for good. The thread waits between key
+/// presses.
+fn log_keys() {
     let mut decoder = Decoder::new();
     loop {
         match keyboard::read() {

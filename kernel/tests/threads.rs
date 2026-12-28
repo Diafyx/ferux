@@ -98,7 +98,8 @@ fn main() -> ! {
 
 /// Three threads and the main thread take four turns each.
 fn check_order() {
-    for expected in 1..=3 {
+    // Number 1 is the idle thread.
+    for expected in 2..=4 {
         let number = thread::spawn("turns", || {
             let _value = Value;
             for _ in 0..4 {
@@ -112,7 +113,7 @@ fn check_order() {
         take_turn();
     }
     check("this is the main thread again", is_main());
-    let round: [u64; 4] = [0, 1, 2, 3];
+    let round: [u64; 4] = [0, 2, 3, 4];
     check(
         "the threads took turns in a fixed order",
         *TURNS.lock() == [round; 4].concat(),

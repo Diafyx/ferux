@@ -93,9 +93,7 @@ The CPU core sleeps with `hlt` while it has nothing to do, instead of spinning. 
 | `cpu::wait_for(ready)` | Sleeps until `ready` returns a value. It calls `ready` at the start and each time that the code continues after an interrupt, and never sleeps through the interrupt it waits for. |
 | `cpu::idle_forever()` | Sleeps between interrupts, for good. |
 
-With several threads, others can run before these functions return: the timer pauses the sleeping thread once its [turn](threads.md#threads-that-sleep) is over.
-
-After boot, the kernel waits for key presses with `wait_for`. Without a keyboard, it calls `idle_forever`.
+They let the whole CPU core sleep, so they are for code that runs before [threads](threads.md) are started. A thread [waits in a queue](threads.md#waiting-for-an-event) instead, so that others can run meanwhile. If all of them wait, the [idle thread](threads.md#the-idle-thread) lets the CPU core sleep.
 
 ## Unexpected interrupts
 

@@ -3,8 +3,11 @@
 //! A *thread* is a piece of code with a stack of its own, so it can be paused and
 //! continued later. The *scheduler* gives each thread its turn on the CPU core, in
 //! a fixed order (*round robin*): a thread whose turn is over waits behind all
-//! others. A turn is over when the thread calls `yield_now`, when it ends, or after
-//! two ticks of the timer (*preemption*).
+//! others. A turn is over when the thread calls `yield_now`, when it waits, when it
+//! ends, or after two ticks of the timer (*preemption*).
+//!
+//! A thread that waits for an event is in a [`WaitQueue`] and gets no turn until it
+//! is woken. If no thread is ready, the *idle thread* lets the CPU core sleep.
 //!
 //! - `init` starts threads. The code that calls it becomes the thread "main".
 //! - [`spawn`] starts a thread.
@@ -32,10 +35,12 @@ mod stack;
 pub mod switch_test;
 #[cfg(any(target_os = "none", test))]
 mod table;
+mod wait;
 
 use core::fmt;
 
 use name::Name;
+pub use wait::WaitQueue;
 
 /// Why [`init`] did not start threads.
 #[cfg(target_os = "none")]
@@ -94,7 +99,8 @@ impl fmt::Display for Thread {
 /// [`paging::init`](crate::paging::init).
 ///
 /// The code that calls it becomes the thread "main", with the number 0. It goes on
-/// as before, on the kernel stack, and never ends.
+/// as before, on the kernel stack, and never ends. This also adds the idle thread,
+/// with the number 1.
 ///
 /// From now on, the timer can pause a thread between any two instructions, unless
 /// interrupts are off. Without a timer, a thread runs until it yields or ends.
@@ -109,8 +115,8 @@ pub fn init() -> Result<(), InitError> {
 /// first turn after all threads that are ready now. It starts with interrupts on.
 /// If the timer pauses the caller, the new thread can run before this returns.
 ///
-/// The thread ends when `main` returns. The next call of `spawn` frees its memory.
-/// Nothing can end a thread from outside.
+/// The thread ends when `main` returns. The idle thread frees its memory, or the
+/// next call of `spawn` if that comes first. Nothing can end a thread from outside.
 ///
 /// The name is copied. If it is longer than 32 bytes, it is cut after the last
 /// whole character that fits.
@@ -223,6 +229,18 @@ pub(crate) fn tick() {
 pub(crate) fn preempt() {
     #[cfg(target_os = "none")]
     scheduler::preempt();
+}
+
+/// Waits for good. Other threads go on.
+///
+/// # Panics
+///
+/// Panics in the same cases as [`WaitQueue::wait_until`].
+#[cfg(target_os = "none")]
+#[track_caller]
+pub fn wait_forever() -> ! {
+    // Nothing wakes this queue.
+    match WaitQueue::new().wait_until(|| None::<core::convert::Infallible>) {}
 }
 
 /// Returns the thread that runs, or `None` if threads are not started. In an

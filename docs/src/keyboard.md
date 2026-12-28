@@ -10,10 +10,10 @@ This chapter describes how Ferux reads a PS/2 keyboard. The work is split in two
 1. The keyboard sends a byte to the PS/2 controller, which raises line 1 of the first PIC.
 2. The interrupt reaches the CPU core on vector 33, in the same way as [a timer interrupt](interrupts.md#the-path-of-a-timer-interrupt).
 3. The interrupt handler takes the byte from the controller and puts it in a queue.
-4. The main code, which sleeps in `keyboard::read`, wakes up and takes the byte out of the queue.
+4. The handler wakes the thread that waits in `keyboard::read`, and this thread takes the byte out of the queue.
 5. The decoder turns the byte into a key event, and the kernel logs it.
 
-The handler does only the short part of the work, so it keeps interrupts off for a short time. Decoding the byte and writing the log line, which is slow, are left to the main code. The log also turns interrupts off while it writes, so timer ticks can still be lost there, see [Lost ticks](interrupts.md#lost-ticks).
+The handler does only the short part of the work, so it keeps interrupts off for a short time. Decoding the byte and writing the log line, which is slow, are left to that thread. The log also turns interrupts off while it writes, so timer ticks can still be lost there, see [Lost ticks](interrupts.md#lost-ticks).
 
 ## The controller
 
@@ -42,7 +42,7 @@ Ferux does not use the mouse port, and it does not set the lights on the keyboar
 
 The queue holds 64 bytes. If it is full, new bytes are dropped until the queue has been emptied. If the last dropped byte is in the middle of a scan code, the rest of that scan code is dropped too, because it would look like another key. `keyboard::read` then returns the number of dropped bytes, at the place where they are missing. The kernel logs a warning and treats all keys as released, because a dropped byte may have said that a key came up.
 
-`keyboard::read` waits with `ferux_core::cpu::wait_for`. This function checks the queue with interrupts off. If the queue is empty, it runs `sti` directly followed by `hlt`. The CPU takes no interrupt between these two instructions, so a key press can never arrive unnoticed between the check and the sleep.
+`keyboard::read` waits in a [`WaitQueue`](threads.md#waiting-for-an-event). It checks the queue of bytes with interrupts off, and they stay off until another thread runs. So a key press can never arrive unnoticed between the check and the wait. Only a thread can wait like this, so `read` panics if threads are not started. The kernel reads the keyboard in a thread of its own, `keyboard`.
 
 ## Key events
 

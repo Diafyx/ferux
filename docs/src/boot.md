@@ -14,7 +14,7 @@ This chapter describes how Ferux starts and how it writes its first output.
 8. The kernel sets up the [frame allocator](memory.md#the-frame-allocator). If that fails, the boot stops with a panic report.
 9. The kernel builds its own [page tables](memory.md#page-tables), checks them, and switches to them. If a check fails, the boot stops with a panic report, still on Limine's page tables.
 10. The kernel gives the memory that Limine used to the frame allocator (see [Reusing the bootloader's memory](memory.md#reusing-the-bootloaders-memory)). If that fails, it logs a warning and continues without this memory.
-11. The kernel starts the [timer](interrupts.md), turns interrupts on, starts [threads](threads.md), and sets up the [keyboard](keyboard.md). The boot goes on in the main thread. Then it waits for interrupts, and logs each key press.
+11. The kernel starts the [timer](interrupts.md), turns interrupts on, starts [threads](threads.md), and sets up the [keyboard](keyboard.md). The boot goes on in the main thread. A thread of its own logs each key press. At the end of the boot, the main thread waits for good.
 
 ## Limine requests
 

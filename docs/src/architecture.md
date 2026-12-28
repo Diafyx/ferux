@@ -82,7 +82,7 @@ To know the last case, the code that every handler runs through counts the handl
 
 The same code checks that a handler releases every lock that it takes. A handler can keep one, for example if it passes the guard to `mem::forget`. The next code that needs this lock would wait forever, so the kernel panics as soon as the handler returns.
 
-`ferux_core::cpu::may_wait` says whether the running code may wait for something that other code or an interrupt has to do. It may if interrupts are on and no guard exists. So the answer is no while a lock is held, inside `without_interrupts`, and inside a handler. `cpu::wait_for` and `thread::yield_now` panic if the answer is no.
+`ferux_core::cpu::may_wait` says whether the running code may wait for something that other code or an interrupt has to do. It may if interrupts are on and no guard exists. So the answer is no while a lock is held, inside `without_interrupts`, and inside a handler. `cpu::wait_for`, `thread::yield_now` and `WaitQueue::wait_until` panic if the answer is no.
 
 A lock guard must be dropped by the thread that took the lock, so it is neither `Send` nor `Sync`.
 

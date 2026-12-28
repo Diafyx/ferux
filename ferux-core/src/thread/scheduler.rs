@@ -5,8 +5,12 @@
 //! file connects that table with the memory of the threads and with the context
 //! switch.
 //!
-//! A turn ends in three ways: the thread yields, the thread ends, or the timer
-//! says that the turn is over ([`preempt`]).
+//! A turn ends in four ways: the thread yields, it waits for an event
+//! ([`wait_until`]), it ends, or the timer says that the turn is over
+//! ([`preempt`]).
+//!
+//! The *idle thread* runs when no other thread is ready. It frees the memory of
+//! threads that have ended, and lets the CPU core sleep.
 //!
 //! These rules make it sound:
 //!
@@ -31,6 +35,10 @@
 //!   are on, also in this file. So values that several threads change are used only
 //!   behind the lock of the table, or with interrupts off. [`CURRENT`] changes at
 //!   every switch, but when a thread continues, it points to that thread again.
+//! - **No event is missed between the check and the wait.** Interrupts stay off from
+//!   the check in [`wait_until`] until another thread runs. On one CPU core, only an
+//!   interrupt or another thread can cause the event. With several cores, another
+//!   core could cause it in between.
 
 use alloc::boxed::Box;
 use core::ptr::{self, NonNull};
@@ -40,13 +48,13 @@ use super::closure::{Main, try_box};
 use super::context::{self, Context};
 use super::name::Name;
 use super::stack::Stack;
-use super::table::Table;
+use super::table::{Table, Waiting};
 use super::{InitError, SpawnError, Thread};
 use crate::cpu::{self, InterruptsOff};
 use crate::sync::SpinLock;
 use crate::{paging, stack};
 
-/// The memory of a thread. After [`register`], only `context` and `main` change.
+/// The memory of a thread. Once the table has it, only `context` and `main` change.
 struct Record {
     number: u64,
     name: Name,
@@ -74,12 +82,13 @@ unsafe impl Send for RecordPointer {}
 
 /// All threads and their order.
 ///
-/// Locks are taken in this order: the table, the heap, then the locks behind the
-/// heap. The memory of a thread is freed only while the table is not locked. Only
-/// the table itself can grow, and free its old memory, while it is locked.
+/// Locks are taken in this order: a wait queue, the table, the heap, then the locks
+/// behind the heap. The memory of a thread is freed only while the table is not
+/// locked. Only the table itself can grow, and free its old memory, while it is
+/// locked.
 ///
-/// The handlers of device interrupts take the lock too, in [`tick`] and
-/// [`preempt`]. They never wait for it, because interrupts are off while it is
+/// The handlers of device interrupts take the lock too, in [`tick`], [`preempt`]
+/// and [`wake`]. They never wait for it, because interrupts are off while it is
 /// held.
 static TABLE: SpinLock<Table<RecordPointer>> = SpinLock::new(Table::new());
 
@@ -105,20 +114,28 @@ pub(super) fn init() -> Result<(), InitError> {
     if !stack::kernel_stack().contains(&cpu::stack_pointer()) {
         return Err(InitError::NotOnKernelStack);
     }
-    let record = try_box(Record {
+    start().ok_or(InitError::OutOfMemory)
+}
+
+/// Makes the running code the main thread, and adds the idle thread. Without memory
+/// for both, gives back what it took and returns `None`.
+fn start() -> Option<()> {
+    let mut main = try_box(Record {
         number: 0,
         name: Name::new("main"),
         stack: None,
         context: Context::new(),
         main: SpinLock::new(None),
-    })
-    .ok_or(InitError::OutOfMemory)?;
-    register(record, |table, record| {
-        table.add_running(record);
-        CURRENT.store(record.0.as_ptr(), Ordering::Release);
-    })
-    .ok_or(InitError::OutOfMemory)?;
-    Ok(())
+    })?;
+    let mut idle = new_record("idle", try_box(idle)?)?;
+    // Declared after the records, so it is unlocked first if there is no memory.
+    let mut table = TABLE.lock();
+    [main[0].number, idle[0].number] = table.reserve_first().ok()?;
+    let main = into_pointer(main);
+    table.add_running(main);
+    table.add_idle(into_pointer(idle));
+    CURRENT.store(main.0.as_ptr(), Ordering::Release);
+    Some(())
 }
 
 /// Starts a thread. See [`spawn`](super::spawn).
@@ -141,39 +158,42 @@ where
 /// If there is no memory at any step, gives back what the earlier steps took,
 /// drops the closure, and returns `None`.
 fn add_thread(name: &str, main: Box<dyn Main + Send>) -> Option<u64> {
-    let mut stack = Stack::new().ok()?;
-    let context = Context::new();
-    context.prepare(stack.memory(), thread_main);
-    let record = try_box(Record {
-        number: 0,
-        name: Name::new(name),
-        stack: Some(stack),
-        context,
-        main: SpinLock::new(Some(main)),
-    })?;
-    register(record, Table::add_ready)
-}
-
-/// Gives a new record its number and passes it to `add`, which puts it in the
-/// table. From then on, the table owns it. Returns the number.
-///
-/// If there is no memory for the table, drops the record and returns `None`.
-fn register(
-    mut record: Box<[Record; 1]>,
-    add: impl FnOnce(&mut Table<RecordPointer>, RecordPointer),
-) -> Option<u64> {
+    let mut record = new_record(name, main)?;
     // Declared after `record`, so it is unlocked first if there is no memory. The
     // record owns the closure of a caller, which can do anything when it is
     // dropped.
     let mut table = TABLE.lock();
     let number = table.reserve().ok()?;
     record[0].number = number;
-    let record = NonNull::from(Box::leak(record)).cast::<Record>();
-    add(&mut table, RecordPointer(record));
+    table.add_ready(into_pointer(record));
     Some(number)
 }
 
-/// Frees the memory of all threads that have ended, one after the other.
+/// Makes the record of a thread that will run `main`, with a stack of its own. It
+/// has no number yet, and the table does not know it. Returns `None` if there is no
+/// memory.
+fn new_record(name: &str, main: Box<dyn Main + Send>) -> Option<Box<[Record; 1]>> {
+    let mut stack = Stack::new().ok()?;
+    let context = Context::new();
+    context.prepare(stack.memory(), thread_main);
+    try_box(Record {
+        number: 0,
+        name: Name::new(name),
+        stack: Some(stack),
+        context,
+        main: SpinLock::new(Some(main)),
+    })
+}
+
+/// Turns a record into its address, for the table, which owns it from then on.
+fn into_pointer(record: Box<[Record; 1]>) -> RecordPointer {
+    RecordPointer(NonNull::from(Box::leak(record)).cast::<Record>())
+}
+
+/// Frees the memory of all threads that have ended.
+///
+/// It takes them out of the table one at a time. The timer can pause this code, and
+/// then another thread can free the rest.
 fn free_finished() {
     loop {
         // A statement of its own, so the table is not locked below.
@@ -181,7 +201,7 @@ fn free_finished() {
         let Some(RecordPointer(record)) = finished else {
             return;
         };
-        // SAFETY: `register` got the pointer from a box of this type, and the table
+        // SAFETY: `into_pointer` got the pointer from a box of this type, and the table
         // returns each record only once, so this is its only owner. The thread has
         // ended. This code runs, so the CPU core has left the stack of that thread:
         // interrupts were off from the moment when it was in the list of finished
@@ -211,6 +231,73 @@ pub(super) fn yield_now() {
         // SAFETY: The table returned the two threads just now, and `off` has kept
         // interrupts off since then.
         unsafe { switch(&off, from, to) };
+    }
+}
+
+/// Lets other threads run until `check` returns a value, and returns it. See
+/// [`WaitQueue::wait_until`](super::WaitQueue::wait_until).
+#[track_caller]
+pub(super) fn wait_until<R>(
+    waiting: &SpinLock<Waiting>,
+    mut check: impl FnMut() -> Option<R>,
+) -> R {
+    assert!(
+        is_started(),
+        "a thread must not wait before threads are started"
+    );
+    assert!(
+        cpu::may_wait(),
+        "a thread must not wait with a lock held, with interrupts off, or in a handler"
+    );
+    let off = InterruptsOff::new();
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        // As in `end_thread`: if `check` has left a lock held, the report must have
+        // the name of this thread.
+        off.before_switch();
+        // Interrupts have been off since the check, so the event cannot have
+        // happened yet. A statement of its own, so neither the queue nor the table
+        // is locked during the switch.
+        let (from, to) = {
+            let mut waiting = waiting.lock();
+            TABLE.lock().block(&mut waiting)
+        };
+        // SAFETY: As in `yield_now`.
+        unsafe { switch(&off, from, to) };
+    }
+}
+
+/// Wakes the thread that waits longest, or all of them. Returns whether there was
+/// one.
+pub(super) fn wake(waiting: &SpinLock<Waiting>, all: bool) -> bool {
+    let mut waiting = waiting.lock();
+    let mut table = TABLE.lock();
+    let woken = table.wake(&mut waiting);
+    // No thread can start to wait meanwhile, because the queue is locked.
+    while woken && all && table.wake(&mut waiting) {}
+    woken
+}
+
+/// What the idle thread does, for good. It must not wait, and it runs no code of a
+/// caller, because that code could wait: a thread that has ended has no closure and
+/// no values left.
+fn idle() {
+    loop {
+        free_finished();
+        let off = InterruptsOff::new();
+        let (finished, ready) = {
+            let table = TABLE.lock();
+            (table.has_finished(), table.has_ready())
+        };
+        // Only a handler can wake a thread while this one runs, and at the end of the
+        // handler, that thread replaces this one.
+        assert!(!ready, "the idle thread runs although another one is ready");
+        if !finished {
+            // An interrupt that arrives from here on ends the sleep.
+            off.sleep();
+        }
     }
 }
 
@@ -310,8 +397,8 @@ pub(super) fn current() -> Option<Thread> {
     // SAFETY: `CURRENT` points to the thread that runs now, or to the next one if
     // an exception stopped a switch. Neither is freed before it has ended and other
     // code runs. If the timer pauses this code after the load, the pointer is still
-    // that of this thread, which has not ended. The two fields do not change after
-    // `register`.
+    // that of this thread, which has not ended. The two fields do not change once
+    // the table has the record.
     let (number, name) = unsafe { ((*record).number, (*record).name) };
     Some(Thread { number, name })
 }
@@ -321,8 +408,8 @@ pub(super) fn current() -> Option<Thread> {
 /// takes no lock either.
 pub(super) fn guard_page() -> Option<u64> {
     let record = NonNull::new(CURRENT.load(Ordering::Acquire))?.as_ptr();
-    // SAFETY: As in `current`. The field does not change after `register`, and the
-    // reference is used only in this function.
+    // SAFETY: As in `current`. The field does not change once the table has the
+    // record, and the reference is used only in this function.
     let stack = unsafe { &(*record).stack };
     stack.as_ref().map(Stack::guard_page)
 }

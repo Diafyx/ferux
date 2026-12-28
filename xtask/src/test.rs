@@ -526,7 +526,7 @@ const CASES: &[Case] = &[
                 "[INFO ] the interrupted code may hold a lock\n",
                 "KERNEL PANIC: a handler returned without releasing a lock\n",
                 "  at ",
-                "idt.rs:",
+                "interrupts.rs:",
             ],
             forbidden: &[],
         },

@@ -6,7 +6,7 @@
 //!
 //! The CPU clears the flag when it starts a handler, and it gets its old value
 //! back when the handler returns. Until then it must stay clear, so
-//! `enable_interrupts` asks the IDT code whether a handler is running.
+//! `enable_interrupts` looks at the count of running handlers.
 //!
 //! Code that must not be interrupted holds an [`InterruptsOff`] guard. Every
 //! [`SpinLock`](crate::sync::SpinLock) guard has one, and so do
@@ -18,13 +18,19 @@
 //!   before the first guard.
 //!
 //! So the guards can be dropped in any order, and interrupts stay off until
-//! all of them are gone. Ferux runs on one CPU core for now. Once it starts
-//! other cores, each core needs its own count.
+//! all of them are gone.
+//!
+//! All counts are in one place, [`CoreState`]. Ferux runs on one CPU core for
+//! now. Once it starts other cores, each core needs its own state.
+//!
+//! `may_wait` says whether the running code may wait for something that other
+//! code or an interrupt has to do.
 
 use core::arch::asm;
 use core::marker::PhantomData;
 #[cfg(target_os = "none")]
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// The RFLAGS bit of the interrupt flag.
 #[cfg(target_os = "none")]
@@ -78,10 +84,10 @@ pub fn enable_interrupts() -> Result<(), EnableError> {
     if !super::idt::is_loaded() {
         return Err(EnableError::IdtNotLoaded);
     }
-    if super::idt::in_handler() {
+    if CORE.handlers.load(Ordering::Relaxed) != 0 {
         return Err(EnableError::InHandler);
     }
-    if HELD.load(Ordering::Relaxed) != 0 {
+    if held() != 0 {
         return Err(EnableError::HeldOff);
     }
     set_interrupt_flag();
@@ -93,6 +99,23 @@ pub fn enable_interrupts() -> Result<(), EnableError> {
 pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     let _off = InterruptsOff::new();
     f()
+}
+
+/// Whether the running code may wait for something that other code or an
+/// interrupt has to do.
+///
+/// It is false in these cases:
+///
+/// - A lock is held. Code that waits could keep others from the lock for a long
+///   time, or for good.
+/// - [`without_interrupts`] is running. Its caller expects that nothing else
+///   runs meanwhile.
+/// - An interrupt or exception handler is running. The code that it stopped
+///   cannot continue before the handler returns.
+/// - Interrupts are off for another reason. Then nothing could end the wait.
+#[cfg(target_os = "none")]
+pub fn may_wait() -> bool {
+    load().may_wait(interrupts_enabled())
 }
 
 /// Lets the CPU core sleep until `ready` returns a value, and returns it.
@@ -107,11 +130,11 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// # Panics
 ///
-/// Panics if interrupts are off, because then the core would never wake up,
-/// or if `ready` returns `None` and leaves a lock held.
+/// Panics if the code may not wait (see [`may_wait`]), or if `ready` returns
+/// `None` and leaves a lock held.
 #[cfg(target_os = "none")]
 pub fn wait_for<R>(mut ready: impl FnMut() -> Option<R>) -> R {
-    assert!(interrupts_enabled(), "waiting with interrupts off");
+    assert!(may_wait(), "waiting with interrupts off");
     loop {
         let off = InterruptsOff::new();
         if let Some(value) = ready() {
@@ -132,25 +155,107 @@ fn set_interrupt_flag() {
     unsafe { asm!("sti", options(nostack)) };
 }
 
-/// The number of [`InterruptsOff`] guards that exist.
-#[cfg(target_os = "none")]
-static HELD: AtomicUsize = AtomicUsize::new(0);
+/// The interrupt state of a CPU core.
+///
+/// It always describes the code that runs on the core now. Only that core
+/// changes it. A handler that interrupts a change puts the counts back before it
+/// returns, so `Relaxed` is enough for all of them.
+struct CoreState {
+    /// The number of [`InterruptsOff`] guards of the running code.
+    #[cfg(target_os = "none")]
+    held: AtomicUsize,
+    /// Whether interrupts were on before the first of these guards. Unlike the
+    /// counts, this belongs to the code that created the guard. Code that is
+    /// paused with a guard needs its own value back when it continues.
+    #[cfg(target_os = "none")]
+    were_enabled: AtomicBool,
+    /// The number of handlers that are running, for interrupts and exceptions.
+    /// It is more than 1 when an exception happens inside a handler.
+    handlers: AtomicUsize,
+    /// The number of device interrupt handlers that are running. Exceptions do
+    /// not count.
+    device_handlers: AtomicUsize,
+}
+
+/// The state of the only CPU core that Ferux uses.
+static CORE: CoreState = CoreState {
+    #[cfg(target_os = "none")]
+    held: AtomicUsize::new(0),
+    #[cfg(target_os = "none")]
+    were_enabled: AtomicBool::new(false),
+    handlers: AtomicUsize::new(0),
+    device_handlers: AtomicUsize::new(0),
+};
 
 /// Returns the number of [`InterruptsOff`] guards that exist.
 #[cfg(target_os = "none")]
-pub(super) fn held() -> usize {
-    HELD.load(Ordering::Relaxed)
+fn held() -> usize {
+    CORE.held.load(Ordering::Relaxed)
 }
 
 /// Host builds do not count the guards.
 #[cfg(not(target_os = "none"))]
-pub(super) fn held() -> usize {
+fn held() -> usize {
     0
 }
 
-/// Whether interrupts were on before the first of the guards that exist.
+/// Whether the handler of a device interrupt is running.
 #[cfg(target_os = "none")]
-static WERE_ENABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn in_interrupt() -> bool {
+    CORE.device_handlers.load(Ordering::Relaxed) != 0
+}
+
+/// Runs `handler`, the handler of a device interrupt, and counts it as such
+/// while it runs.
+pub(super) fn run_device_handler(handler: fn()) {
+    CORE.device_handlers.fetch_add(1, Ordering::Relaxed);
+    handler();
+    CORE.device_handlers.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Counts a handler for as long as it exists. At the end, it checks that the
+/// handler released every lock that it took. Otherwise the next code that needs
+/// such a lock would wait forever.
+pub(super) struct HandlerGuard {
+    /// How many locks were held when the handler started. This is not 0 if an
+    /// exception stopped code that holds a lock.
+    held: usize,
+}
+
+impl HandlerGuard {
+    pub(super) fn new() -> Self {
+        CORE.handlers.fetch_add(1, Ordering::Relaxed);
+        Self { held: held() }
+    }
+}
+
+impl Drop for HandlerGuard {
+    fn drop(&mut self) {
+        assert!(
+            held() == self.held,
+            "a handler returned without releasing a lock"
+        );
+        CORE.handlers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The one place where an interrupt will be able to pause the running code and
+/// continue other code. For now, it only checks that this would be allowed.
+///
+/// `dispatch` calls it at the end of a device interrupt, with interrupts off.
+/// They were on before the interrupt, so the code that it stopped holds no lock.
+/// An exception can stop code that holds one, so it must never get here.
+///
+/// # Panics
+///
+/// Panics if a lock is held or a handler still counts as running.
+pub(super) fn switch_point() {
+    assert!(held() == 0, "an interrupt ended with a lock held");
+    assert!(
+        CORE.handlers.load(Ordering::Relaxed) == 0,
+        "an interrupt ended inside a handler"
+    );
+}
 
 /// The count of guards and the saved interrupt state, without the effect on
 /// the CPU, so that unit tests can check it on the host.
@@ -184,11 +289,16 @@ impl Nesting {
             .expect("more guards dropped than created");
         (Self { held, ..self }, held == 0 && self.were_enabled)
     }
+
+    /// Whether code in this state may wait, if interrupts are `enabled` now.
+    fn may_wait(self, enabled: bool) -> bool {
+        enabled && self.held == 0
+    }
 }
 
 /// While this guard exists, interrupts are off on this CPU core.
 ///
-/// It must be dropped on the core that created it, so it is neither `Send`
+/// It must be dropped by the thread that created it, so it is neither `Send`
 /// nor `Sync`.
 pub(crate) struct InterruptsOff {
     _not_send: PhantomData<*const ()>,
@@ -247,20 +357,20 @@ impl Drop for InterruptsOff {
     }
 }
 
-// Only this CPU core changes the count, with interrupts off, so `Relaxed` is
-// enough.
 #[cfg(target_os = "none")]
 fn load() -> Nesting {
     Nesting {
-        held: HELD.load(Ordering::Relaxed),
-        were_enabled: WERE_ENABLED.load(Ordering::Relaxed),
+        held: held(),
+        were_enabled: CORE.were_enabled.load(Ordering::Relaxed),
     }
 }
 
+/// Changes the count of guards. Call it only with interrupts off.
 #[cfg(target_os = "none")]
 fn store(nesting: Nesting) {
-    HELD.store(nesting.held, Ordering::Relaxed);
-    WERE_ENABLED.store(nesting.were_enabled, Ordering::Relaxed);
+    CORE.held.store(nesting.held, Ordering::Relaxed);
+    CORE.were_enabled
+        .store(nesting.were_enabled, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -295,6 +405,17 @@ mod tests {
         let (none, enable) = NONE.push(false).pop();
         assert!(!enable);
         assert_eq!(none.held, 0);
+    }
+
+    #[test]
+    fn code_may_wait_only_without_guards_and_with_interrupts_on() {
+        assert!(NONE.may_wait(true));
+        assert!(!NONE.may_wait(false));
+        // A guard turns interrupts off, but the check does not rely on that.
+        let one = NONE.push(true);
+        assert!(!one.may_wait(false));
+        assert!(!one.may_wait(true));
+        assert!(one.pop().0.may_wait(true));
     }
 
     #[test]

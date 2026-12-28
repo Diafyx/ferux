@@ -116,7 +116,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Ferux ",
         "[INFO ] GDT and TSS loaded",
         "[INFO ] IDT loaded",
-        "[INFO ] Kernel stack guard page unmapped",
+        "[INFO ] Stack guard pages unmapped",
         "[INFO ] Screen: ",
         "[INFO ] Bootloader: Limine ",
         "[INFO ] Memory map: ",
@@ -475,6 +475,41 @@ const CASES: &[Case] = &[
         kernel: Kernel::Test("stack_probe"),
         setup: Setup::Plain,
         expect: STACK_OVERFLOW,
+    },
+    Case {
+        name: "exception_stacks",
+        kernel: Kernel::Test("exception_stacks"),
+        setup: Setup::Monitor {
+            after: "READY\n",
+            // As in the `machine_check` case.
+            commands: &["mce 0 0 0xb200000000000000 0x4 0 0"],
+        },
+        expect: Expect::Output {
+            texts: &[
+                "panic 0: CPU exception: machine check (vector 18)\n",
+                concat!(
+                    "panic 1: CPU exception: double fault (vector 8), error code 0x0\n",
+                    "  machine check stack overflow: CR2 is in the guard page\n",
+                ),
+                "panic 2: CPU exception: non-maskable interrupt (vector 2)\n",
+                concat!(
+                    "panic 3: CPU exception: double fault (vector 8), error code 0x0\n",
+                    "  non-maskable interrupt stack overflow: CR2 is in the guard page\n",
+                ),
+                concat!(
+                    "KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0\n",
+                    "  double fault stack overflow: CR2 is in the guard page\n",
+                    "  CR2=0x",
+                ),
+                "  at ",
+                "idt.rs:",
+                // The stack overflows once more after this line. The CPU must
+                // halt then, and not reset.
+                "the report is finished\n",
+            ],
+            // Nor print a second report.
+            forbidden: &["the report is finished\n\nKERNEL PANIC"],
+        },
     },
     Case {
         name: "lock_interrupts",

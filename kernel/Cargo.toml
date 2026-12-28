@@ -185,6 +185,11 @@ harness = false
 test = false
 
 [[test]]
+name = "exception_stacks"
+harness = false
+test = false
+
+[[test]]
 name = "lock_interrupts"
 harness = false
 test = false

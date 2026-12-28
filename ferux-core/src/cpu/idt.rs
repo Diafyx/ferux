@@ -17,8 +17,8 @@
 //! keyboard driver, and ignores spurious interrupts from the PICs and the
 //! local APIC (vector 255). Every other exception or interrupt is fatal:
 //! `dispatch` panics with a report of the saved state, so the panic handler
-//! prints it and halts the CPU core. If CR2 is in the guard page below the
-//! kernel stack, the report says that the kernel stack overflowed.
+//! prints it and halts the CPU core. If CR2 is in the guard page below a
+//! stack, the report says which stack overflowed.
 //!
 //! The stubs and the routine follow these rules:
 //!
@@ -39,7 +39,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
-use crate::{apic, keyboard, pic, timer};
+use crate::{apic, keyboard, pic, stack, timer};
 
 /// The number of vectors, and so of IDT entries.
 const VECTORS: usize = 256;
@@ -493,7 +493,7 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     if pic::line(frame.vector).is_some_and(handle_pic_line) {
         return;
     }
-    let stack_overflow = cr2.is_some_and(in_stack_guard_page);
+    let stack_overflow = cr2.and_then(stack::overflowed_stack);
     panic!(
         "{}",
         Report {
@@ -535,19 +535,6 @@ fn handle_pic_line(line: u8) -> bool {
     true
 }
 
-/// Whether `address` is in the guard page below the kernel stack. No code
-/// uses that page, so a fault there means that the kernel stack overflowed.
-fn in_stack_guard_page(address: u64) -> bool {
-    // Host builds have no kernel stack. They only compile this function.
-    #[cfg(target_os = "none")]
-    return crate::stack::guard_page().contains(&address);
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = address;
-        false
-    }
-}
-
 /// Returns CR2, which holds the address of the last page fault.
 fn read_cr2() -> u64 {
     let cr2;
@@ -557,9 +544,9 @@ fn read_cr2() -> u64 {
     cr2
 }
 
-/// The report of a fatal exception or interrupt: what happened, whether the
-/// kernel stack overflowed, CR2 for a page fault or a double fault, and the
-/// saved state.
+/// The report of a fatal exception or interrupt: what happened, whether a
+/// stack overflowed, CR2 for a page fault or a double fault, and the saved
+/// state.
 ///
 /// ```text
 /// CPU exception: page fault (vector 14), error code 0x0
@@ -572,8 +559,8 @@ fn read_cr2() -> u64 {
 struct Report<'a> {
     frame: &'a Frame,
     cr2: Option<u64>,
-    /// CR2 is in the guard page below the kernel stack.
-    stack_overflow: bool,
+    /// The name of the stack whose guard page CR2 is in.
+    stack_overflow: Option<&'static str>,
 }
 
 impl fmt::Display for Report<'_> {
@@ -586,8 +573,8 @@ impl fmt::Display for Report<'_> {
         if has_error_code(frame.vector) {
             write!(f, ", error code {:#x}", frame.error_code)?;
         }
-        if self.stack_overflow {
-            f.write_str("\n  kernel stack overflow: CR2 is in the guard page")?;
+        if let Some(stack) = self.stack_overflow {
+            write!(f, "\n  {stack} stack overflow: CR2 is in the guard page")?;
         }
         if let Some(cr2) = self.cr2 {
             write!(f, "\n  CR2={cr2:#018x}")?;
@@ -678,7 +665,7 @@ mod tests {
         let report = Report {
             frame: &frame(14, 0x2),
             cr2: Some(0xffff_ffff_ffff_f000),
-            stack_overflow: false,
+            stack_overflow: None,
         };
         let expected = format!(
             "CPU exception: page fault (vector 14), error code 0x2
@@ -694,7 +681,7 @@ mod tests {
         let report = Report {
             frame: &frame(8, 0),
             cr2: Some(0xffff_ffff_8001_3ff8),
-            stack_overflow: true,
+            stack_overflow: Some("kernel"),
         };
         let expected = format!(
             "CPU exception: double fault (vector 8), error code 0x0
@@ -711,7 +698,7 @@ mod tests {
         let report = Report {
             frame: &frame(6, 0),
             cr2: None,
-            stack_overflow: false,
+            stack_overflow: None,
         };
         let text = report.to_string();
         assert!(text.starts_with("CPU exception: invalid opcode (vector 6)\n  RIP="));
@@ -724,7 +711,7 @@ mod tests {
         let report = Report {
             frame: &frame(48, 0),
             cr2: None,
-            stack_overflow: false,
+            stack_overflow: None,
         };
         assert!(
             report

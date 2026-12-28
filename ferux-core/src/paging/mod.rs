@@ -368,8 +368,8 @@ pub fn init() -> Result<Summary, InitError> {
     let absent = image.pages().map(|(address, _)| address);
     check_absent_pages(absent.filter(|&page| is_absent(page)), edits.guard_pages)?;
 
-    let stack_guard = stack::guard_page().start;
-    let left_out = |address: u64| address == stack_guard || is_absent(address);
+    let stack_guards = stack::guard_pages().map(|(_, guard)| guard.address());
+    let left_out = |address: u64| stack_guards.contains(&address) || is_absent(address);
     let space = AddressSpace {
         regions,
         direct_map,
@@ -478,7 +478,8 @@ fn compare_with_active(
     memory(edits..edits + size_of_val(&EDITS) as u64, Use::Write)?;
 
     // All code, constants and variables, at both of their addresses.
-    comparison.image(boot::kernel_image(), headers, stack::guard_page().start)?;
+    let stack_guards = stack::guard_pages().map(|(_, guard)| guard.address());
+    comparison.image(boot::kernel_image(), headers, &stack_guards)?;
 
     // What the kernel reaches through the direct map: all memory that the
     // frame allocator hands out, and in it the new tables, and all memory that

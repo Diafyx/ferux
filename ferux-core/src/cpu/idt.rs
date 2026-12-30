@@ -29,8 +29,12 @@
 //!
 //! - Every entry is an interrupt gate, so the CPU disables interrupts before
 //!   the stub runs.
-//! - The routine clears the direction flag and aligns the stack to 16 bytes
-//!   before it calls Rust code, as the System V calling convention requires.
+//! - Code in user mode can use the breakpoint entry with `int3`. All other
+//!   entries are closed to `int` instructions from there. The CPU itself uses
+//!   every entry, whatever code runs.
+//! - The routine loads fixed flags and aligns the stack to 16 bytes before it
+//!   calls Rust code. The System V calling convention requires a clear direction
+//!   flag. No flag of the interrupted code has an effect on the handler.
 //! - The routine does not save SSE registers. The kernel target uses no SSE
 //!   registers, and it has no red zone below the stack pointer that the
 //!   handler could overwrite.
@@ -59,9 +63,18 @@ const DOUBLE_FAULT: u64 = 8;
 /// The vector of the page fault exception.
 const PAGE_FAULT: u64 = 14;
 
-/// The type and access byte of every entry: present, ring 0, 64-bit
-/// interrupt gate.
+/// The type and access byte of every entry, without the privilege level:
+/// present, 64-bit interrupt gate.
 const INTERRUPT_GATE: u64 = 0x8e;
+
+/// The flags that Rust code in a handler starts with. All flags are clear, also
+/// the interrupt flag, except bit 1, which is always set.
+///
+/// When the CPU enters through an interrupt gate, it clears the interrupt flag and
+/// the trap flag, but not the direction flag and the alignment check flag. The
+/// second one matters because it also turns off the protection of user memory from
+/// the kernel (SMAP), on CPUs that have it.
+const HANDLER_FLAGS: u64 = 1 << 1;
 
 /// The general-purpose registers, except RSP, as the entry routine saved
 /// them.
@@ -110,6 +123,14 @@ pub struct Frame {
     pub rsp: u64,
     /// The stack segment. Only the low 16 bits are the selector.
     pub ss: u64,
+}
+
+impl Frame {
+    /// Whether the interrupted code ran in user mode, which is ring 3. The low two
+    /// bits of the code segment selector are the ring.
+    pub const fn from_user_mode(&self) -> bool {
+        self.cs & 0b11 == 3
+    }
 }
 
 /// The frame is a whole number of 16-byte units. The CPU aligns the stack to
@@ -206,7 +227,7 @@ pub fn init(breakpoint: fn(&Frame)) -> Result<(), InitError> {
 
     let state = STATE.0.get();
     for (vector, stub) in STUBS.iter().flatten().enumerate() {
-        let entry = gate(*stub as usize as u64, ist_stack(vector));
+        let entry = idt_entry(vector, *stub as usize as u64);
         // SAFETY: `state` points to a static, so it is valid. `LOADED` was
         // false, so this is the only call that gets here. The CPU does not
         // use the IDT yet, and Rust code never creates a reference to the
@@ -237,14 +258,21 @@ pub fn init(breakpoint: fn(&Frame)) -> Result<(), InitError> {
     Ok(())
 }
 
-/// Returns the two IDT entries of an interrupt gate that runs the code at
-/// `handler` in the kernel code segment, on IST stack `ist`, or on the
-/// current stack if `ist` is 0.
-const fn gate(handler: u64, ist: u8) -> [u64; 2] {
+/// Returns the IDT entry for `vector`, which runs the code at `handler`.
+const fn idt_entry(vector: usize, handler: u64) -> [u64; 2] {
+    gate(handler, ist_stack(vector), privilege_level(vector))
+}
+
+/// Returns the two halves of an interrupt gate that runs the code at `handler`
+/// in the kernel code segment, on IST stack `ist`, or on the current stack if
+/// `ist` is 0. The instructions `int` and `int3` can use the gate only in rings 0
+/// to `privilege_level`.
+const fn gate(handler: u64, ist: u8, privilege_level: u8) -> [u64; 2] {
     let low = (handler & 0xffff)
         | ((gdt::KERNEL_CODE as u64) << 16)
         | (((ist & 0b111) as u64) << 32)
         | (INTERRUPT_GATE << 40)
+        | (((privilege_level & 0b11) as u64) << 45)
         | (((handler >> 16) & 0xffff) << 48);
     [low, handler >> 32]
 }
@@ -257,6 +285,18 @@ const fn ist_stack(vector: usize) -> u8 {
         18 => IstStack::MachineCheck as u8,
         _ => 0,
     }
+}
+
+/// Returns the ring number up to which the instructions `int` and `int3` can use
+/// the gate of a vector: 3 for the breakpoint, so that programs can use `int3`, and
+/// 0 for all others.
+///
+/// If a program could use the gate of a page fault with `int 14`, the frame would
+/// be off by one entry (see [`has_error_code`]). With the gate of a device, it
+/// could pretend that the device sent an interrupt. The CPU ignores this number
+/// for exceptions that it raises itself and for interrupts from devices.
+const fn privilege_level(vector: usize) -> u8 {
+    if vector == BREAKPOINT as usize { 3 } else { 0 }
 }
 
 /// Whether the CPU pushes an error code for an exception.
@@ -365,15 +405,16 @@ unsafe extern "C" fn stub<const VECTOR: u8>() {
 }
 
 /// The routine that every entry stub jumps to. It saves the general-purpose
-/// registers, calls `dispatch` with a pointer to the [`Frame`], restores the
-/// registers, and returns from the interrupt.
+/// registers, loads [`HANDLER_FLAGS`], calls `dispatch` with a pointer to the
+/// [`Frame`], restores the registers, and returns from the interrupt.
 ///
 /// # Safety
 ///
 /// Only an entry stub may jump to it, with the stack as the stub leaves it.
 // SAFETY: The routine has no prologue, so the stack is exactly what the
 // stub left. The pushes complete a `Frame`, and the pops undo them in
-// reverse order. RBX keeps the frame address across the call, because
+// reverse order. `popfq` takes off what the push before it pushed, and leaves
+// interrupts off, as they are. RBX keeps the frame address across the call, because
 // `dispatch` preserves it, as the calling convention requires. If `dispatch`
 // lets other threads run before it returns, the switch keeps RBX, and nothing
 // else changes the stack of the paused thread.
@@ -395,9 +436,12 @@ unsafe extern "C" fn entry_routine() {
         "push rcx",
         "push rbx",
         "push rax",
-        // Rust code expects the direction flag to be clear. `iretq` restores
-        // the interrupted code's flags.
-        "cld",
+        // Rust code expects the direction flag to be clear, and the flags of the
+        // interrupted code must not matter here. `clac` could clear the alignment
+        // check flag, but not every CPU has it. `iretq` restores the interrupted
+        // code's flags from the frame.
+        "push {flags}",
+        "popfq",
         "mov rdi, rsp",
         "mov rbx, rsp",
         // The frame keeps the stack aligned, but a wrong frame from an `int`
@@ -423,6 +467,7 @@ unsafe extern "C" fn entry_routine() {
         // Drop the vector and the error code.
         "add rsp, 16",
         "iretq",
+        flags = const HANDLER_FLAGS,
         dispatch = sym dispatch,
     )
 }
@@ -703,10 +748,38 @@ mod tests {
     }
 
     #[test]
-    fn gate_has_the_handler_selector_ist_and_type() {
-        let [low, high] = gate(0x1122_3344_5566_7788, 2);
+    fn gate_has_the_handler_selector_ist_type_and_privilege_level() {
+        let [low, high] = gate(0x1122_3344_5566_7788, 2, 0);
         assert_eq!(low, 0x5566_8e02_0008_7788);
         assert_eq!(high, 0x1122_3344);
+        let [low, high] = gate(0x1122_3344_5566_7788, 0, 3);
+        assert_eq!(low, 0x5566_ee00_0008_7788);
+        assert_eq!(high, 0x1122_3344);
+    }
+
+    #[test]
+    fn only_the_breakpoint_gate_is_open_to_user_mode() {
+        for vector in 0..VECTORS {
+            let [low, _] = idt_entry(vector, 0xffff_ffff_8000_a1b2);
+            let expected = if vector == 3 { 3 } else { 0 };
+            assert_eq!((low >> 45) & 0b11, expected, "privilege level of {vector}");
+            assert_eq!((low >> 47) & 1, 1, "{vector} is present");
+            assert_eq!((low >> 40) & 0x1f, 0x0e, "{vector} is an interrupt gate");
+            assert_eq!((low >> 16) & 0xffff, 0x08, "{vector} runs in ring 0");
+        }
+    }
+
+    #[test]
+    fn a_frame_knows_whether_it_is_from_user_mode() {
+        // The high bits of the saved selector can have any value.
+        for high in [0, 0xdead_0000_0000_0000, 0xffff_ffff_ffff_0000] {
+            let from = |selector: u16| {
+                let cs = high | u64::from(selector);
+                Frame { cs, ..frame(3, 0) }.from_user_mode()
+            };
+            assert!(!from(gdt::KERNEL_CODE));
+            assert!(from(gdt::USER_CODE));
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@
 //! exception. The instruction itself changes no register. So the exception
 //! report must show exactly these values, and a test can check that the
 //! entry stubs saved each register in its right place.
+//! [`breakpoint_with_flags`] does the same with two flags instead of the
+//! registers.
 //!
 //! Call [`idt::init`](super::idt::init) first. Without Ferux's IDT, the CPU
 //! finds no handler for the exception and resets.
@@ -39,6 +41,15 @@ pub const PATTERNS: Registers = Registers {
 /// The address that [`page_fault`] reads. It is the value of R15, the last
 /// byte of the address space, which Ferux never maps.
 pub const PAGE_FAULT_ADDRESS: u64 = PATTERNS.r15;
+
+/// The RFLAGS bit of the direction flag, which makes string instructions run
+/// from high addresses to low ones.
+pub const DIRECTION_FLAG: u64 = 1 << 10;
+
+/// The RFLAGS bit of the alignment check flag. In ring 0, it does not check any
+/// alignment, but it turns off the protection of user memory from the kernel
+/// (SMAP), if the CPU has it.
+pub const ALIGNMENT_CHECK_FLAG: u64 = 1 << 18;
 
 /// A zero in memory, for the divisor of [`divide_error`].
 static ZERO: u64 = 0;
@@ -173,6 +184,48 @@ pub fn breakpoint() -> bool {
         );
     }
     difference == 0
+}
+
+/// Returns the flags register (RFLAGS). In a breakpoint function, these are the
+/// flags of the handler, and not those of the interrupted code.
+pub fn flags() -> u64 {
+    let flags: u64;
+    // SAFETY: `pushfq` pushes RFLAGS on the stack and `pop` takes it off
+    // again into a register. The stack ends as it started, and no flag changes.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags
+}
+
+/// Runs `int3` with [`DIRECTION_FLAG`] and [`ALIGNMENT_CHECK_FLAG`] set. The
+/// breakpoint handler runs and returns.
+///
+/// Returns the flags register right after the handler returned. Then both flags
+/// get the values that they had before.
+pub fn breakpoint_with_flags() -> u64 {
+    let after: u64;
+    // SAFETY: The first `pushfq` keeps the flags on the stack, and the last
+    // `popfq` restores them, so the direction flag is clear at the end, as Rust
+    // code expects. In between, only the instructions of this block run with the
+    // two flags set, and none of them is a string instruction: the entry routine
+    // loads its own flags before it calls Rust code. In ring 0, the alignment
+    // check flag causes no exception. `int3` runs the breakpoint handler, which
+    // returns to the next instruction with every register restored. The pushes and
+    // pops are balanced, so RSP ends as it started.
+    unsafe {
+        asm!(
+            "pushfq",
+            "pushfq",
+            "or qword ptr [rsp], {flags}",
+            "popfq",
+            "int3",
+            "pushfq",
+            "pop {after}",
+            "popfq",
+            flags = const DIRECTION_FLAG | ALIGNMENT_CHECK_FLAG,
+            after = out(reg) after,
+        );
+    }
+    after
 }
 
 /// Divides by a zero in memory, which causes a divide error.

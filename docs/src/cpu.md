@@ -6,8 +6,8 @@ This chapter describes the tables that Ferux sets up in the CPU at boot, the ker
 
 The GDT is a table of *segment descriptors*. In 64-bit mode, the CPU ignores most of what segments used to do, such as the base address and the size of code and data. The GDT is still needed for three things:
 
-- The code segment tells the CPU to run 64-bit code, and in which ring. Ring 0 is the most privileged level, the one the kernel runs in.
-- The stack segment register gets a data segment.
+- The code segment tells the CPU to run 64-bit code, and in which ring. Ring 0 is the most privileged level, the one the kernel runs in. Ring 3 is *user mode*, the level for programs.
+- The stack segment register gets a data segment for the same ring.
 - The GDT holds the descriptor of the Task State Segment, described below.
 
 A *selector* picks an entry: it is the entry's offset in the table. Ferux's GDT has these entries:
@@ -17,7 +17,20 @@ A *selector* picks an entry: it is the entry's offset in the table. Ferux's GDT 
 | `0x00` | The null descriptor. The CPU never uses the first entry. |
 | `0x08` | Kernel code: 64-bit code, ring 0. |
 | `0x10` | Kernel data: writable data, ring 0. |
-| `0x18` | The TSS descriptor. A 64-bit TSS descriptor takes two entries. |
+| `0x18` | User data: writable data, ring 3. |
+| `0x20` | User code: 64-bit code, ring 3. |
+| `0x28` | The TSS descriptor. A 64-bit TSS descriptor takes two entries. |
+
+Nothing uses the two user segments yet, because Ferux does not run programs yet. The low two bits of a selector are a ring number, so programs will see `0x1b` as their data selector and `0x23` as their code selector.
+
+The order of the segments is not free. The `syscall` and `sysret` instructions, a fast way into the kernel and back, compute the selectors:
+
+| Instruction | Code segment | Stack segment |
+|---|---|---|
+| `syscall` | A selector from a CPU register, here `0x08` | The entry after it: `0x10` |
+| `sysret` to 64-bit code | A second selector from that register, plus 16, here `0x10` + 16 = `0x20` | The same selector plus 8: `0x18` |
+
+So the user data segment comes before the user code segment. Ferux does not use these instructions yet.
 
 The code and data descriptors have their *accessed* bit set already, so the CPU never has to write it. The table is still in writable memory, because loading the task register marks the TSS descriptor as busy.
 
@@ -98,7 +111,9 @@ The kernel calls `gdt::init` once, right after the log is set up, and logs `GDT 
 
 When an exception or an interrupt happens, the CPU looks up its *vector*, a number from 0 to 255, in the IDT, and runs the handler that the entry points to. Vectors 0 to 31 are CPU exceptions, such as a page fault (14). Vectors 32 to 255 are for hardware and software interrupts.
 
-Ferux's IDT has an entry for each of the 256 vectors. Every entry is an *interrupt gate*: the CPU disables interrupts before the handler runs, and the handler runs in the kernel code segment, in ring 0. Three entries switch to an IST stack first:
+Ferux's IDT has an entry for each of the 256 vectors. Every entry is an *interrupt gate*: the CPU disables interrupts before the handler runs, and the handler runs in the kernel code segment, in ring 0. Each gate also has a *privilege level*, which says up to which ring the instructions `int` and `int3` can use it. It is 3 for the breakpoint, so that a program can use `int3`, and 0 for all other vectors. A program that tries `int 14`, for example, gets a general protection fault, and cannot pretend that a page fault happened. The CPU ignores this level for exceptions that it raises itself and for interrupts from devices.
+
+Three entries switch to an IST stack first:
 
 | Vector | Exception | IST stack |
 |---|---|---|
@@ -128,11 +143,24 @@ The CPU pushes an error code for vectors 8, 10 to 14, 17, 21, 29 and 30.
 The entry routine then:
 
 1. Pushes all 15 general-purpose registers. The stack now holds a complete `Frame`: the registers, the vector, the error code, and what the CPU pushed (RIP, CS, RFLAGS, RSP and SS).
-2. Clears the direction flag, which Rust code expects to be clear.
+2. Loads [fixed flags](#flags-in-a-handler) into RFLAGS.
 3. Aligns the stack to 16 bytes, as the calling convention requires, and calls `dispatch` in Rust with the address of the frame.
 4. When `dispatch` returns, which can be after [other threads](threads.md#when-a-turn-is-over) have run, restores the registers, drops the vector and the error code, and returns to the interrupted code with `iretq`.
 
 The routine does not save the SSE registers. The kernel is built for a target that uses no SSE registers, and that target has no *red zone*, an area below the stack pointer that functions may use without moving it. So the handler cannot overwrite anything that the interrupted code still needs. If SSE is turned on for the whole kernel, for example with `-C target-feature=+sse`, the build fails.
+
+### Flags in a handler
+
+The interrupted code can have any flags set, and code in user mode can choose most of them itself. The CPU clears some of them when it starts a handler, but not these two:
+
+- The *direction flag* makes string instructions run from high addresses to low ones. Rust code expects it to be clear, and would copy memory in the wrong direction.
+- The *alignment check flag* has a second meaning in ring 0. Some CPUs can stop the kernel from using user memory by mistake (SMAP). This flag turns that protection off. Ferux does not use SMAP yet.
+
+So the entry routine loads one fixed value, `0x2`: all flags are clear, and bit 1 is always set. This also keeps interrupts off, as the interrupt gate left them. Not every CPU has `clac`, the instruction that clears only the alignment check flag, but loading a fixed value works on all of them.
+
+The flags of the interrupted code are in the frame. `iretq` loads them from there, so the code continues with its own flags.
+
+`Frame::from_user_mode` says whether the interrupted code ran in user mode. It reads the ring from the low two bits of the saved CS.
 
 ## Exception reports
 
@@ -148,7 +176,7 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
   RBP=0x7777777777777777 R8 =0x8888888888888888 R9 =0x9999999999999999
   R10=0xaaaaaaaaaaaaaaaa R11=0xbbbbbbbbbbbbbbbb R12=0xcccccccccccccccc
   R13=0xdddddddddddddddd R14=0xeeeeeeeeeeeeeeee R15=0xffffffffffffffff
-  at ferux-core/src/cpu/idt.rs:478:5
+  at ferux-core/src/cpu/idt.rs:523:5
 ```
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
@@ -171,7 +199,7 @@ The exception test kernels use functions from `ferux_core::cpu::trigger`, which 
 
 | Test kernel | Exception | Checks |
 |---|---|---|
-| `breakpoint` | Breakpoint | `idt::init` is refused before the GDT and a second time. The breakpoint function runs once and sees every register value. Every register has its value again after the code continues. |
+| `breakpoint` | Breakpoint | `idt::init` is refused before the GDT and a second time. The breakpoint function runs once and sees every register value. Every register has its value again after the code continues. A second breakpoint has the direction flag and the alignment check flag set: the frame shows them set, the breakpoint function runs with both clear, and they are set again when the code continues. |
 | `divide_error` | Divide error, from a division by a zero in memory | The report has the exception, the selectors and every register value, and no CR2. |
 | `invalid_opcode` | Invalid opcode, from `ud2` | As for `divide_error`. |
 | `general_protection_fault` | General protection fault, from a read at a non-canonical address | As for `divide_error`, with error code 0. |
@@ -190,4 +218,4 @@ Two more test kernels overflow the kernel stack with plain Rust code, without `t
 
 The `exception_stacks` test kernel overflows all three IST stacks in one boot, with a panic handler that starts an endless chain of calls. The test runner raises a machine check, and its stack overflows. The double fault handler then raises a non-maskable interrupt, whose stack overflows too, and at last the double fault stack overflows. Each overflow must give a double fault report that names the right stack. After the last report, the double fault stack overflows once more while the report is still running. The CPU core must halt then, and the machine must not reset.
 
-Unit tests check the encoding of the descriptors and the IDT entries, which vectors have an error code and switch stacks, the text of the reports, that a guard page is right below each stack, and that an address in a guard page gives the name of its stack.
+Unit tests check the encoding of the descriptors and the IDT entries, the order of the segments, which vectors have an error code and switch stacks, that only the breakpoint is open to user mode, that a frame knows whether it is from user mode, the text of the reports, that a guard page is right below each stack, and that an address in a guard page gives the name of its stack.

@@ -28,6 +28,12 @@ impl Stack {
     /// so while a `Stack` exists, interrupts may be turned on.
     pub(super) fn new() -> Result<Self, Error> {
         let pages = pages::allocate(STACK_SIZE / PAGE_SIZE as usize, Guards::Around)?;
+        #[cfg(feature = "measurements")]
+        let pages = {
+            let mut pages = pages;
+            pages.bytes_mut().fill(super::stack_use::UNUSED);
+            pages
+        };
         Ok(Self { pages })
     }
 
@@ -46,5 +52,12 @@ impl Stack {
     /// the stack, only that code may use the memory.
     pub(super) fn memory(&mut self) -> &mut [u8] {
         self.pages.bytes_mut()
+    }
+
+    /// The contents of the stack. Call it only when the thread has ended and other code
+    /// runs.
+    #[cfg(feature = "measurements")]
+    pub(super) fn contents(&self) -> &[u8] {
+        self.pages.bytes()
     }
 }

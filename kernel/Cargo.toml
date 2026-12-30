@@ -255,6 +255,11 @@ harness = false
 test = false
 
 [[test]]
+name = "measurements"
+harness = false
+test = false
+
+[[test]]
 name = "wait_with_lock"
 harness = false
 test = false
@@ -303,7 +308,7 @@ test = false
 ferux-core = { path = "../ferux-core" }
 
 [dev-dependencies]
-ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests", "heap-fill", "thread-tests"] }
+ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests", "heap-fill", "thread-tests", "measurements"] }
 
 [lints]
 workspace = true

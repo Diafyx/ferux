@@ -96,6 +96,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `wait_queue` | `kernel/tests/wait_queue.rs` | Threads wait for events and are woken by other threads and by the timer interrupt, and no event is missed. The idle thread runs only while all others wait. See [Threads](threads.md#testing). |
 | `join` | `kernel/tests/join.rs` | A thread waits for the end of another one and gets its result. Every result is dropped once, and no memory is lost. See [Threads](threads.md#testing). |
 | `join_itself` | `kernel/tests/join_itself.rs` | A thread that waits for its own end gives a panic report with its name. |
+| `measurements` | `kernel/tests/measurements.rs` | The [measurements](#measurements) of stacks, of the time with interrupts off and of the context switch cover what the kernel does on purpose. |
 | `wait_with_lock` | `kernel/tests/wait_with_lock.rs` | A thread that waits while it holds a lock gives a panic report with its name. |
 | `yield_with_lock` | `kernel/tests/yield_with_lock.rs` | A thread that yields while it holds a lock gives a panic report with its name. |
 | `thread_end_with_lock` | `kernel/tests/thread_end_with_lock.rs` | A thread that ends while it holds a lock gives a panic report with its name. |
@@ -122,6 +123,20 @@ Each test case may run for 120 seconds. When it fails, the runner prints the rea
 ### Pressing keys
 
 A test case can have a `Setup` that differs from a plain boot: extra QEMU options, or commands for the QEMU monitor. For the commands, the runner listens on a free TCP port on `127.0.0.1` and starts QEMU with its monitor connected to that port. Once the serial output contains a given text, the runner sends the commands: `sendkey` presses a key, and `mce` raises a machine check. This works the same on Linux and Windows.
+
+### Measurements
+
+Test kernels can measure three things with `ferux_core::measure`:
+
+| Function | What it measures |
+|---|---|
+| `stack_use` | How much of its stack each thread has used at most. A new stack is filled with a known value. When the thread has ended, the part from the lowest address on that still has this value was never used. The handlers of device interrupts run on the stack of the thread that they stop, so their part is included. Threads with the same name share an entry, which names the one that used the most. |
+| `take_interrupts_off` | How long interrupts were off, from the moment when code turns them off, or a handler starts, until they are on again. |
+| `take_switches` | How long the context switch takes, from one thread to the next. The choice of the next thread does not count. |
+
+The two times are in cycles of the CPU's time stamp counter. Ferux does not know how long a cycle is, and in QEMU the counter also runs while the host does something else. So these numbers are for reading and comparing, and no test case fails because one of them is large.
+
+The Cargo feature `measurements` turns on the code that measures. Like `qemu-exit`, only the test kernels enable it. The Ferux kernel does not contain this code. The main thread and the idle thread never end, so their stacks are not measured.
 
 ## Testing the release image
 

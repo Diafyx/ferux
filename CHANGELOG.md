@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+Multitasking. Ferux runs several kernel threads that take turns on the CPU core, and the timer switches between them.
+
+### Added
+
+- Kernel threads. `thread::spawn` starts a closure in a thread of its own, with a name and a stack of 64 KiB between two unmapped guard pages. The compiler refuses a closure that borrows local variables, or that has a value which must stay in its thread. If there is not enough memory, the caller gets an error. `JoinHandle::join` waits for the end of the thread and returns the value of its closure.
+- A scheduler that gives all ready threads their turns in a fixed order (round robin). The timer pauses a thread after two ticks, which is between about 10 and 20 ms, so a thread that never gives up the CPU core cannot stop the others. If the timer gives no interrupts, threads change only when one of them yields, waits or ends.
+- Wait queues. A thread that waits for an event uses no CPU time until another thread or an interrupt handler wakes it. If all threads wait, the CPU core sleeps.
+- `thread::sleep` lets a thread wait for at least the given time, while other threads run. If the timer gives no interrupts, a sleep never ends.
+- `sync::Mutex`, a lock for work that takes long. A thread that finds it locked sleeps, and other threads run. Interrupts stay on while it is held. The thread that waited longest gets it next.
+- Checks for mistakes with threads. A thread that yields, waits, sleeps, locks a mutex or ends while it holds a spin lock causes a panic report. So does yielding, waiting, sleeping or locking a mutex with interrupts off or in an interrupt handler, and locking a mutex twice in the same thread.
+- An unmapped guard page below each of the stacks for double faults, non-maskable interrupts and machine checks. Before, a report that needed more than such a stack has would have overwritten other memory of the kernel. The overflow of an exception stack is now reported with the name of the stack. If a report is already running, that report ends early instead.
+- Test kernels for threads, the context switch, preemption, wait queues, sleeping, the mutex and the exception stacks.
+- A stress test in which many threads use memory, locks and wait queues at the same time. It also logs how much of their stacks the threads use, how long interrupts stay off, and how long a context switch takes.
+- The documentation chapters Threads and Locks.
+
+### Changed
+
+- The kernel starts threads at boot, and logs that. It reads the keyboard in a thread of its own.
+- `keyboard::read` lets other threads run while it waits, and panics if threads are not started. The keyboard setup lets other threads run too, if threads are started.
+- After each log line, a thread lets the next one run, if it may wait. Two lines of different threads can have a different order on the serial port and on the screen.
+- A panic report has one more line, with the number and the name of the thread that ran. If the stack of a thread overflows, the report says so.
+
 ## [0.3.0] - 2026-12-28
 
 Memory management. Ferux hands out physical memory, runs on its own page tables, and has a kernel heap.
@@ -93,7 +117,8 @@ The first release. Ferux boots on x86-64 in QEMU with UEFI firmware, writes its 
 - The technical documentation as an mdBook: architecture, building and running, boot and serial output, the framebuffer console, panic reports, testing and releases.
 - The project files: license, notice, contributing guide, code of conduct, security policy, issue forms and the pull request template.
 
-[Unreleased]: https://github.com/Diafyx/ferux/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Diafyx/ferux/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Diafyx/ferux/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Diafyx/ferux/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Diafyx/ferux/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Diafyx/ferux/releases/tag/v0.1.0

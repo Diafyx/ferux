@@ -56,9 +56,10 @@ const CHANNEL_0_RATE_GENERATOR: u8 = 0x34;
 const TICK_LIMIT_CYCLES: u64 = 2_000_000_000;
 
 /// The most cycles that [`poll`] counts between two looks, about 0.3 ms at
-/// 3 GHz. Two looks are normally far closer. A longer gap means that the CPU
-/// core did not run, for example because the host paused a virtual machine.
-/// The virtual timer may have had no time to raise its interrupt either.
+/// 3 GHz. Two looks are normally far closer. A longer gap means that this
+/// code did not run: other threads had their turns, or the host paused a
+/// virtual machine. In the second case, the virtual timer may have had no time
+/// to raise its interrupt either.
 #[cfg(any(target_os = "none", test))]
 const MAX_GAP_CYCLES: u64 = 1_000_000;
 

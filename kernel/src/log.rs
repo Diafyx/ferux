@@ -2,7 +2,7 @@
 //! each, with their level in front:
 //!
 //! ```text
-//! [INFO ] Ferux 0.3.0 booting
+//! [INFO ] Ferux 0.4.0 booting
 //! ```
 
 use core::fmt::{self, Write};

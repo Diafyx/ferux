@@ -439,6 +439,12 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     // which the thread is paused in `switch_point`: only the thread itself uses
     // its stack, and it cannot end before it continues.
     let frame = unsafe { &*frame };
+    // Declared first, so it is dropped last, when this thread continues.
+    #[cfg(all(feature = "measurements", target_os = "none"))]
+    let _time = {
+        let were_enabled = frame.rflags & super::interrupts::INTERRUPT_FLAG != 0;
+        crate::measure::HandlerTime::new(were_enabled)
+    };
     // Read CR2 first, before anything else can fault and change it. A double
     // fault does not set CR2, but a page fault often causes it, for example
     // when a stack overflow leaves no room for the page fault's frame.

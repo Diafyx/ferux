@@ -48,6 +48,8 @@ use super::closure::{Main, try_box};
 use super::context::{self, Context};
 use super::name::Name;
 use super::stack::Stack;
+#[cfg(feature = "measurements")]
+use super::stack_use;
 use super::table::{Id, Table, Waiting};
 use super::{InitError, SpawnError, Thread};
 use crate::cpu::{self, InterruptsOff};
@@ -209,7 +211,22 @@ fn free_finished() {
         // record since then. Nothing continues the thread again, because it is not
         // ready, and the raw pointers that paused threads still have to it are not
         // used any more.
-        drop(unsafe { Box::from_raw(record.cast::<[Record; 1]>().as_ptr()) });
+        let record = unsafe { Box::from_raw(record.cast::<[Record; 1]>().as_ptr()) };
+        #[cfg(feature = "measurements")]
+        let (number, name, bytes) = {
+            let Record {
+                number,
+                name,
+                stack,
+                ..
+            } = &record[0];
+            let contents = stack.as_ref().map_or(&[][..], Stack::contents);
+            (*number, *name, stack_use::used(contents))
+        };
+        drop(record);
+        // After the memory is free, so whoever sees the entry can rely on that.
+        #[cfg(feature = "measurements")]
+        stack_use::record(Thread { number, name }, bytes);
     }
 }
 

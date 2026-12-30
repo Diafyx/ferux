@@ -623,6 +623,12 @@ const CASES: &[Case] = &[
         },
     },
     Case {
+        name: "measurements",
+        kernel: Kernel::Test("measurements"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
         name: "wait_with_lock",
         kernel: Kernel::Test("wait_with_lock"),
         setup: Setup::Plain,

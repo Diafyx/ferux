@@ -25,6 +25,8 @@ pub mod frames;
 #[cfg(any(target_os = "none", test))]
 pub mod heap;
 pub mod keyboard;
+#[cfg(any(all(feature = "measurements", target_os = "none"), test))]
+pub mod measure;
 pub mod panic;
 // The page tables map the kernel image, which only exists in kernel builds.
 // Host builds only compile this module for its unit tests and doc tests.

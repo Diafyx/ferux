@@ -141,7 +141,11 @@ impl Context {
 /// is an interrupt or exception handler.
 pub(super) fn around_switch(off: &InterruptsOff, change: impl FnOnce()) {
     let were_enabled = off.before_switch();
+    #[cfg(all(feature = "measurements", target_os = "none"))]
+    crate::measure::switch_starts();
     change();
+    #[cfg(all(feature = "measurements", target_os = "none"))]
+    crate::measure::switch_ends();
     off.after_switch(were_enabled);
 }
 
@@ -270,6 +274,8 @@ unsafe extern "sysv64" fn start_routine() {
 /// New code has no value of its own for the interrupt state. It always starts
 /// with interrupts on, also if they were off in the code that was paused.
 extern "sysv64" fn first_run(main: extern "sysv64" fn() -> !) -> ! {
+    #[cfg(all(feature = "measurements", target_os = "none"))]
+    crate::measure::switch_ends();
     let off = InterruptsOff::adopt();
     off.after_switch(true);
     drop(off);

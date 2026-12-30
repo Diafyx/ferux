@@ -35,22 +35,30 @@ use core::marker::PhantomData;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(all(feature = "measurements", target_os = "none"))]
+use crate::measure;
 use crate::thread;
 
 /// The RFLAGS bit of the interrupt flag.
 #[cfg(target_os = "none")]
-const INTERRUPT_FLAG: u64 = 1 << 9;
+pub(super) const INTERRUPT_FLAG: u64 = 1 << 9;
 
 /// Disables interrupts on this CPU core.
 ///
 /// Prefer [`without_interrupts`], which turns them back on afterwards if
 /// they were on.
 pub fn disable_interrupts() {
+    #[cfg(all(feature = "measurements", target_os = "none"))]
+    let enabled = interrupts_enabled();
     // SAFETY: `cli` only clears the interrupt flag. It does not read or write
     // memory or the stack, and the kernel runs in ring 0, where it is
     // allowed. The block has no `nomem` option, so the compiler does not move
     // memory accesses from after it to before it.
     unsafe { asm!("cli", options(nostack)) };
+    #[cfg(all(feature = "measurements", target_os = "none"))]
+    if enabled {
+        measure::interrupts_off();
+    }
 }
 
 /// Whether interrupts are enabled on this CPU core.
@@ -159,6 +167,8 @@ pub fn wait_for<R>(mut ready: impl FnMut() -> Option<R>) -> R {
 /// Executes `sti`. Callers check that it is allowed.
 #[cfg(target_os = "none")]
 fn set_interrupt_flag() {
+    #[cfg(feature = "measurements")]
+    measure::interrupts_on();
     // SAFETY: `sti` only sets the interrupt flag, and the kernel runs in ring
     // 0, where it is allowed. An interrupt can run a handler right after it,
     // and then other threads, so the block has no `nomem` option, and the
@@ -376,6 +386,8 @@ impl InterruptsOff {
         store(nesting);
         // The guard is off the count now, so `drop` must not run.
         core::mem::forget(self);
+        #[cfg(feature = "measurements")]
+        measure::interrupts_on();
         // SAFETY: As in `set_interrupt_flag`. Interrupts were on before the
         // first guard, so the IDT is loaded. The CPU takes no interrupt
         // between `sti` and the next instruction, so one that is already

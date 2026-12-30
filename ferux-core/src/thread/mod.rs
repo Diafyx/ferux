@@ -34,6 +34,8 @@ mod result;
 mod scheduler;
 #[cfg(target_os = "none")]
 mod stack;
+#[cfg(any(all(feature = "measurements", target_os = "none"), test))]
+pub(crate) mod stack_use;
 #[cfg(any(all(feature = "thread-tests", target_os = "none"), test))]
 pub mod switch_test;
 #[cfg(any(target_os = "none", test))]

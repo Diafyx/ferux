@@ -7,11 +7,13 @@
 //! ends, or after two ticks of the timer (*preemption*).
 //!
 //! A thread that waits for an event is in a [`WaitQueue`] and gets no turn until it
-//! is woken. If no thread is ready, the *idle thread* lets the CPU core sleep.
+//! is woken. A thread can also sleep for some time. If no thread is ready, the *idle
+//! thread* lets the CPU core sleep.
 //!
 //! - `init` starts threads. The code that calls it becomes the thread "main".
 //! - [`spawn`] starts a thread, and returns a [`JoinHandle`] to wait for its end.
 //! - `yield_now` lets the next thread run.
+//! - `sleep` lets other threads run for some time.
 //! - [`current`] says which thread runs.
 //! - `tick` and `preempt` are for the handlers of device interrupts.
 //!
@@ -43,6 +45,8 @@ mod table;
 mod wait;
 
 use core::fmt;
+#[cfg(target_os = "none")]
+use core::time::Duration;
 
 pub use join::JoinHandle;
 use name::Name;
@@ -222,13 +226,54 @@ pub fn yield_now() {
     scheduler::yield_now();
 }
 
-/// Counts a tick of the timer in the turn of the running thread. The handler of the
-/// timer calls it. It never switches threads, that is done in [`preempt`].
+/// Lets other threads run for at least `duration`, and then returns. This thread
+/// uses no CPU time meanwhile.
+///
+/// The time is counted in ticks of the timer, about 10 ms each. It is rounded up, and
+/// one more tick is added, because a part of the current one has already passed. So a
+/// sleep takes up to two ticks longer than `duration`. Then the thread is ready again,
+/// behind all threads that were ready before. Lost ticks make it even longer, see
+/// [`timer::uptime`](crate::timer::uptime).
+///
+/// A duration of zero does not wait for a tick. It only lets the next thread run, like
+/// [`yield_now`].
+///
+/// If the timer gives no ticks, the sleep never ends, see
+/// [`timer::wait_for_tick`](crate::timer::wait_for_tick).
+///
+/// # Panics
+///
+/// Panics if threads are not started, or if the code may not wait (see
+/// [`cpu::may_wait`](crate::cpu::may_wait)): if a lock is held, if interrupts are off,
+/// or in a handler. This does not depend on the duration, so a mistake shows up early.
+#[cfg(target_os = "none")]
+#[track_caller]
+pub fn sleep(duration: Duration) {
+    scheduler::sleep(duration);
+}
+
+/// Lets other threads run until the next tick of the timer. Call it only if threads
+/// are started and ticks arrive.
+///
+/// # Panics
+///
+/// Panics if the code may not wait, like [`sleep`].
+#[cfg(target_os = "none")]
+#[track_caller]
+pub(crate) fn sleep_until_next_tick() {
+    scheduler::sleep_ticks(1);
+}
+
+/// Counts a tick of the timer in the turn of the running thread, and wakes the
+/// threads whose sleep is over. `now` is the number of ticks so far. The handler of
+/// the timer calls it. It never switches threads, that is done in [`preempt`].
 ///
 /// The scheduler does not know which timer sends the ticks.
-pub(crate) fn tick() {
+pub(crate) fn tick(now: u64) {
     #[cfg(target_os = "none")]
-    scheduler::tick();
+    scheduler::tick(now);
+    #[cfg(not(target_os = "none"))]
+    let _ = now;
 }
 
 /// Lets the next thread run if the turn of the running one is over and another one

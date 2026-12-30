@@ -6,8 +6,8 @@
 //! switch.
 //!
 //! A turn ends in four ways: the thread yields, it waits for an event
-//! ([`wait_until`]) or for the end of another thread, it ends, or the timer says
-//! that the turn is over ([`preempt`]).
+//! ([`wait_until`]), for some time ([`sleep`]) or for the end of another thread, it
+//! ends, or the timer says that the turn is over ([`preempt`]).
 //!
 //! The *idle thread* runs when no other thread is ready. It frees the memory of
 //! threads that have ended, and lets the CPU core sleep.
@@ -43,6 +43,7 @@
 use alloc::boxed::Box;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
+use core::time::Duration;
 
 use super::closure::{Main, try_box};
 use super::context::{self, Context};
@@ -54,7 +55,7 @@ use super::table::{Id, Table, Waiting};
 use super::{InitError, SpawnError, Thread};
 use crate::cpu::{self, InterruptsOff};
 use crate::sync::SpinLock;
-use crate::{paging, stack};
+use crate::{paging, stack, timer};
 
 /// The memory of a thread. Once the table has it, only `context` and `main` change.
 struct Record {
@@ -286,6 +287,38 @@ pub(super) fn wait_until<R>(
     }
 }
 
+/// Lets other threads run for at least `duration`. See [`sleep`](super::sleep).
+#[track_caller]
+pub(super) fn sleep(duration: Duration) {
+    // Also for no time at all, so a mistake shows up early.
+    assert!(
+        is_started(),
+        "a thread must not sleep before threads are started"
+    );
+    if duration.is_zero() {
+        yield_now();
+    } else {
+        sleep_ticks(timer::ticks_to_wait(duration));
+    }
+}
+
+/// Lets other threads run until the timer has sent `ticks` more ticks.
+#[track_caller]
+pub(super) fn sleep_ticks(ticks: u64) {
+    assert!(
+        cpu::may_wait(),
+        "a thread must not wait with a lock held, with interrupts off, or in a handler"
+    );
+    let off = InterruptsOff::new();
+    // No tick can come between this and the switch, because interrupts are off. So
+    // the thread cannot miss the tick that wakes it.
+    let wake_at = timer::ticks().saturating_add(ticks);
+    // A statement of its own, as in `yield_now`.
+    let (from, to) = TABLE.lock().sleep(wake_at);
+    // SAFETY: As in `yield_now`.
+    unsafe { switch(&off, from, to) };
+}
+
 /// Lets other threads run until the thread `id` has ended.
 #[track_caller]
 pub(super) fn wait_for_end(id: Id) {
@@ -335,9 +368,11 @@ fn idle() {
 }
 
 /// Counts a tick of the timer. See [`tick`](super::tick).
-pub(super) fn tick() {
+pub(super) fn tick(now: u64) {
     if is_started() {
-        TABLE.lock().tick();
+        let mut table = TABLE.lock();
+        table.wake_sleeping(now);
+        table.tick();
     }
 }
 

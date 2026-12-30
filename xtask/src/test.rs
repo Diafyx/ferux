@@ -717,6 +717,12 @@ const CASES: &[Case] = &[
         },
     },
     Case {
+        name: "stress",
+        kernel: Kernel::Test("stress"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
         name: "wait_with_lock",
         kernel: Kernel::Test("wait_with_lock"),
         setup: Setup::Plain,

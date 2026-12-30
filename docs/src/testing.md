@@ -99,6 +99,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `measurements` | `kernel/tests/measurements.rs` | The [measurements](#measurements) of stacks, of the time with interrupts off and of the context switch cover what the kernel does on purpose. |
 | `sleep` | `kernel/tests/sleep.rs` | Threads sleep for at least their time and wake in the right order, also next to a busy thread. The idle thread runs while all of them sleep. See [Threads](threads.md#testing). |
 | `sleep_with_lock` | `kernel/tests/sleep_with_lock.rs` | A thread that sleeps while it holds a lock gives a panic report with its name. |
+| `stress` | `kernel/tests/stress.rs` | Many threads do mixed work at the same time. All sums are right, and all memory is free again. See [below](#the-stress-test). |
 | `wait_with_lock` | `kernel/tests/wait_with_lock.rs` | A thread that waits while it holds a lock gives a panic report with its name. |
 | `mutex` | `kernel/tests/mutex.rs` | Threads that share a mutex lose no change, also if they let others run while they hold it. They get it in the order in which they asked for it. See [Locks](locks.md#testing). |
 | `mutex_twice` | `kernel/tests/mutex_twice.rs` | A thread that locks a mutex twice gives a panic report with its name. |
@@ -144,6 +145,24 @@ Test kernels can measure three things with `ferux_core::measure`:
 The two times are in cycles of the CPU's time stamp counter. Ferux does not know how long a cycle is, and in QEMU the counter also runs while the host does something else. So these numbers are for reading and comparing, and no test case fails because one of them is large.
 
 The Cargo feature `measurements` turns on the code that measures. Like `qemu-exit`, only the test kernels enable it. The Ferux kernel does not contain this code. The main thread and the idle thread never end, so their stacks are not measured.
+
+### The stress test
+
+The other test kernels look at one part each. `stress` finds mistakes that show up only when many things happen together. It has several rounds. In each round, some threads do a fixed number of steps, in a random order:
+
+- they use memory on the heap and check its contents later;
+- they start another thread, wait for its end and check its result;
+- they sleep;
+- they send items to other threads through a small buffer, with wait queues, and sometimes wait until the item has arrived;
+- they change shared values behind both kinds of [locks](locks.md).
+
+After each round, the sums of all threads must match. As many bytes of the heap must be in use as after the first round, and not even the stack of one thread may be missing. If a thread makes no progress for 1,000 ticks, the test ends with a message that says which one.
+
+The random numbers have a fixed start value, which is in the log. So every run does the same work, but the order of the threads depends on the timer. Another start value gives other work.
+
+At the end, the log has the [measurements](#measurements): the deepest use of the stacks, the longest time with interrupts off in each round, without the lines of the log itself, and the time for a context switch.
+
+To run it for longer, raise `ROUNDS` in `kernel/tests/stress.rs`, and `TIMEOUT` in `xtask/src/test.rs` if a run then takes more than two minutes.
 
 ## Testing the release image
 

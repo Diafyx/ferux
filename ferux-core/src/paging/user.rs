@@ -1,0 +1,700 @@
+//! The memory of a program: the page tables for the lower half of the address
+//! space, and every frame that they lead to.
+//!
+//! The kernel cannot use this code yet, so only the unit tests build it. It
+//! works on every set of tables that implements [`EditTables`], like the code
+//! for kernel memory in `range`. There are two differences:
+//!
+//! - The addresses come from the file of the program or from the program itself.
+//!   So a wrong address or a wrong number of pages is an error, never a panic.
+//! - Page tables are freed too. A table is freed as soon as its last entry is
+//!   empty, so an address space has only the tables that it needs.
+//!
+//! Every page and every table is open to user mode. Entries for the kernel come
+//! from other functions, which cannot set the bit for that (see `entry`).
+//!
+//! # The TLB
+//!
+//! Nothing here flushes the TLB, because the CPU must not use the tables while
+//! they change. A change needs exclusive access to the [`UserSpace`], so the
+//! compiler refuses it while something else borrows the value.
+
+use core::mem;
+use core::ops::Range;
+
+use super::entry::{ADDRESS, Access, MappedPage, user_leaf, user_table_entry};
+use super::walk::{EditTables, find, shift, table_index};
+use super::{ENTRIES, PAGE_SIZE};
+use crate::frames::{FrameAllocator, OutOfFrames};
+
+/// The addresses that a program can have memory at.
+///
+/// The first 64 KiB are left out, so that a null pointer faults, also with a
+/// small offset. The last page of the lower half is left out, as in Linux: some
+/// CPUs have errors that code at its very end can cause.
+pub(super) const USER_PAGES: Range<u64> = 0x1_0000..0x7fff_ffff_f000;
+
+/// Why pages of a program could not be mapped or unmapped. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Error {
+    /// The request is for no pages.
+    NoPages,
+    /// The address is not at the start of a page.
+    NotAligned,
+    /// Some of the pages are not in [`USER_PAGES`].
+    OutsideRange,
+    /// One of the pages to map is mapped already.
+    AlreadyMapped,
+    /// One of the pages to unmap is not mapped.
+    NotMapped,
+    /// There are not enough free frames for the pages and their page tables.
+    OutOfFrames,
+}
+
+impl From<OutOfFrames> for Error {
+    fn from(_: OutOfFrames) -> Self {
+        Self::OutOfFrames
+    }
+}
+
+/// The page tables for the memory of one program, and that memory.
+///
+/// The tables are the only list of the frames. Dropping the value gives all of
+/// them back to the frame allocator: the pages, then the tables.
+///
+/// Between two calls, this is always true:
+///
+/// - Every entry that is not empty is from [`user_leaf`] or
+///   [`user_table_entry`], and leads to a frame of `frames` that has no other
+///   owner and no other entry.
+/// - Every table except the top-level one has an entry that is not empty.
+pub(super) struct UserSpace<'a, T: EditTables> {
+    tables: T,
+    /// Where the frames for pages and page tables come from, and go back to.
+    frames: &'a FrameAllocator,
+    /// The physical address of the top-level table.
+    root: u64,
+}
+
+impl<'a, T: EditTables> UserSpace<'a, T> {
+    /// Creates an address space that maps nothing. It needs one frame, for the
+    /// top-level table.
+    ///
+    /// # Safety
+    ///
+    /// `tables` must read and write the frames of `frames`, by their physical
+    /// address. The CPU must not use the tables while they change or after the
+    /// value is dropped, and must not keep old translations from them.
+    pub(super) unsafe fn new(tables: T, frames: &'a FrameAllocator) -> Result<Self, OutOfFrames> {
+        let frame = frames.allocate(1, 1)?;
+        let root = frame.physical_address();
+        // From now on, `root` is the only record of the frame.
+        mem::forget(frame);
+        Ok(Self {
+            tables,
+            frames,
+            root,
+        })
+    }
+
+    /// Returns the page that `address` is in, or `None` if it is not mapped.
+    pub(super) fn find(&self, address: u64) -> Option<MappedPage> {
+        find(&self.tables, self.root, address)
+    }
+
+    /// Maps `count` pages from `address` on to new frames, filled with zeros.
+    ///
+    /// On an error, nothing changed: also the page tables that were added for
+    /// the request are gone.
+    pub(super) fn map(&mut self, address: u64, count: usize, access: Access) -> Result<(), Error> {
+        let pages = page_range(address, count)?;
+        // A request that cannot succeed must not take all free frames first.
+        if count > self.frames.counts().free {
+            return Err(Error::OutOfFrames);
+        }
+        if each_page(&pages).any(|page| self.find(page).is_some()) {
+            return Err(Error::AlreadyMapped);
+        }
+        for page in each_page(&pages) {
+            if let Err(error) = self.map_page(page, access) {
+                // None of the pages was mapped before the request. So every
+                // page that is mapped there now belongs to it, and so does every
+                // table on the way that is empty without these pages.
+                self.clear(pages);
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmaps `count` pages from `address` on, and frees their frames and the
+    /// page tables that are empty after that.
+    ///
+    /// On an error, nothing changed.
+    pub(super) fn unmap(&mut self, address: u64, count: usize) -> Result<(), Error> {
+        let pages = page_range(address, count)?;
+        if each_page(&pages).any(|page| self.find(page).is_none()) {
+            return Err(Error::NotMapped);
+        }
+        self.clear(pages);
+        Ok(())
+    }
+
+    /// Maps the page at `address`, which must not be mapped, and adds the page
+    /// tables that it needs. If there is no frame for one of them, the page is
+    /// not mapped, and the tables that were added are left without an entry.
+    fn map_page(&mut self, address: u64, access: Access) -> Result<(), OutOfFrames> {
+        let page = self.frames.allocate(1, 1)?;
+        let mut table = self.root;
+        for level in [4, 3, 2] {
+            let index = table_index(address, level);
+            // SAFETY: `table` is the top-level table, or the table that an entry
+            // of the level above leads to. All of them are frames of `frames`,
+            // which `tables` covers. An index is less than 512.
+            let entry = unsafe { self.tables.read(table, index) };
+            table = if entry == 0 {
+                let frame = self.frames.allocate(1, 1)?;
+                let new = frame.physical_address();
+                // SAFETY: As for the read. The new table is a frame of its own
+                // that holds only zeros, so it maps nothing.
+                unsafe { self.tables.write(table, index, user_table_entry(new)) };
+                // From now on, the entry is the only record of the frame.
+                mem::forget(frame);
+                new
+            } else {
+                entry & ADDRESS
+            };
+        }
+        let entry = user_leaf(page.physical_address(), access);
+        // SAFETY: As for the read. The entry maps a frame that only `page` owns,
+        // and `page` is forgotten below. So no other code uses its memory.
+        unsafe { self.tables.write(table, table_index(address, 1), entry) };
+        mem::forget(page);
+        Ok(())
+    }
+
+    /// Unmaps all pages in `pages` that are mapped, and frees their frames. Then
+    /// it frees every table on the way to them that is empty, except the
+    /// top-level one.
+    fn clear(&mut self, pages: Range<u64>) {
+        // SAFETY: `root` is the top-level table, at level 4. It covers every
+        // address.
+        unsafe { self.clear_table(self.root, 4, pages) };
+    }
+
+    /// The part of [`clear`](Self::clear) for one table and the tables below it.
+    ///
+    /// # Safety
+    ///
+    /// `table` must be a table of this address space at `level`, on the way to
+    /// every address in `pages`.
+    unsafe fn clear_table(&mut self, table: u64, level: u32, pages: Range<u64>) {
+        let size = 1 << shift(level);
+        let mut start = pages.start;
+        while start < pages.end {
+            // The part of `pages` that one entry covers.
+            let end = pages.end.min((start / size + 1) * size);
+            let index = table_index(start, level);
+            // SAFETY: The caller guarantees that this is one of our tables. An
+            // index is less than 512.
+            let entry = unsafe { self.tables.read(table, index) };
+            let target = entry & ADDRESS;
+            if entry != 0 && level > 1 {
+                // SAFETY: The entry covers `start..end`, and leads to a table at
+                // the level below.
+                unsafe { self.clear_table(target, level - 1, start..end) };
+            }
+            // SAFETY: At level 2 and above, `target` is a table, as above.
+            if entry != 0 && (level == 1 || unsafe { self.is_empty(target) }) {
+                // SAFETY: As for the read. An empty entry maps nothing.
+                unsafe { self.tables.write(table, index, 0) };
+                // SAFETY: The entry was the only record of the frame since its
+                // owner was forgotten in `map_page`, and it is empty now, so the
+                // frame is freed once. A table is freed only without entries. The
+                // caller of `new` guarantees that the CPU does not use the tables
+                // or old translations from them, and this module never gives out
+                // access to the memory of a page.
+                unsafe { self.frames.free(target) };
+            }
+            start = end;
+        }
+    }
+
+    /// Whether every entry of a table is empty.
+    ///
+    /// # Safety
+    ///
+    /// `table` must be a table of this address space.
+    unsafe fn is_empty(&self, table: u64) -> bool {
+        // SAFETY: The caller guarantees that this is one of our tables, which
+        // has 512 entries.
+        (0..ENTRIES).all(|index| unsafe { self.tables.read(table, index) } == 0)
+    }
+}
+
+impl<T: EditTables> Drop for UserSpace<'_, T> {
+    fn drop(&mut self) {
+        // Nothing is ever mapped outside this range.
+        self.clear(USER_PAGES);
+        // SAFETY: `new` forgot the owner of the frame, and this is the only place
+        // that frees it. The table is empty, and the caller of `new` guarantees
+        // that the CPU does not use it any more.
+        unsafe { self.frames.free(self.root) };
+    }
+}
+
+/// Returns the addresses of `count` pages from `address` on, if a program can
+/// have memory there.
+fn page_range(address: u64, count: usize) -> Result<Range<u64>, Error> {
+    if count == 0 {
+        return Err(Error::NoPages);
+    }
+    if !address.is_multiple_of(PAGE_SIZE) {
+        return Err(Error::NotAligned);
+    }
+    let end = (count as u64)
+        .checked_mul(PAGE_SIZE)
+        .and_then(|size| address.checked_add(size))
+        .ok_or(Error::OutsideRange)?;
+    if address < USER_PAGES.start || end > USER_PAGES.end {
+        return Err(Error::OutsideRange);
+    }
+    Ok(address..end)
+}
+
+/// The address of each page in `pages`.
+fn each_page(pages: &Range<u64>) -> impl Iterator<Item = u64> + use<> {
+    pages.clone().step_by(PAGE_SIZE as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::super::entry::Cache;
+    use super::super::fixtures::FrameTables;
+    use super::super::walk::visit;
+    use super::*;
+    use crate::frames::fixtures::{TestMemory, filled};
+    use Access::{Executable, ReadOnly, Writable};
+
+    /// Page tables end at a multiple of 2 MiB, tables at level 2 at a multiple
+    /// of 1 GiB, and those at level 3 at a multiple of 512 GiB.
+    const MIB_2: u64 = 1 << 21;
+    const GIB: u64 = 1 << 30;
+    const GIB_512: u64 = 1 << 39;
+
+    type TestSpace<'a> = UserSpace<'a, FrameTables<'a>>;
+
+    fn new_space(memory: &TestMemory) -> Result<TestSpace<'_>, OutOfFrames> {
+        // SAFETY: `FrameTables` reaches all frames of the memory. No CPU uses the
+        // tables.
+        unsafe { UserSpace::new(FrameTables { memory }, &memory.allocator) }
+    }
+
+    /// Memory with `free` frames, and an address space that took one more.
+    fn memory_with(free: usize) -> TestMemory {
+        TestMemory::with_free_frames(free + 1)
+    }
+
+    impl TestSpace<'_> {
+        fn free(&self) -> usize {
+            self.frames.counts().free
+        }
+
+        /// Every page that is mapped, in order.
+        fn pages(&self) -> Vec<MappedPage> {
+            let mut pages = Vec::new();
+            visit(&self.tables, self.root, &mut |page| pages.push(page));
+            pages
+        }
+
+        /// The memory of the page at `address`.
+        fn memory(&mut self, address: u64) -> &mut [u8] {
+            let page = self.find(address).unwrap();
+            // SAFETY: The page is a frame that only this address space owns. The
+            // result borrows it exclusively, so there is no other access.
+            unsafe { self.tables.frame(page.physical) }
+        }
+    }
+
+    /// The addresses of the pages.
+    fn addresses(pages: &[MappedPage]) -> Vec<u64> {
+        pages.iter().map(|page| page.address).collect()
+    }
+
+    /// The number of tables below the top-level one that these pages need.
+    fn tables_for<'a>(pages: impl Iterator<Item = &'a u64> + Clone) -> usize {
+        let parts = |size| {
+            pages
+                .clone()
+                .map(|page| page / size)
+                .collect::<BTreeSet<_>>()
+        };
+        [MIB_2, GIB, GIB_512]
+            .map(|size| parts(size).len())
+            .iter()
+            .sum()
+    }
+
+    #[test]
+    fn pages_are_open_to_user_mode_and_have_the_access_that_was_asked_for() {
+        let memory = memory_with(6);
+        let mut space = new_space(&memory).unwrap();
+        let first = USER_PAGES.start;
+        let rights = [
+            (ReadOnly, false, false),
+            (Writable, true, false),
+            (Executable, false, true),
+        ];
+        for (address, (access, ..)) in (first..).step_by(4096).zip(rights) {
+            assert_eq!(space.map(address, 1, access), Ok(()));
+        }
+        let pages = space.pages();
+        let expected = |address: u64, writable, executable| MappedPage {
+            address,
+            physical: space.find(address).unwrap().physical,
+            size: PAGE_SIZE,
+            writable,
+            executable,
+            // This is true only if the entries at all four levels allow it.
+            user: true,
+            pat_entry: Cache::WriteBack as u8,
+        };
+        let expected: Vec<MappedPage> = (first..)
+            .step_by(4096)
+            .zip(rights)
+            .map(|(address, (_, writable, executable))| expected(address, writable, executable))
+            .collect();
+        assert_eq!(pages, expected);
+    }
+
+    #[test]
+    fn every_page_has_its_own_frame_and_starts_with_zeros() {
+        let memory = memory_with(2 * 7);
+        let mut spaces = [(); 2].map(|()| {
+            let mut space = new_space(&memory).unwrap();
+            space.map(MIB_2, 3, Writable).unwrap();
+            space
+        });
+        let all = [0, 1, 2].map(|page| MIB_2 + page * PAGE_SIZE);
+        let mut value = 0;
+        for space in &mut spaces {
+            for address in all {
+                assert!(filled(space.memory(address), 0));
+                value += 1;
+                space.memory(address).fill(value);
+            }
+        }
+        // The same addresses lead to other memory in the second address space.
+        let mut value = 0;
+        for space in &mut spaces {
+            for address in all {
+                value += 1;
+                assert!(filled(space.memory(address), value), "{address:#x}");
+            }
+        }
+        // A page that is mapped again has nothing of what was there before.
+        let [first, second] = &mut spaces;
+        first.unmap(all[1], 1).unwrap();
+        first.map(all[1], 1, ReadOnly).unwrap();
+        assert!(filled(first.memory(all[1]), 0));
+        assert!(filled(first.memory(all[0]), 1));
+        assert!(filled(second.memory(all[1]), 5));
+    }
+
+    #[test]
+    fn the_range_leaves_out_both_ends() {
+        let lower_half = 1u64 << 47;
+        assert_eq!(USER_PAGES, 64 * 1024..lower_half - PAGE_SIZE);
+    }
+
+    #[test]
+    fn only_addresses_for_programs_can_be_mapped() {
+        let memory = memory_with(8);
+        let mut space = new_space(&memory).unwrap();
+        let (start, end) = (USER_PAGES.start, USER_PAGES.end);
+        let last = end - PAGE_SIZE;
+        // Both numbers of pages are too large for a number of bytes: the first
+        // one wraps around to one page.
+        let too_many = [(1 << 52) + 1, usize::MAX];
+        let refused = [
+            (start, 0, Error::NoPages),
+            (0, 0, Error::NoPages),
+            (start + 1, 1, Error::NotAligned),
+            (start + PAGE_SIZE - 1, 1, Error::NotAligned),
+            (u64::MAX, 1, Error::NotAligned),
+            (0, 1, Error::OutsideRange),
+            (start - PAGE_SIZE, 1, Error::OutsideRange),
+            (start - PAGE_SIZE, 2, Error::OutsideRange),
+            (end, 1, Error::OutsideRange),
+            (last, 2, Error::OutsideRange),
+            (0xffff_8000_0000_0000, 1, Error::OutsideRange),
+            (0xffff_ffff_8000_0000, 1, Error::OutsideRange),
+            // The end is 2^64, and one page more is at 0.
+            (0_u64.wrapping_sub(PAGE_SIZE), 1, Error::OutsideRange),
+            (0_u64.wrapping_sub(PAGE_SIZE), 0x20, Error::OutsideRange),
+            (start, too_many[0], Error::OutsideRange),
+            (start, too_many[1], Error::OutsideRange),
+        ];
+        for (address, count, error) in refused {
+            let context = format!("{address:#x} {count:#x}");
+            assert_eq!(space.map(address, count, Writable), Err(error), "{context}");
+            assert_eq!(space.unmap(address, count), Err(error), "{context}");
+        }
+        assert_eq!((space.pages(), space.free()), (vec![], 8));
+
+        // The first and the last page of the range, which share no table.
+        assert_eq!(space.map(start, 1, Writable), Ok(()));
+        assert_eq!(space.map(last, 1, Writable), Ok(()));
+        assert_eq!(addresses(&space.pages()), [start, last]);
+        assert_eq!(space.free(), 0);
+        assert_eq!(space.unmap(last, 1), Ok(()));
+        assert_eq!(space.unmap(start, 1), Ok(()));
+        assert_eq!((space.pages(), space.free()), (vec![], 8));
+    }
+
+    #[test]
+    fn a_request_for_the_whole_range_takes_no_memory() {
+        let memory = memory_with(8);
+        let mut space = new_space(&memory).unwrap();
+        let all = ((USER_PAGES.end - USER_PAGES.start) / PAGE_SIZE) as usize;
+        for count in [9, all] {
+            let result = space.map(USER_PAGES.start, count, Writable);
+            assert_eq!(result, Err(Error::OutOfFrames));
+            assert_eq!((space.pages(), space.free()), (vec![], 8));
+        }
+        assert_eq!(space.unmap(USER_PAGES.start, all), Err(Error::NotMapped));
+    }
+
+    #[test]
+    fn a_page_that_is_mapped_already_is_an_error() {
+        let memory = memory_with(20);
+        let mut space = new_space(&memory).unwrap();
+        let page = MIB_2;
+        space.map(page, 1, ReadOnly).unwrap();
+        space.memory(page).fill(7);
+        let before = (space.pages(), space.free());
+        // The page is the only one, the first, in the middle, and the last.
+        for (pages_before, count) in [(0, 1), (0, 3), (1, 3), (2, 3)] {
+            let result = space.map(page - pages_before * PAGE_SIZE, count, Writable);
+            assert_eq!(result, Err(Error::AlreadyMapped));
+            assert_eq!((space.pages(), space.free()), before);
+        }
+        assert!(filled(space.memory(page), 7));
+    }
+
+    #[test]
+    fn a_page_that_is_not_mapped_is_an_error() {
+        let memory = memory_with(20);
+        let mut space = new_space(&memory).unwrap();
+        // The page between the two is missing.
+        let hole = MIB_2;
+        space.map(hole - PAGE_SIZE, 1, Writable).unwrap();
+        space.map(hole + PAGE_SIZE, 1, Writable).unwrap();
+        let before = (space.pages(), space.free());
+        // The hole is the only page, the last, in the middle, and the first.
+        for (pages_before, count) in [(0, 1), (1, 2), (1, 3), (0, 2)] {
+            let result = space.unmap(hole - pages_before * PAGE_SIZE, count);
+            assert_eq!(result, Err(Error::NotMapped));
+            assert_eq!((space.pages(), space.free()), before);
+        }
+    }
+
+    /// Lets a request fail at each frame that it takes. The four pages are on
+    /// both sides of the end of a table, at each level.
+    #[test]
+    fn running_out_of_frames_at_any_step_changes_nothing() {
+        // Miri is slow, and the last border is the end of a table at every level.
+        let borders = [MIB_2, GIB, GIB_512];
+        for &border in &borders[if cfg!(miri) { 2 } else { 0 }..] {
+            let start = border - 2 * PAGE_SIZE;
+            let new: Vec<u64> = (0..4).map(|page| start + page * PAGE_SIZE).collect();
+            // First in an empty address space, then with a page that needs some
+            // of the same tables.
+            for neighbor in [None, Some(border - 3 * PAGE_SIZE)] {
+                let old: Vec<u64> = neighbor.into_iter().collect();
+                let needed = 4 + tables_for(old.iter().chain(&new)) - tables_for(old.iter());
+                let taken = old.len() + tables_for(old.iter());
+                for free in 0..=needed {
+                    let memory = memory_with(taken + free);
+                    let mut space = new_space(&memory).unwrap();
+                    for &page in &old {
+                        space.map(page, 1, Writable).unwrap();
+                        space.memory(page).fill(9);
+                    }
+                    let before = (space.pages(), space.free());
+                    assert_eq!(before.1, free);
+                    let result = space.map(start, 4, Executable);
+                    if free == needed {
+                        assert_eq!(result, Ok(()));
+                        assert_eq!(space.free(), 0);
+                        assert_eq!(
+                            addresses(&space.pages()),
+                            [old.clone(), new.clone()].concat()
+                        );
+                    } else {
+                        assert_eq!(result, Err(Error::OutOfFrames));
+                        assert_eq!((space.pages(), space.free()), before, "{free} free");
+                    }
+                    for &page in &old {
+                        assert!(filled(space.memory(page), 9));
+                    }
+                    drop(space);
+                    assert_eq!(memory.allocator.counts().free, taken + free + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_table_is_freed_with_its_last_page() {
+        let memory = memory_with(20);
+        let mut space = new_space(&memory).unwrap();
+        // Two pages in one page table, then one more page each that shares only
+        // the tables from level 2, from level 3 and from level 4 on.
+        let steps = [
+            (MIB_2, 1 + 3),
+            (MIB_2 + 511 * PAGE_SIZE, 1),
+            (2 * MIB_2, 1 + 1),
+            (GIB, 1 + 2),
+            (GIB_512, 1 + 3),
+        ];
+        let mut free = 20;
+        for (page, frames) in steps {
+            space.map(page, 1, Writable).unwrap();
+            free -= frames;
+            assert_eq!(space.free(), free, "{page:#x}");
+        }
+        for (page, frames) in steps.into_iter().rev() {
+            space.unmap(page, 1).unwrap();
+            free += frames;
+            assert_eq!(space.free(), free, "{page:#x}");
+        }
+        assert_eq!((space.pages(), space.free()), (vec![], 20));
+    }
+
+    #[test]
+    fn dropping_an_address_space_gives_everything_back() {
+        let memory = TestMemory::with_free_frames(24);
+        let free = || memory.allocator.counts().free;
+        let mut other = new_space(&memory).unwrap();
+        other.map(MIB_2, 1, Writable).unwrap();
+        other.memory(MIB_2).fill(3);
+        assert_eq!(free(), 24 - 5);
+        for round in 0..3 {
+            let mut space = new_space(&memory).unwrap();
+            space.map(USER_PAGES.start, 1 + round, Writable).unwrap();
+            space.map(GIB_512 - PAGE_SIZE, 2, ReadOnly).unwrap();
+            space
+                .map(USER_PAGES.end - PAGE_SIZE, 1, Executable)
+                .unwrap();
+            assert!(free() < 24 - 5 - 4);
+            drop(space);
+            assert_eq!(free(), 24 - 5);
+        }
+        // The other address space still has its memory.
+        assert!(filled(other.memory(MIB_2), 3));
+        drop(other);
+        assert_eq!(free(), 24);
+    }
+
+    #[test]
+    fn an_address_space_needs_a_frame() {
+        let memory = TestMemory::with_free_frames(1);
+        let space = new_space(&memory).unwrap();
+        assert_eq!(new_space(&memory).err(), Some(OutOfFrames));
+        drop(space);
+        assert!(new_space(&memory).is_ok());
+    }
+
+    /// What the tables should map: the address of each page, and its access.
+    type Model = BTreeMap<u64, Access>;
+
+    /// What a request to map `count` pages should return.
+    fn expected_map(model: &Model, free: usize, address: u64, count: usize) -> Result<(), Error> {
+        let new: Vec<u64> = page_range(address, count)?.step_by(4096).collect();
+        if new.iter().any(|page| model.contains_key(page)) && count <= free {
+            return Err(Error::AlreadyMapped);
+        }
+        let all = model.keys().chain(&new);
+        if count + tables_for(all) - tables_for(model.keys()) > free {
+            return Err(Error::OutOfFrames);
+        }
+        Ok(())
+    }
+
+    /// Maps and unmaps pages in steps that look random but are the same in every
+    /// run, and compares the tables with a simple list after each step.
+    #[test]
+    fn random_steps_match_a_simple_list() {
+        const STEPS: usize = if cfg!(miri) { 25 } else { 5_000 };
+        const FREE: usize = 30;
+        // The limits of the range, and the ends of tables at each level.
+        let places = [USER_PAGES.start, MIB_2, GIB, GIB_512, USER_PAGES.end];
+        let mut seed = 1u64;
+        // A linear congruential generator, with the constants of MMIX.
+        let mut random = |limit: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % limit
+        };
+        let memory = memory_with(FREE);
+        let mut space = new_space(&memory).unwrap();
+        let mut model = Model::new();
+        let mut results = BTreeMap::new();
+        for step in 0..STEPS {
+            let mut address = places[random(5) as usize] + random(8) * PAGE_SIZE - 4 * PAGE_SIZE;
+            if random(20) == 0 {
+                address += 1 + random(PAGE_SIZE - 1);
+            }
+            let count = random(6) as usize;
+            let (expected, result);
+            if random(2) == 0 {
+                let access = [ReadOnly, Writable, Executable][random(3) as usize];
+                expected = expected_map(&model, space.free(), address, count);
+                result = space.map(address, count, access);
+                if result.is_ok() {
+                    model.extend(
+                        each_page(&page_range(address, count).unwrap()).map(|page| (page, access)),
+                    );
+                }
+            } else {
+                expected = page_range(address, count).and_then(|pages| {
+                    let mapped = each_page(&pages).all(|page| model.contains_key(&page));
+                    mapped.then_some(()).ok_or(Error::NotMapped)
+                });
+                result = space.unmap(address, count);
+                if result.is_ok() {
+                    model.retain(|page, _| !page_range(address, count).unwrap().contains(page));
+                }
+            }
+            let context = format!("step {step}: {address:#x} {count}");
+            assert_eq!(result, expected, "{context}");
+            *results.entry(format!("{result:?}")).or_insert(0) += 1;
+
+            let pages = space.pages();
+            assert!(pages.iter().all(|page| page.user), "{context}");
+            let found: Vec<_> = pages
+                .iter()
+                .map(|page| (page.address, page.writable, page.executable))
+                .collect();
+            let listed: Vec<_> = model
+                .iter()
+                .map(|(&page, &access)| (page, access == Writable, access == Executable))
+                .collect();
+            assert_eq!(found, listed, "{context}");
+            let frames: BTreeSet<u64> = pages.iter().map(|page| page.physical).collect();
+            assert_eq!(frames.len(), pages.len(), "{context}");
+            // No frame is lost, and no table stays without an entry.
+            let used = model.len() + tables_for(model.keys());
+            assert_eq!(space.free(), FREE - used, "{context}");
+        }
+        // Success and each of the six errors happened. Under Miri, there are too few
+        // steps for that.
+        assert!(cfg!(miri) || results.len() == 7, "{results:?}");
+        drop(space);
+        assert_eq!(memory.allocator.counts().free, FREE + 1);
+    }
+}

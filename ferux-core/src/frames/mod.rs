@@ -356,7 +356,7 @@ impl FrameAllocator {
     /// value must have been forgotten, and the frame not given back since then.
     /// Nothing may be able to reach its memory any more, also not through a
     /// translation that the CPU has cached.
-    // Only `paging::range` uses it, which host builds do not have.
+    // Only `paging` uses it, in code that host builds do not have.
     #[cfg(any(target_os = "none", test))]
     pub(crate) unsafe fn free(&self, address: u64) {
         let frame = address as usize / FRAME_SIZE;

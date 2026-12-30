@@ -15,6 +15,8 @@ use super::space::AddressSpace;
 use super::walk::{EditTables, Tables, find, table_index};
 use super::{ENTRIES, InitError, MappedPage, PAGE_SIZE};
 use crate::boot::{MemoryKind, MemoryRegion};
+use crate::frames::FRAME_SIZE;
+use crate::frames::fixtures::TestMemory;
 
 /// Page tables in a map from physical address to table. Records every write.
 #[derive(Clone, Default)]
@@ -33,6 +35,46 @@ impl EditTables for FakeTables {
     unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
         self.tables.get_mut(&table).unwrap()[index] = entry;
         self.writes.push((table, index, entry));
+    }
+}
+
+/// Page tables in the frames of a [`TestMemory`].
+pub(super) struct FrameTables<'a> {
+    pub(super) memory: &'a TestMemory,
+}
+
+impl FrameTables<'_> {
+    /// The memory of the frame at `physical`.
+    ///
+    /// # Safety
+    ///
+    /// It must be a frame that the allocator of the memory handed out, and
+    /// nothing else may use the frame while the result is in use.
+    pub(super) unsafe fn frame(&mut self, physical: u64) -> &mut [u8] {
+        let start = self.memory.direct_map().wrapping_add(physical as usize);
+        // SAFETY: The memory of the frame is initialized and lives as long as the
+        // `TestMemory`. The caller guarantees that nothing else uses it.
+        unsafe { core::slice::from_raw_parts_mut(start, FRAME_SIZE) }
+    }
+
+    fn entry(&self, table: u64, index: usize) -> *mut u64 {
+        let offset = table as usize + index * size_of::<u64>();
+        self.memory.direct_map().wrapping_add(offset).cast()
+    }
+}
+
+impl Tables for FrameTables<'_> {
+    unsafe fn read(&self, table: u64, index: usize) -> u64 {
+        // SAFETY: The caller guarantees that this is an entry of a page table. All
+        // of them are frames of the `TestMemory`.
+        unsafe { self.entry(table, index).read() }
+    }
+}
+
+impl EditTables for FrameTables<'_> {
+    unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
+        // SAFETY: As for `read`.
+        unsafe { self.entry(table, index).write(entry) }
     }
 }
 

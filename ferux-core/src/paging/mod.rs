@@ -28,6 +28,9 @@
 //! present, so any access to it causes a page fault. It works before and after
 //! the switch.
 //!
+//! The page tables for the memory of programs are in `user`. The kernel does not
+//! use them yet, so only the unit tests build that code.
+//!
 //! Ferux reaches the tables through the higher-half direct map (HHDM), which
 //! maps physical memory at a fixed offset.
 
@@ -42,6 +45,8 @@ pub mod pages;
 #[cfg(any(target_os = "none", test))]
 mod range;
 mod space;
+#[cfg(test)]
+mod user;
 mod walk;
 
 #[cfg(target_os = "none")]

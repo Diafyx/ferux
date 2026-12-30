@@ -629,6 +629,27 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "sleep",
+        kernel: Kernel::Test("sleep"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "sleep_with_lock",
+        kernel: Kernel::Test("sleep_with_lock"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a thread may sleep after it released a lock\n",
+                "KERNEL PANIC: a thread must not wait with a lock held, ",
+                "  at ",
+                "sleep_with_lock.rs:",
+                "\n  in thread 2 \"careless\"\n",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "wait_with_lock",
         kernel: Kernel::Test("wait_with_lock"),
         setup: Setup::Plain,

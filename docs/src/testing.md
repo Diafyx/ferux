@@ -97,6 +97,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `join` | `kernel/tests/join.rs` | A thread waits for the end of another one and gets its result. Every result is dropped once, and no memory is lost. See [Threads](threads.md#testing). |
 | `join_itself` | `kernel/tests/join_itself.rs` | A thread that waits for its own end gives a panic report with its name. |
 | `measurements` | `kernel/tests/measurements.rs` | The [measurements](#measurements) of stacks, of the time with interrupts off and of the context switch cover what the kernel does on purpose. |
+| `sleep` | `kernel/tests/sleep.rs` | Threads sleep for at least their time and wake in the right order, also next to a busy thread. The idle thread runs while all of them sleep. See [Threads](threads.md#testing). |
+| `sleep_with_lock` | `kernel/tests/sleep_with_lock.rs` | A thread that sleeps while it holds a lock gives a panic report with its name. |
 | `wait_with_lock` | `kernel/tests/wait_with_lock.rs` | A thread that waits while it holds a lock gives a panic report with its name. |
 | `yield_with_lock` | `kernel/tests/yield_with_lock.rs` | A thread that yields while it holds a lock gives a panic report with its name. |
 | `thread_end_with_lock` | `kernel/tests/thread_end_with_lock.rs` | A thread that ends while it holds a lock gives a panic report with its name. |

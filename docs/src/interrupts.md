@@ -8,7 +8,7 @@ This chapter describes how hardware interrupts reach Ferux, and the timer tick, 
 2. The PIC passes the interrupt on to its output, which is wired to the LINT0 pin of the CPU core's local APIC.
 3. The local APIC hands the interrupt to the core, which asks the PIC for its vector: 32.
 4. The core runs the entry stub for vector 32 from the IDT, and `dispatch` passes the interrupt to the timer.
-5. The timer counts the tick, also in the turn of the running [thread](threads.md#when-a-turn-is-over), and runs the tick function, if there is one.
+5. The timer counts the tick, wakes the [threads whose sleep is over](threads.md#sleeping), takes the tick off the turn of the [running thread](threads.md#when-a-turn-is-over), and runs the tick function, if there is one.
 6. `dispatch` sends the PIC an *end-of-interrupt*, so it can report the next interrupt.
 7. The handler does not count as running any more.
 8. If the turn of the running thread is over and another thread is ready, the kernel [switches](threads.md#the-context-switch) to that one. The interrupted thread stays paused here, inside its interrupt, until it is its turn again.
@@ -68,7 +68,7 @@ On some machines the PIT accepts its setup, but its interrupts never arrive. Cod
 [WARN ] The timer gives no interrupts, so the keyboard is not started
 ```
 
-In such a boot, `timer::ticks` and `timer::uptime` stay at 0. Ferux has no other timer to fall back to yet.
+In such a boot, `timer::ticks` and `timer::uptime` stay at 0, and [`thread::sleep`](threads.md#sleeping) never returns. Ferux has no other timer to fall back to yet.
 
 ### Lost ticks
 
@@ -79,7 +79,7 @@ This can happen while the kernel writes to the log, because a lock keeps interru
 - The serial lock is held for a whole line. At 115200 baud, one character takes about 87 microseconds, so a line of more than about 115 characters takes longer than one tick, and a second tick can be due before it is finished. From about 230 characters on, at least one tick is always lost.
 - The console lock is held while a line is drawn on the screen. When the screen is full, this includes [scrolling](console.md#the-console), which can be slow on real hardware.
 
-A lost tick also makes the turn of the running thread longer.
+A lost tick also makes the turn of the running thread longer, and every [sleep](threads.md#sleeping) that has not ended yet.
 
 So the uptime is not an exact clock. How many ticks are lost on real hardware has not been measured yet.
 
@@ -93,7 +93,7 @@ The CPU core sleeps with `hlt` while it has nothing to do, instead of spinning. 
 | `cpu::wait_for(ready)` | Sleeps until `ready` returns a value. It calls `ready` at the start and each time that the code continues after an interrupt, and never sleeps through the interrupt it waits for. |
 | `cpu::idle_forever()` | Sleeps between interrupts, for good. |
 
-They let the whole CPU core sleep, so they are for code that runs before [threads](threads.md) are started. A thread [waits in a queue](threads.md#waiting-for-an-event) instead, so that others can run meanwhile. If all of them wait, the [idle thread](threads.md#the-idle-thread) lets the CPU core sleep.
+They let the whole CPU core sleep, so they are for code that runs before [threads](threads.md) are started. A thread [waits in a queue](threads.md#waiting-for-an-event) or [sleeps](threads.md#sleeping) instead, so that others can run meanwhile. If all of them wait, the [idle thread](threads.md#the-idle-thread) lets the CPU core sleep.
 
 ## Unexpected interrupts
 
@@ -112,4 +112,4 @@ The `timer_missing` test case boots the Ferux kernel in a machine without a PIT 
 
 The `boot` test checks the timer and interrupt lines in the boot log. The runner waits half a second after the last line before it stops QEMU, so about 50 ticks arrive while it checks that no panic report appears.
 
-Unit tests check the PIT divisor, the uptime arithmetic, the time limit of the wait for a tick, the PIC masks and vectors, which values of the local APIC registers are accepted, and which PICs get an end-of-interrupt.
+Unit tests check the PIT divisor, the uptime arithmetic, how many ticks a [sleep](threads.md#sleeping) takes, the time limit of the wait for a tick, the PIC masks and vectors, which values of the local APIC registers are accepted, and which PICs get an end-of-interrupt.

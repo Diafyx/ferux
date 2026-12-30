@@ -9,8 +9,9 @@
 //! because interrupts were off for too long.
 //!
 //! Each tick adds one to the counter that [`ticks`] returns, tells the
-//! scheduler of [`thread`], and then runs the function given to [`init`], if
-//! any. All of this is in the interrupt handler, with interrupts off.
+//! scheduler of [`thread`], which wakes the threads whose sleep is over, and
+//! then runs the function given to [`init`], if any. All of this is in the
+//! interrupt handler, with interrupts off.
 
 #[cfg(target_os = "none")]
 use core::sync::atomic::AtomicBool;
@@ -165,11 +166,12 @@ fn poll(limit: u64, now: impl Fn() -> u64, done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Counts a tick, also in the turn of the running thread, and runs the tick
-/// function. Only the interrupt handler for the timer line calls it.
+/// Counts a tick, also in the turn of the running thread, wakes the threads whose
+/// sleep is over, and runs the tick function. Only the interrupt handler for the
+/// timer line calls it.
 pub(crate) fn tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
-    thread::tick();
+    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    thread::tick(now);
     // Copy the function out, so the lock is not held while it runs.
     let on_tick = *ON_TICK.lock();
     if let Some(on_tick) = on_tick {
@@ -196,6 +198,20 @@ fn uptime_after(ticks: u64) -> Duration {
         (nanos / 1_000_000_000) as u64,
         (nanos % 1_000_000_000) as u32,
     )
+}
+
+/// How many ticks a thread has to wait for, so that at least `duration` passes. For
+/// a very long time, this is the largest number, which is never reached.
+///
+/// The number is rounded up. One more tick is added, because the wait can start
+/// right before a tick. The first one then says nothing about the time that has
+/// passed.
+#[cfg(any(target_os = "none", test))]
+pub(crate) fn ticks_to_wait(duration: Duration) -> u64 {
+    // This cannot overflow, also not for the longest duration.
+    let ticks = (duration.as_nanos() * u128::from(INPUT_NUMERATOR))
+        .div_ceil(u128::from(DIVISOR * INPUT_DENOMINATOR) * 1_000_000_000);
+    u64::try_from(ticks).unwrap_or(u64::MAX).saturating_add(1)
 }
 
 /// The real tick rate, in thousandths of a hertz: 99998 for about
@@ -279,6 +295,62 @@ mod tests {
         assert_eq!(uptime_after(100), Duration::from_nanos(1_000_015_365));
         // After this many ticks the length is a whole number of seconds.
         assert_eq!(uptime_after(INPUT_NUMERATOR), Duration::from_secs(35_796));
+    }
+
+    /// Durations around the length of a tick and around many ticks, and some others.
+    fn durations() -> Vec<Duration> {
+        let mut durations = vec![Duration::from_nanos(1), Duration::from_millis(10)];
+        for ticks in [1, 2, 3, 99, 100, 12_345, INPUT_NUMERATOR] {
+            // Rounded down to a whole nanosecond.
+            let length = uptime_after(ticks);
+            let step = Duration::from_nanos(1);
+            durations.extend([length - step, length, length + step]);
+        }
+        durations
+    }
+
+    #[test]
+    fn a_wait_that_starts_right_before_a_tick_is_long_enough() {
+        for duration in durations() {
+            // Nearly nothing of the first tick is left, so only the others count.
+            let whole = ticks_to_wait(duration) - 1;
+            assert!(uptime_after(whole) >= duration, "{duration:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_has_no_more_ticks_than_needed() {
+        for duration in durations() {
+            let whole = ticks_to_wait(duration) - 1;
+            assert!(uptime_after(whole - 1) < duration, "{duration:?}");
+        }
+    }
+
+    #[test]
+    fn the_ticks_of_a_wait_are_rounded_up() {
+        // A tick takes 11932 * 3 / 3579545 seconds, about 10.00015 ms.
+        let ticks = |nanos| ticks_to_wait(Duration::from_nanos(nanos));
+        assert_eq!(ticks(1), 1 + 1);
+        assert_eq!(ticks(10_000_000), 1 + 1);
+        assert_eq!(ticks(10_000_153), 1 + 1);
+        assert_eq!(ticks(10_000_154), 2 + 1);
+        assert_eq!(ticks(1_000_000_000), 100 + 1);
+        // 35796 seconds are a whole number of ticks.
+        let whole = Duration::from_secs(35_796);
+        assert_eq!(ticks_to_wait(whole), INPUT_NUMERATOR + 1);
+    }
+
+    #[test]
+    fn a_wait_for_no_time_ends_at_the_next_tick() {
+        assert_eq!(ticks_to_wait(Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn a_very_long_wait_never_ends() {
+        assert_eq!(ticks_to_wait(Duration::MAX), u64::MAX);
+        // This still fits.
+        let years = Duration::from_secs(1 << 50);
+        assert!((1 << 56..1 << 57).contains(&ticks_to_wait(years)));
     }
 
     #[test]

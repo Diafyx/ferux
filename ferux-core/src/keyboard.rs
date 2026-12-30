@@ -16,7 +16,7 @@ use crate::port;
 use crate::sync::SpinLock;
 use crate::thread::WaitQueue;
 #[cfg(target_os = "none")]
-use crate::{cpu, pic, timer};
+use crate::{cpu, pic, thread, timer};
 
 /// The data port: reads the output buffer, and sends a byte to the keyboard
 /// or the argument of a controller command.
@@ -146,11 +146,12 @@ pub enum Input {
 /// Sets up the PS/2 controller and the keyboard, and turns on their
 /// interrupt. Call it once, after the timer is started and interrupts are on.
 ///
-/// The mouse port is turned off.
+/// If threads are started, others run while this waits for the devices. The mouse
+/// port is turned off.
 #[cfg(target_os = "none")]
 pub fn init() -> Result<(), Error> {
-    // Every wait below sleeps until the next interrupt and counts ticks, so
-    // without ticks it would never end.
+    // Every wait below sleeps until the next tick and counts ticks, so without
+    // ticks it would never end.
     if !timer::wait_for_tick() {
         return Err(Error::NoTicks);
     }
@@ -242,7 +243,7 @@ trait Machine {
     fn write_data(&self, byte: u8);
     /// The number of timer ticks so far.
     fn ticks(&self) -> u64;
-    /// Sleeps until the next interrupt.
+    /// Sleeps until the next tick.
     fn sleep(&self);
 }
 
@@ -280,7 +281,13 @@ impl Machine for Hardware {
     }
 
     fn sleep(&self) {
-        cpu::wait_for_interrupt();
+        if thread::current().is_some() {
+            thread::sleep_until_next_tick();
+        } else {
+            // It may be the interrupt of another device. Then the setup only looks
+            // at the status once more.
+            cpu::wait_for_interrupt();
+        }
     }
 }
 
@@ -372,7 +379,7 @@ fn wait_until_ready(machine: &impl Machine) -> Result<(), Error> {
 }
 
 /// Waits up to `ticks` timer ticks until `ready` accepts the status. Looks
-/// once per interrupt and sleeps in between, so the ticks keep arriving.
+/// once per tick and sleeps in between.
 ///
 /// Reads the ticks before the status. Other threads can run between the two, for
 /// longer than the limit. So the last look at the status must come after the limit.

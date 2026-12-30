@@ -1,10 +1,10 @@
 //! The bookkeeping of threads: what each one does now, and whose turn is next.
 //!
 //! All threads are in one [`Table`], each in a slot of its own. A slot is in at
-//! most one list at a time: the ready threads, the finished ones, the free slots,
-//! or the threads that wait for the same event ([`Waiting`]). A list needs no
-//! memory of its own, because each slot has the number of the next one. So moving a
-//! thread from one list to another never allocates or frees memory, and an
+//! most one list at a time: the ready threads, the sleeping ones, the finished ones,
+//! the free slots, or the threads that wait for the same event ([`Waiting`]). A list
+//! needs no memory of its own, because each slot has the number of the next one. So
+//! moving a thread from one list to another never allocates or frees memory, and an
 //! interrupt handler may do it. Only [`Table::reserve`] and
 //! [`Table::reserve_first`] allocate.
 //!
@@ -41,8 +41,8 @@ enum State {
     Ready,
     /// It runs on the CPU core. Its slot is in no list.
     Running,
-    /// It waits for an event, in a list [`Waiting`]. It gets no turn until it is
-    /// woken.
+    /// It waits for an event, in a list [`Waiting`], or for a tick of the timer, in
+    /// the list `sleeping`. It gets no turn until it is woken.
     Blocked,
     /// It is the idle thread, and another thread runs. Its slot is in no list.
     Idle,
@@ -68,13 +68,16 @@ struct Slot<T> {
     number: u64,
     /// The slot of the thread that waits for the end of this one, if there is one.
     joining: Option<usize>,
+    /// The tick that wakes the thread. It means something only in the list
+    /// `sleeping`.
+    wake_at: u64,
     /// The number of the next slot in the same list.
     next: Option<usize>,
     /// The thread, unless the slot is free.
     thread: Option<T>,
 }
 
-/// A list of slots. New ones go to the end, and the first one is taken out.
+/// A list of slots. The first one is taken out.
 struct List {
     first: Option<usize>,
     last: Option<usize>,
@@ -90,12 +93,20 @@ impl List {
 
     /// Puts slot `number`, which must be in no list, at the end.
     fn push<T>(&mut self, slots: &mut [Slot<T>], number: usize) {
-        slots[number].next = None;
-        match self.last {
-            Some(last) => slots[last].next = Some(number),
-            None => self.first = Some(number),
+        self.insert(slots, self.last, number);
+    }
+
+    /// Puts slot `number`, which must be in no list, behind slot `previous` of this
+    /// list, or at the start if that is `None`.
+    fn insert<T>(&mut self, slots: &mut [Slot<T>], previous: Option<usize>, number: usize) {
+        let next = match previous {
+            Some(previous) => slots[previous].next.replace(number),
+            None => self.first.replace(number),
+        };
+        slots[number].next = next;
+        if next.is_none() {
+            self.last = Some(number);
         }
-        self.last = Some(number);
     }
 
     /// Takes out the first slot, and returns its number.
@@ -127,6 +138,9 @@ pub(super) struct Table<T> {
     slots: Vec<Slot<T>>,
     /// The threads that wait for their turn. The first one is next.
     ready: List,
+    /// The threads that wait for a tick of the timer. The one that is woken first is
+    /// first.
+    sleeping: List,
     /// The threads that have ended.
     finished: List,
     /// The slots without a thread.
@@ -148,6 +162,7 @@ impl<T: Copy> Table<T> {
         Self {
             slots: Vec::new(),
             ready: List::new(),
+            sleeping: List::new(),
             finished: List::new(),
             free: List::new(),
             running: None,
@@ -268,6 +283,41 @@ impl<T: Copy> Table<T> {
         threads
     }
 
+    /// Lets the running thread sleep until the tick `wake_at`, and starts the turn of
+    /// the next one. Returns the two threads, in this order. A tick that is over
+    /// already means the next call of [`wake_sleeping`](Self::wake_sleeping).
+    ///
+    /// This looks at all threads that sleep and are woken before this one.
+    ///
+    /// # Panics
+    ///
+    /// Panics in the same cases as [`block`](Self::block).
+    pub(super) fn sleep(&mut self, wake_at: u64) -> (T, T) {
+        let (running, threads) = self.block_running();
+        self.slots[running].wake_at = wake_at;
+        let (mut previous, mut next) = (None, self.sleeping.first);
+        // Behind the threads with the same tick, because they came first.
+        while let Some(number) = next
+            && self.slots[number].wake_at <= wake_at
+        {
+            (previous, next) = (next, self.slots[number].next);
+        }
+        self.sleeping.insert(&mut self.slots, previous, running);
+        threads
+    }
+
+    /// Puts every sleeping thread whose tick has come behind all threads that are
+    /// ready. `now` is the number of ticks so far. This looks only at these threads
+    /// and at the next one.
+    pub(super) fn wake_sleeping(&mut self, now: u64) {
+        while let Some(first) = self.sleeping.first
+            && self.slots[first].wake_at <= now
+        {
+            self.sleeping.pop(&mut self.slots);
+            self.change(first, State::Blocked, State::Ready);
+        }
+    }
+
     /// Lets the running thread wait for the end of the thread `id`, and starts the
     /// turn of the next one. Returns the two threads, in this order. If the thread
     /// `id` has ended already, nothing changes.
@@ -292,8 +342,8 @@ impl<T: Copy> Table<T> {
     }
 
     /// Blocks the running thread, and starts the turn of the next one. Returns the
-    /// slot of the blocked thread, which the caller has to remember, and the two
-    /// threads.
+    /// slot of the blocked thread, which the caller has to put in a list or to
+    /// remember, and the two threads.
     fn block_running(&mut self) -> (usize, (T, T)) {
         assert!(!self.idle_runs(), "the idle thread must not wait");
         let running = self.running.expect("a thread is running");
@@ -356,6 +406,7 @@ impl<T: Copy> Table<T> {
                 state: State::Free,
                 number,
                 joining: None,
+                wake_at: 0,
                 next: None,
                 thread: None,
             });
@@ -389,9 +440,9 @@ impl<T: Copy> Table<T> {
 
     /// Changes the state of slot `number`, and puts the slot where that state
     /// belongs. The slot must be out of its old list already. All changes go
-    /// through here, so the state and the list always match. Only the list of a
-    /// blocked thread is not in the table, so [`block`](Self::block) puts it there. A
-    /// thread that waits for the end of another one is in no list.
+    /// through here, so the state and the list always match. Only a blocked thread is
+    /// put in its list by [`block`](Self::block) or [`sleep`](Self::sleep). A thread
+    /// that waits for the end of another one is in no list.
     fn change(&mut self, number: usize, from: State, to: State) {
         let slot = &mut self.slots[number];
         assert!(slot.state == from, "a thread has the wrong state");
@@ -461,6 +512,8 @@ mod tests {
         finished: VecDeque<u64>,
         /// The threads that wait, for each of two events.
         waiting: [VecDeque<u64>; 2],
+        /// The threads that sleep, with the tick that wakes them.
+        sleeping: Vec<(u64, u64)>,
         /// The idle thread, if there is one.
         idle: Option<u64>,
     }
@@ -482,7 +535,10 @@ mod tests {
             assert_eq!(running.state, State::Running);
             assert_eq!((running.next, running.thread), (None, Some(self.running)));
             assert_eq!(table.ticks_left, self.ticks_left);
-            let mut others = ready.len() + finished.len() + free.len();
+            let sleeping = threads(table, &table.sleeping, State::Blocked);
+            let expected = self.sleeping.iter().map(|&(_, thread)| Some(thread));
+            assert!(sleeping.iter().copied().eq(expected));
+            let mut others = ready.len() + sleeping.len() + finished.len() + free.len();
             for (list, expected) in waiting.iter().zip(&self.waiting) {
                 let blocked = threads(table, &list.0, State::Blocked);
                 assert!(blocked.iter().flatten().eq(expected));
@@ -699,6 +755,80 @@ mod tests {
         assert_eq!(table.next_turn(), Some((1, 2)));
     }
 
+    /// The ready threads, the next one first.
+    fn ready(table: &Table<u64>) -> Vec<u64> {
+        let ready = threads(table, &table.ready, State::Ready);
+        ready.into_iter().flatten().collect()
+    }
+
+    #[test]
+    fn sleeping_threads_wake_in_the_order_of_their_times() {
+        // The first thread to sleep is the last, the first or a middle one to wake.
+        for times in [[30, 20, 10], [10, 20, 30], [20, 30, 10], [30, 10, 20]] {
+            let mut table = table_with_idle(3);
+            // The main thread is the last one that runs.
+            assert_eq!(table.next_turn(), Some((0, 2)));
+            for time in times {
+                table.sleep(time);
+            }
+            for now in 0..40 {
+                let before = ready(&table);
+                table.wake_sleeping(now);
+                let mut expected = before;
+                let woken = times.iter().position(|&time| time == now);
+                expected.extend(woken.map(|index| index as u64 + 2));
+                assert_eq!(ready(&table), expected, "times {times:?}, tick {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn threads_with_the_same_time_wake_together_in_the_order_in_which_they_came() {
+        let mut table = table_with_idle(5);
+        assert_eq!(table.next_turn(), Some((0, 2)));
+        for time in [7, 9, 7, 5, 7] {
+            table.sleep(time);
+        }
+        table.wake_sleeping(6);
+        assert_eq!(ready(&table), [5]);
+        table.wake_sleeping(7);
+        assert_eq!(ready(&table), [5, 2, 4, 6]);
+        table.wake_sleeping(8);
+        assert_eq!(ready(&table), [5, 2, 4, 6]);
+        table.wake_sleeping(9);
+        assert_eq!(ready(&table), [5, 2, 4, 6, 3]);
+    }
+
+    #[test]
+    fn a_sleeping_thread_gets_no_turn_until_its_time() {
+        let mut table = table_with_idle(0);
+        assert_eq!(table.sleep(3), (0, 1));
+        for now in 0..3 {
+            table.wake_sleeping(now);
+            table.tick();
+            assert_eq!(table.preempt(), None);
+        }
+        table.wake_sleeping(3);
+        // It replaces the idle thread at once.
+        assert_eq!(table.preempt(), Some((1, 0)));
+        // It can sleep again. This tick is over already, so the next look wakes it.
+        assert_eq!(table.sleep(1), (0, 1));
+        table.wake_sleeping(4);
+        assert_eq!(table.preempt(), Some((1, 0)));
+        // The largest number is never reached.
+        assert_eq!(table.sleep(u64::MAX), (0, 1));
+        table.wake_sleeping(u64::MAX - 1);
+        assert_eq!(table.preempt(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "the idle thread must not wait")]
+    fn the_idle_thread_cannot_sleep() {
+        let mut table = table_with_idle(0);
+        table.sleep(1);
+        table.sleep(1);
+    }
+
     #[test]
     fn the_idle_thread_runs_only_if_no_other_thread_is_ready() {
         let mut table = table_with_idle(1);
@@ -830,9 +960,11 @@ mod tests {
         };
         let mut started = IDLE;
         let mut idle_turns = 0;
+        let mut now = 0;
+        let mut most_sleeping = 0;
         for _ in 0..ROUNDS {
             let idle_runs = model.running == IDLE;
-            match random(9) {
+            match random(11) {
                 0 if table.slots.len() < MOST || !model.finished.is_empty() => {
                     started += 1;
                     assert_eq!(spawn(&mut table), started);
@@ -847,7 +979,12 @@ mod tests {
                 }
                 2 => assert_eq!(table.take_finished(), model.finished.pop_front()),
                 3 => {
+                    now += 1;
+                    table.wake_sleeping(now);
                     table.tick();
+                    let due = model.sleeping.partition_point(|&(time, _)| time <= now);
+                    let woken = model.sleeping.drain(..due).map(|(_, thread)| thread);
+                    model.ready.extend(woken);
                     model.ticks_left = model.ticks_left.saturating_sub(1);
                 }
                 4 if model.ticks_left > 0 && !idle_runs => assert_eq!(table.preempt(), None),
@@ -860,11 +997,23 @@ mod tests {
                     model.running = next;
                     model.ticks_left = TURN_TICKS;
                 }
-                7 => {
+                7 | 9 => {
                     let event = random(2);
                     let woken = model.waiting[event].pop_front();
                     assert_eq!(table.wake(&mut waiting[event]), woken.is_some());
                     model.ready.extend(woken);
+                }
+                8 if !idle_runs => {
+                    // Often the same tick for several threads, and sometimes one that
+                    // is over.
+                    let time = (now + random(8) as u64).saturating_sub(1);
+                    let next = model.ready.pop_front().unwrap_or(IDLE);
+                    assert_eq!(table.sleep(time), (model.running, next));
+                    model.sleeping.push((time, model.running));
+                    // This keeps the order of equal ones.
+                    model.sleeping.sort_by_key(|&(time, _)| time);
+                    model.running = next;
+                    model.ticks_left = TURN_TICKS;
                 }
                 choice => {
                     let expected = model.ready.pop_front().map(|next| {
@@ -884,8 +1033,10 @@ mod tests {
                 }
             }
             idle_turns += usize::from(!idle_runs && model.running == IDLE);
+            most_sleeping = most_sleeping.max(model.sleeping.len());
             model.check(&table, &waiting);
         }
+        assert!(most_sleeping >= 5, "too few sleep: {most_sleeping}");
         assert!(started > ROUNDS as u64 / 20, "too few threads: {started}");
         assert!(
             idle_turns > ROUNDS / 100,

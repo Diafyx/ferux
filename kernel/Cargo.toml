@@ -260,6 +260,16 @@ harness = false
 test = false
 
 [[test]]
+name = "sleep"
+harness = false
+test = false
+
+[[test]]
+name = "sleep_with_lock"
+harness = false
+test = false
+
+[[test]]
 name = "wait_with_lock"
 harness = false
 test = false

@@ -15,6 +15,7 @@ A thread can give up the CPU core by itself. If it does not, the [timer](#when-a
 | `JoinHandle::number()` | Returns the number of the thread. |
 | `thread::yield_now()` | Lets the next thread run. Returns when it is the turn of this thread again, or at once if no other thread is ready. |
 | `WaitQueue::wait_until(check)` | Lets other threads run until `check` returns a value. See [Waiting for an event](#waiting-for-an-event). |
+| `thread::sleep(duration)` | Lets other threads run for at least this time. See [Sleeping](#sleeping). |
 | `thread::wait_forever()` | Lets other threads run, for good. |
 | `thread::current()` | Returns the number and the name of the running thread. In an interrupt handler, this is the thread that was interrupted. |
 
@@ -41,7 +42,7 @@ The same rules hold for the value that the closure returns, because it goes to t
 
 ### When a thread may yield or wait
 
-`yield_now`, `wait_until` and `join` panic if a lock is held, if interrupts are off, and inside a handler, because then `cpu::may_wait` is false (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Another thread could otherwise wait for a lock forever, because the thread that holds it is paused. The check does not depend on whether another thread is ready. So a mistake shows up in the first test, and not only when many threads run. In the same way, `wait_until` and `join` panic even if there is nothing left to wait for.
+`yield_now`, `wait_until`, `sleep` and `join` panic if a lock is held, if interrupts are off, and inside a handler, because then `cpu::may_wait` is false (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Another thread could otherwise wait for a lock forever, because the thread that holds it is paused. The check does not depend on whether another thread is ready. So a mistake shows up in the first test, and not only when many threads run. In the same way, `wait_until`, `sleep` and `join` panic even if there is nothing left to wait for.
 
 ## The order of the threads
 
@@ -50,13 +51,13 @@ A thread is in one of these states:
 | State | Meaning | What comes next |
 |---|---|---|
 | Ready | It waits for its turn. | The scheduler picks it: running |
-| Running | The CPU core runs it. There is exactly one such thread. | It yields, or its turn is over: ready. It waits for an event: blocked. Its closure returns: finished |
-| Blocked | It waits for an event. | It is woken: ready |
+| Running | The CPU core runs it. There is exactly one such thread. | It yields, or its turn is over: ready. It waits for an event or sleeps: blocked. Its closure returns: finished |
+| Blocked | It waits for an event, or it sleeps. | It is woken: ready |
 | Finished | It has ended, but its memory is not free yet. | The idle thread or the next `spawn` frees it. |
 
 All ready threads are in one line. A thread that becomes ready goes to the end, and the scheduler always takes the first one. This is called *round robin*. With `n` threads that are ready or running, a thread waits for at most `n - 1` turns of others, so none is forgotten. There are no priorities.
 
-The threads are in one table, and each has a slot there. The line of ready threads, that of finished ones and the queues of waiting threads need no memory of their own, because each slot has the number of the next one. So a thread can move from one line to another without the heap, and an interrupt handler can wake it. Only `init` and `spawn` allocate. A slot is used again after its thread has been freed.
+The threads are in one table, and each has a slot there. The line of ready threads, those of sleeping and of finished ones, and the queues of waiting threads need no memory of their own, because each slot has the number of the next one. So a thread can move from one line to another without the heap, and an interrupt handler can wake it. Only `init` and `spawn` allocate. A slot is used again after its thread has been freed.
 
 The table is in `table.rs`, which forbids `unsafe` code. A mistake there can give a wrong order or a panic, but no access to wrong memory. `scheduler.rs` connects the table with the memory of the threads and has the `unsafe` code.
 
@@ -67,7 +68,7 @@ One lock protects the table. It is released before each switch, but interrupts s
 The timer pauses a thread that does not give up the CPU core. This is called *preemption*. It works like this:
 
 1. Each thread starts with a full turn of 2 ticks when it continues. It does not matter how much of its last turn it used.
-2. The handler of each [timer interrupt](interrupts.md#the-path-of-a-timer-interrupt) takes one tick off. The scheduler only learns that a tick has passed, not where it came from.
+2. The handler of each [timer interrupt](interrupts.md#the-path-of-a-timer-interrupt) takes one tick off. The scheduler only learns the number of ticks so far, not where they come from.
 3. At the end of a device interrupt, the kernel checks whether the running thread has ticks left. If it has none and another thread is ready, the kernel switches. This can be the interrupt of any device, not only of the timer.
 4. The interrupted thread goes to the end of the line, as if it had yielded.
 5. When it is its turn again, the interrupt returns, and the thread continues at the next instruction.
@@ -82,7 +83,7 @@ A turn can start right before a tick, so 2 ticks are between about 10 and 20 ms.
 - **Exception handlers.** The code that they interrupt continues first. A breakpoint can stop code that holds a lock, so an exception never switches threads, also when the turn is over.
 - **Interrupt handlers.** The switch comes after the handler has ended.
 
-On a machine whose timer [gives no interrupts](interrupts.md#a-timer-that-gives-no-interrupts), threads only take turns when they give up the CPU core by themselves.
+On a machine whose timer [gives no interrupts](interrupts.md#a-timer-that-gives-no-interrupts), threads only take turns when they give up the CPU core by themselves, and a [sleep](#sleeping) never ends.
 
 ### Data that threads share
 
@@ -124,6 +125,21 @@ The check runs with interrupts off, so it should be short. It may take locks, bu
 
 `wait_until` also panics if threads are not started, because then no other thread could run meanwhile.
 
+### Sleeping
+
+`thread::sleep` lets other threads run until some time has passed. The time is counted in ticks of the [timer](interrupts.md#the-timer), about 10 ms each:
+
+1. The duration is divided by the real length of a tick and rounded up.
+2. One more tick is added. A sleep can start right before a tick, and this tick then says nothing about the time that has passed.
+3. The thread goes into the line of sleeping threads. It is in the order of the ticks at which the threads are woken. Threads with the same tick stay in the order in which they came.
+4. At each tick, the handler of the timer looks at the first thread in this line. If its tick has come, the thread goes to the end of the line of ready threads, and the handler looks at the next one.
+
+So the work at a tick does not grow with the number of threads that sleep on. The search for the right place in the line is done by the thread that goes to sleep, with interrupts off.
+
+A sleep takes at least the given time, and up to two ticks longer. After that, the thread waits for its turn like every other one. [Lost ticks](interrupts.md#lost-ticks) make a sleep longer, never shorter. A sleep of zero does not wait for a tick: it does the same as `yield_now`. A very long one, of more ticks than a 64-bit number can count, never ends.
+
+`sleep` panics in the same cases as `wait_until`, also for a duration of zero.
+
 ### Waiting for the end of a thread
 
 `spawn` returns a `JoinHandle`. Its function `join` waits until the thread has ended, and returns the value of the closure. If the thread has ended already, `join` returns at once.
@@ -142,13 +158,13 @@ If every other thread waits, the *idle thread* runs. It is the only thread that 
 1. It frees the memory of threads that have ended, one at a time.
 2. It turns interrupts off, checks that there is nothing more to free, and lets the CPU core sleep until the next interrupt. The CPU takes no interrupt between the instruction that turns interrupts on and the one that sleeps, so the core never sleeps through one.
 
-If an interrupt handler wakes a thread while the idle thread runs, that thread runs at the end of the interrupt, without waiting for a tick.
+If an interrupt handler, also that of the timer, wakes a thread while the idle thread runs, that thread runs at the end of the interrupt, without waiting for a tick.
 
 The idle thread must never wait, because there would be no thread left to run. So it runs no code of others: a thread that has ended has already dropped its closure and all of its values.
 
 ### Functions that let the whole CPU core sleep
 
-`cpu::wait_for`, `cpu::wait_for_interrupt` and `cpu::idle_forever` let the CPU core sleep and not only the thread. The other threads run once the turn of the sleeping thread is over, but it uses up each of its turns asleep. They are for code that runs before threads are started. Two places still sleep like this while threads run: the setup of the [keyboard](keyboard.md) during the boot, which checks the controller after every interrupt, and test kernels.
+`cpu::wait_for`, `cpu::wait_for_interrupt` and `cpu::idle_forever` let the CPU core sleep and not only the thread. The other threads run once the turn of the sleeping thread is over, but it uses up each of its turns asleep. They are for code that runs before threads are started. Once threads run, only test kernels still use them.
 
 ## The end of a thread
 
@@ -254,12 +270,13 @@ With several CPU cores, a second core must not continue code before the first co
 | `wait_queue` | One thread sends 10,000 numbers to another one through a buffer for four, with two queues. Every number arrives once and in order. A tick that is due right after a check has failed still wakes the thread. The timer interrupt wakes the main thread 20 times while the idle thread runs. Three threads wait for one event: if they are woken too early, they wait again, and later one call wakes all of them. The idle thread frees the memory of a thread that has ended. |
 | `join` | A result arrives if the thread ends before the wait begins, also when its memory is free already, and if it ends later. Every result is dropped once: by the thread if the handle is gone at its end, and otherwise with the handle. More than 400 threads run in groups, where each one waits for the one before. All sums are right, and all memory is free again after each group. |
 | `join_itself` | A thread that waits for its own end causes a panic report with its name. |
-| `yield_with_lock`, `wait_with_lock`, `thread_end_with_lock` | A thread that yields or waits with a lock held, or ends with one, causes a panic report with its name. |
+| `sleep` | Before the timer runs, a sleep of zero lets another thread run and returns. Six threads sleep for 100 to 500 ms, started in a mixed order. The uptime grows by at least the time of each one, they wake in the order of their times, and the idle thread runs while all of them sleep. On a busy computer, some threads may start too late to say which order is right. Then the test starts them again. A sleeping thread also wakes if another one never gives up the CPU core. |
+| `yield_with_lock`, `wait_with_lock`, `sleep_with_lock`, `thread_end_with_lock` | A thread that yields, waits or sleeps with a lock held, or ends with one, causes a panic report with its name. |
 | `thread_stack_overflow` | A function that calls itself without end in a thread gives a double fault report. It says that the stack of a thread overflowed, and has the name of that thread. |
 | `context_switch` | 10,000 switches to a second stack and back. Before each one, the six registers get new values, and after it every one must have its value, on both stacks. RSP + 8 is a multiple of 16 at the first instruction of the function given to the new stack. Then code on both stacks takes turns, with interrupts on in one and off in the other, and each has its own state after every switch. On the new stack, a lock can be taken and released, timer ticks arrive, and a breakpoint returns. The stack has a guard page on each side, its memory is free again at the end, and a stack without memory is an error. At the end, a breakpoint function tries to switch, which must panic. |
 
 `context_switch` has no scheduler. Like `preemption_registers`, it uses `ferux_core::thread::switch_test`, which the Cargo feature `thread-tests` turns on.
 
-Unit tests check the table of threads: the order, that a thread waits for one turn of each thread ahead of it, and that slots are used again but numbers are not. They also check that a turn ends after two ticks, that a thread alone runs on, that each thread starts with a full turn, and that threads which are always ready get equally many turns, with a difference of at most one. For waiting, they check that a blocked thread gets no turn, that the one that waits longest is woken first, and that the idle thread runs only if no other thread is ready, gives way at once, and can neither wait nor end. For `join`, they check that the end of a thread wakes the one that waits for it, and that a thread that has ended is not mixed up with the next one in its slot. Others check that a result is taken or dropped once, also when two threads give up their shares at the same time. One test makes about 20,000 steps in an order that looks random but is the same in every run, and compares the table with plain lists after each one. Other unit tests check that a closure is run or dropped exactly once, how names are cut, the first contents of a stack, that paused code continues only once, and the saved interrupt state. All of them also run [under Miri](testing.md#unit-tests-under-miri), one with fewer steps. Two more unit tests run on the host: one does the switch itself and compares the registers, and one tries the loop of `preemption_registers`. Miri cannot run them, because they need assembly.
+Unit tests check the table of threads: the order, that a thread waits for one turn of each thread ahead of it, and that slots are used again but numbers are not. They also check that a turn ends after two ticks, that a thread alone runs on, that each thread starts with a full turn, and that threads which are always ready get equally many turns, with a difference of at most one. For waiting, they check that a blocked thread gets no turn, that the one that waits longest is woken first, and that the idle thread runs only if no other thread is ready, gives way at once, and can neither wait, sleep nor end. For sleeping, they check that threads wake in the order of their times and not too early, also if several have the same time, and that a thread whose time is never reached sleeps on. For `join`, they check that the end of a thread wakes the one that waits for it, and that a thread that has ended is not mixed up with the next one in its slot. Others check that a result is taken or dropped once, also when two threads give up their shares at the same time. One test makes about 20,000 steps in an order that looks random but is the same in every run, and compares the table with plain lists after each one. Other unit tests check that a closure is run or dropped exactly once, how names are cut, the first contents of a stack, that paused code continues only once, and the saved interrupt state. All of them also run [under Miri](testing.md#unit-tests-under-miri), one with fewer steps. Two more unit tests run on the host: one does the switch itself and compares the registers, and one tries the loop of `preemption_registers`. Miri cannot run them, because they need assembly.
 
 The examples in the code documentation of `spawn` check that a closure with an `Rc`, with the guard of a lock or with a borrowed variable does not compile.

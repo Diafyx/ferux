@@ -42,7 +42,7 @@ The same rules hold for the value that the closure returns, because it goes to t
 
 ### When a thread may yield or wait
 
-`yield_now`, `wait_until`, `sleep` and `join` panic if a lock is held, if interrupts are off, and inside a handler, because then `cpu::may_wait` is false (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Another thread could otherwise wait for a lock forever, because the thread that holds it is paused. The check does not depend on whether another thread is ready. So a mistake shows up in the first test, and not only when many threads run. In the same way, `wait_until`, `sleep` and `join` panic even if there is nothing left to wait for.
+`yield_now`, `wait_until`, `sleep` and `join` panic if a spin lock is held, if interrupts are off, and inside a handler, because then `cpu::may_wait` is false (see [Locks and interrupts](locks.md#locks-and-interrupts)). Another thread could otherwise wait for a lock forever, because the thread that holds it is paused. The check does not depend on whether another thread is ready. So a mistake shows up in the first test, and not only when many threads run. In the same way, `wait_until`, `sleep` and `join` panic even if there is nothing left to wait for.
 
 ## The order of the threads
 
@@ -87,7 +87,7 @@ On a machine whose timer [gives no interrupts](interrupts.md#a-timer-that-gives-
 
 ### Data that threads share
 
-Another thread can run between any two instructions where interrupts are on. So a value that several threads change must be behind a lock or atomic. The compiler checks this with `Send` and `Sync`. It does not check steps that belong together: if a thread reads an atomic value and then writes a new one, another thread can change the value in between.
+Another thread can run between any two instructions where interrupts are on. So a value that several threads change must be behind a [lock](locks.md) or atomic. The compiler checks this with `Send` and `Sync`. It does not check steps that belong together: if a thread reads an atomic value and then writes a new one, another thread can change the value in between.
 
 ### Threads and the log
 
@@ -238,7 +238,7 @@ The `ret` of the first switch leads to the start routine. It is written in assem
 
 ### Interrupts during a switch
 
-Interrupts are off during a switch. The code that switches holds one interrupt guard, as described in [Locks and interrupts](architecture.md#locks-and-interrupts). The switch panics if there is a second guard, because then the code holds a lock, and nobody could release it while the code is paused. It also panics inside an interrupt or exception handler. A handler would stay counted as running while other code runs. Some handlers also run on an [IST stack](cpu.md#the-task-state-segment-and-the-ist-stacks), which the next exception would overwrite.
+Interrupts are off during a switch. The code that switches holds one interrupt guard, as described in [Locks and interrupts](locks.md#locks-and-interrupts). The switch panics if there is a second guard, because then the code holds a lock, and nobody could release it while the code is paused. It also panics inside an interrupt or exception handler. A handler would stay counted as running while other code runs. Some handlers also run on an [IST stack](cpu.md#the-task-state-segment-and-the-ist-stacks), which the next exception would overwrite.
 
 - **The number of guards** is 1 before the switch and stays 1. The paused code has its guard on its own stack, and so has the code that continues.
 - **Whether interrupts were on before the guard** belongs to the code. The switch keeps it in a local variable, on the stack of the paused code, and puts it back when that code continues. If the timer paused the code, interrupts were already off before the guard, and they come on again when the interrupt returns. Without this, code that had interrupts on could continue after code that had them off, and they would then stay off for good.

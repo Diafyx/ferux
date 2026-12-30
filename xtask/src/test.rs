@@ -641,12 +641,79 @@ const CASES: &[Case] = &[
         expect: Expect::Output {
             texts: &[
                 "[INFO ] a thread may sleep after it released a lock\n",
-                "KERNEL PANIC: a thread must not wait with a lock held, ",
+                "KERNEL PANIC: a thread must not wait with a spin lock held, ",
                 "  at ",
                 "sleep_with_lock.rs:",
                 "\n  in thread 2 \"careless\"\n",
             ],
             forbidden: &[],
+        },
+    },
+    Case {
+        name: "mutex",
+        kernel: Kernel::Test("mutex"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "mutex_twice",
+        kernel: Kernel::Test("mutex_twice"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a thread may lock a mutex again after it unlocked it\n",
+                "KERNEL PANIC: a thread locked a mutex that it holds already\n",
+                "  at ",
+                "mutex_twice.rs:",
+                "\n  in thread 2 \"hasty\"\n",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "mutex_with_lock",
+        kernel: Kernel::Test("mutex_with_lock"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a thread may take a spin lock while it holds a mutex\n",
+                "KERNEL PANIC: a mutex must not be locked with a spin lock held, ",
+                "  at ",
+                "mutex_with_lock.rs:",
+                "\n  in thread 2 \"careless\"\n",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "mutex_in_handler",
+        kernel: Kernel::Test("mutex_in_handler"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a thread may try to lock a mutex\n",
+                "KERNEL PANIC: a mutex must not be locked with a spin lock held, ",
+                "or in a handler\n",
+                "  at ",
+                "mutex_in_handler.rs:",
+                "\n  in thread 0 \"main\"\n",
+            ],
+            forbidden: &["[ERROR]"],
+        },
+    },
+    Case {
+        name: "mutex_message_guard",
+        kernel: Kernel::Test("mutex_message_guard"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "KERNEL PANIC: value 1, the guard is dropped\n",
+                "  at ",
+                "mutex_message_guard.rs:",
+                "\n  in thread 0 \"main\"\n",
+                "the message was shown 2 times\n",
+            ],
+            forbidden: &["[ERROR]", "failed: "],
         },
     },
     Case {
@@ -656,7 +723,7 @@ const CASES: &[Case] = &[
         expect: Expect::Output {
             texts: &[
                 "[INFO ] a thread may wait after it released a lock\n",
-                "KERNEL PANIC: a thread must not wait with a lock held, ",
+                "KERNEL PANIC: a thread must not wait with a spin lock held, ",
                 "  at ",
                 "wait_with_lock.rs:",
                 "\n  in thread 2 \"careless\"\n",
@@ -671,7 +738,7 @@ const CASES: &[Case] = &[
         expect: Expect::Output {
             texts: &[
                 "[INFO ] a thread may yield after it released a lock\n",
-                "KERNEL PANIC: a thread must not yield with a lock held, ",
+                "KERNEL PANIC: a thread must not yield with a spin lock held, ",
                 "  at ",
                 "yield_with_lock.rs:",
                 "\n  in thread 2 \"greedy\"\n",

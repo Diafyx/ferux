@@ -85,10 +85,10 @@ unsafe impl Send for RecordPointer {}
 
 /// All threads and their order.
 ///
-/// Locks are taken in this order: a wait queue, the table, the heap, then the locks
-/// behind the heap. The memory of a thread is freed only while the table is not
-/// locked. Only the table itself can grow, and free its old memory, while it is
-/// locked.
+/// Locks are taken in this order: the owner of a mutex, a wait queue, the table,
+/// the heap, then the locks behind the heap. The memory of a thread is freed only
+/// while the table is not locked. Only the table itself can grow, and free its old
+/// memory, while it is locked.
 ///
 /// The handlers of device interrupts take the lock too, in [`tick`], [`preempt`]
 /// and [`wake`]. They never wait for it, because interrupts are off while it is
@@ -236,7 +236,7 @@ fn free_finished() {
 pub(super) fn yield_now() {
     assert!(
         cpu::may_wait(),
-        "a thread must not yield with a lock held, with interrupts off, or in a handler"
+        "a thread must not yield with a spin lock held, with interrupts off, or in a handler"
     );
     // The log calls this after each line, also in kernels that never start threads.
     if !is_started() {
@@ -265,7 +265,7 @@ pub(super) fn wait_until<R>(
     );
     assert!(
         cpu::may_wait(),
-        "a thread must not wait with a lock held, with interrupts off, or in a handler"
+        "a thread must not wait with a spin lock held, with interrupts off, or in a handler"
     );
     let off = InterruptsOff::new();
     loop {
@@ -307,7 +307,7 @@ pub(super) fn sleep(duration: Duration) {
 pub(super) fn sleep_ticks(ticks: u64) {
     assert!(
         cpu::may_wait(),
-        "a thread must not wait with a lock held, with interrupts off, or in a handler"
+        "a thread must not wait with a spin lock held, with interrupts off, or in a handler"
     );
     let off = InterruptsOff::new();
     // No tick can come between this and the switch, because interrupts are off. So
@@ -324,7 +324,7 @@ pub(super) fn sleep_ticks(ticks: u64) {
 pub(super) fn wait_for_end(id: Id) {
     assert!(
         cpu::may_wait(),
-        "a thread must not wait with a lock held, with interrupts off, or in a handler"
+        "a thread must not wait with a spin lock held, with interrupts off, or in a handler"
     );
     let off = InterruptsOff::new();
     // A statement of its own, as in `yield_now`.
@@ -344,6 +344,12 @@ pub(super) fn wake(waiting: &SpinLock<Waiting>, all: bool) -> bool {
     // No thread can start to wait meanwhile, because the queue is locked.
     while woken && all && table.wake(&mut waiting) {}
     woken
+}
+
+/// Wakes the thread that waits longest, and returns its number.
+pub(super) fn wake_next(waiting: &SpinLock<Waiting>) -> Option<u64> {
+    let mut waiting = waiting.lock();
+    TABLE.lock().wake_next(&mut waiting)
 }
 
 /// What the idle thread does, for good. It must not wait, and it runs no code of a

@@ -354,11 +354,15 @@ impl<T: Copy> Table<T> {
     /// Takes the thread that waits longest out of `waiting`, and puts it behind all
     /// threads that are ready. Returns whether there was one.
     pub(super) fn wake(&mut self, waiting: &mut Waiting) -> bool {
-        let Some(number) = waiting.0.pop(&mut self.slots) else {
-            return false;
-        };
-        self.change(number, State::Blocked, State::Ready);
-        true
+        self.wake_next(waiting).is_some()
+    }
+
+    /// Does the same as [`wake`](Self::wake), and returns the number of the thread, which
+    /// is never used again.
+    pub(super) fn wake_next(&mut self, waiting: &mut Waiting) -> Option<u64> {
+        let slot = waiting.0.pop(&mut self.slots)?;
+        self.change(slot, State::Blocked, State::Ready);
+        Some(self.slots[slot].number)
     }
 
     /// Takes out the thread that ended first, and returns it. Nothing else in the

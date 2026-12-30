@@ -270,6 +270,31 @@ harness = false
 test = false
 
 [[test]]
+name = "mutex"
+harness = false
+test = false
+
+[[test]]
+name = "mutex_twice"
+harness = false
+test = false
+
+[[test]]
+name = "mutex_with_lock"
+harness = false
+test = false
+
+[[test]]
+name = "mutex_in_handler"
+harness = false
+test = false
+
+[[test]]
+name = "mutex_message_guard"
+harness = false
+test = false
+
+[[test]]
 name = "wait_with_lock"
 harness = false
 test = false

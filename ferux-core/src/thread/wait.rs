@@ -56,7 +56,7 @@ impl WaitQueue {
     /// # Panics
     ///
     /// Panics if threads are not started, or if the code may not wait (see
-    /// [`cpu::may_wait`](crate::cpu::may_wait)): if a lock is held, if interrupts are
+    /// [`cpu::may_wait`](crate::cpu::may_wait)): if a spin lock is held, if interrupts are
     /// off, or in a handler. This does not depend on what `check` would return, so a
     /// mistake shows up early. Also panics if `check` returns `None` and leaves a lock
     /// held.
@@ -80,6 +80,19 @@ impl WaitQueue {
         #[cfg(not(target_os = "none"))]
         {
             false
+        }
+    }
+
+    /// Does the same as [`wake_one`](Self::wake_one), and returns the number of the
+    /// thread.
+    pub(super) fn wake_next(&self) -> Option<u64> {
+        #[cfg(target_os = "none")]
+        {
+            scheduler::wake_next(&self.waiting)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            None
         }
     }
 

@@ -86,16 +86,16 @@ CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/c
 
 ## Releases
 
-Each release on the [releases page](https://github.com/Diafyx/ferux/releases) has a bootable ISO image for x86-64, built and tested in CI, with its SHA-256 checksum and a build provenance attestation. Check a download with the [GitHub CLI](https://cli.github.com/), for example for version 0.3.0:
+Each release on the [releases page](https://github.com/Diafyx/ferux/releases) has a bootable ISO image for x86-64, built and tested in CI, with its SHA-256 checksum and a build provenance attestation. Check a download with the [GitHub CLI](https://cli.github.com/), for example for version 0.4.0:
 
 ```sh
-gh attestation verify ferux-0.3.0-x86_64.iso --repo Diafyx/ferux --signer-workflow Diafyx/ferux/.github/workflows/release.yml --source-ref refs/tags/v0.3.0
+gh attestation verify ferux-0.4.0-x86_64.iso --repo Diafyx/ferux --signer-workflow Diafyx/ferux/.github/workflows/release.yml --source-ref refs/tags/v0.4.0
 ```
 
 Then boot it in QEMU with UEFI firmware, here with the OVMF path on Debian and Ubuntu:
 
 ```sh
-qemu-system-x86_64 -machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -cdrom ferux-0.3.0-x86_64.iso -serial stdio
+qemu-system-x86_64 -machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -cdrom ferux-0.4.0-x86_64.iso -serial stdio
 ```
 
 See [Releases](docs/src/releases.md) for the details and for how a release is made. The changes in each release are listed in [CHANGELOG.md](CHANGELOG.md).

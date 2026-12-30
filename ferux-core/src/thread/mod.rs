@@ -115,7 +115,8 @@ impl fmt::Display for Thread {
 /// with the number 1.
 ///
 /// From now on, the timer can pause a thread between any two instructions, unless
-/// interrupts are off. Without a timer, a thread runs until it yields or ends.
+/// interrupts are off. Without a timer, a thread runs until it yields, waits or
+/// ends.
 ///
 /// On an error, nothing changed.
 #[cfg(target_os = "none")]

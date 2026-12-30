@@ -59,7 +59,7 @@ All ready threads are in one line. A thread that becomes ready goes to the end, 
 
 The threads are in one table, and each has a slot there. The line of ready threads, those of sleeping and of finished ones, and the queues of waiting threads need no memory of their own, because each slot has the number of the next one. So a thread can move from one line to another without the heap, and an interrupt handler can wake it. Only `init` and `spawn` allocate. A slot is used again after its thread has been freed.
 
-The table is in `table.rs`, which forbids `unsafe` code. A mistake there can give a wrong order or a panic, but no access to wrong memory. `scheduler.rs` connects the table with the memory of the threads and has the `unsafe` code.
+The table is in `table.rs`, which forbids `unsafe` code. A mistake there can give a wrong order or a panic, but no access to wrong memory. `scheduler.rs` connects the table with the memory of the threads, which needs `unsafe` code.
 
 One lock protects the table. It is released before each switch, but interrupts stay off until the switch is done. So nothing can happen in between on one CPU core. With several cores, this will not be enough: another core could continue a thread before the first one has left its stack.
 

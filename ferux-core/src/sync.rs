@@ -1,4 +1,8 @@
 //! Locking.
+//!
+//! A [`SpinLock`] turns interrupts off while it is held. It is for a few steps, and for
+//! data that interrupt handlers use. A [`Mutex`] lets other threads run while it is
+//! held. Only threads can use it.
 
 use core::cell::UnsafeCell;
 use core::hint;
@@ -7,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::cpu::{self, InterruptsOff};
 use crate::panic::{self, PanicToken};
+pub use crate::thread::mutex::{Mutex, MutexGuard};
 
 /// A spin lock: a lock that waits in a loop until it is free.
 ///
@@ -18,6 +23,9 @@ use crate::panic::{self, PanicToken};
 ///
 /// When the last lock is released, and no [`cpu::without_interrupts`] call is
 /// running, interrupts come back on if they were on before.
+///
+/// Hold it only for a short time, because timer ticks can get lost meanwhile. The code
+/// must not wait while it holds the lock. For longer work, use a [`Mutex`].
 ///
 /// ```
 /// use ferux_core::sync::SpinLock;

@@ -15,6 +15,7 @@
 //! - `yield_now` lets the next thread run.
 //! - `sleep` lets other threads run for some time.
 //! - [`current`] says which thread runs.
+//! - A [`Mutex`](crate::sync::Mutex) is a lock that a thread may hold for long.
 //! - `tick` and `preempt` are for the handlers of device interrupts.
 //!
 //! `table` decides the order. `scheduler` connects it with the memory of the
@@ -29,6 +30,7 @@ mod closure;
 #[cfg(any(target_os = "none", test))]
 mod context;
 mod join;
+pub(crate) mod mutex;
 mod name;
 #[cfg(any(target_os = "none", test))]
 mod result;
@@ -218,7 +220,7 @@ where
 /// # Panics
 ///
 /// Panics if the code may not wait (see [`cpu::may_wait`](crate::cpu::may_wait)):
-/// if a lock is held, if interrupts are off, or in a handler. This does not depend
+/// if a spin lock is held, if interrupts are off, or in a handler. This does not depend
 /// on whether another thread is ready, so a mistake shows up early.
 #[cfg(target_os = "none")]
 #[track_caller]
@@ -244,8 +246,9 @@ pub fn yield_now() {
 /// # Panics
 ///
 /// Panics if threads are not started, or if the code may not wait (see
-/// [`cpu::may_wait`](crate::cpu::may_wait)): if a lock is held, if interrupts are off,
-/// or in a handler. This does not depend on the duration, so a mistake shows up early.
+/// [`cpu::may_wait`](crate::cpu::may_wait)): if a spin lock is held, if interrupts are
+/// off, or in a handler. This does not depend on the duration, so a mistake shows up
+/// early.
 #[cfg(target_os = "none")]
 #[track_caller]
 pub fn sleep(duration: Duration) {

@@ -1,6 +1,6 @@
 # Interrupts and timer
 
-This chapter describes how hardware interrupts reach Ferux, and the timer tick, the first hardware interrupt that Ferux handles. The code is in `ferux-core/src/pic.rs`, `ferux-core/src/apic.rs` and `ferux-core/src/timer.rs`, and the interrupt handlers are dispatched in `ferux-core/src/cpu/idt.rs` (see [CPU setup](cpu.md)). Every lock turns interrupts off while it is held, as described in [Locks and interrupts](architecture.md#locks-and-interrupts).
+This chapter describes how hardware interrupts reach Ferux, and the timer tick, the first hardware interrupt that Ferux handles. The code is in `ferux-core/src/pic.rs`, `ferux-core/src/apic.rs` and `ferux-core/src/timer.rs`, and the interrupt handlers are dispatched in `ferux-core/src/cpu/idt.rs` (see [CPU setup](cpu.md)). Every lock turns interrupts off while it is held, as described in [Locks and interrupts](locks.md#locks-and-interrupts).
 
 ## The path of a timer interrupt
 

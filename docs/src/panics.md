@@ -47,7 +47,7 @@ The two locks are therefore of the type `ferux_core::sync::PanicLock`, which nev
 
 A `SpinLock` does give out `&mut` references, so a report cannot use its value. While the report runs, taking any lock halts the CPU core.
 
-`report_and_halt` disables interrupts for good, so nothing else runs on this CPU core, also no other thread, and no other output gets into the report. Even if the message drops a lock guard, interrupts stay off (see [Locks and interrupts](architecture.md#locks-and-interrupts)). Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
+`report_and_halt` disables interrupts for good, so nothing else runs on this CPU core, also no other thread, and no other output gets into the report. Even if the message drops a lock guard, interrupts stay off (see [Locks and interrupts](locks.md#locks-and-interrupts)). Ferux runs on one core for now. Before Ferux starts other cores, it must stop them here first.
 
 ## Exceptions in the middle of a change
 

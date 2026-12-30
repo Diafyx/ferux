@@ -7,7 +7,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 
 ## Chapters
 
-- [Architecture overview](architecture.md) describes the crates, the trusted core, the rules for `unsafe` code, and the rule for locks and interrupts.
+- [Architecture overview](architecture.md) describes the crates, the trusted core and the rules for `unsafe` code.
 - [Building and running](building.md) describes the toolchain, the build, the checks and how to build this book.
 - [Boot and serial output](boot.md) describes how Limine starts the kernel and how the kernel log works.
 - [CPU setup](cpu.md) describes the GDT, the TSS, the IDT, the kernel stack and its guard page, and how CPU exceptions are caught and reported.
@@ -15,6 +15,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [Kernel heap](heap.md) describes the memory allocator behind `Box`, `Vec` and `String` in the kernel, and the rules for code that allocates.
 - [Interrupts and timer](interrupts.md) describes how hardware interrupts reach Ferux through the legacy PICs and the local APIC, and the timer tick.
 - [Threads](threads.md) describes how several pieces of kernel code take turns on the CPU core: how threads start and end, their order, their stacks and the context switch.
+- [Locks](locks.md) describes the spin lock and the mutex, when to use which, and the rule for locks and interrupts.
 - [Keyboard](keyboard.md) describes the PS/2 keyboard driver and how scan codes become key events.
 - [Framebuffer console](console.md) describes how the log is drawn on the screen.
 - [Panic reports](panics.md) describes what happens when the kernel panics.

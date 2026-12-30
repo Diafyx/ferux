@@ -121,8 +121,9 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// It is false in these cases:
 ///
-/// - A lock is held. Code that waits could keep others from the lock for a long
-///   time, or for good.
+/// - A [`SpinLock`](crate::sync::SpinLock) is held. Code that waits could keep
+///   others from the lock for a long time, or for good. A
+///   [`Mutex`](crate::sync::Mutex) does not count, because others can wait for it.
 /// - [`without_interrupts`] is running. Its caller expects that nothing else
 ///   runs meanwhile.
 /// - An interrupt or exception handler is running. The code that it stopped

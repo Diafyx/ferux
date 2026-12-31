@@ -239,7 +239,37 @@ Writing the address of a top-level table to CR3 makes the CPU use it. The code g
 
 An address space must not be dropped while the CPU uses it. The compiler refuses that, because the CPU uses it only while it is borrowed. As one more check, dropping a `UserSpace` reads CR3, and panics if its table is there. Then nothing is freed, and the panic report works as always, because the kernel is in those tables too.
 
-`UserSpace::activate(f)` runs a function while the CPU uses the address space, with interrupts off, and then loads the page tables from before. It is behind the Cargo feature `user-space-tests`, which only the test kernels enable, like the functions that look at every page and that write to the memory of a program.
+`UserSpace::activate(f)` runs a function while the CPU uses the address space, with interrupts off, and then loads the page tables from before. It is behind the Cargo feature `user-space-tests`, which only the test kernels enable, like the function that looks at every page.
+
+### Copying data
+
+A system call often names data in the memory of the program, for example a text to print. Every address and every length that comes from a program can be wrong, by mistake or on purpose. So the kernel reaches the memory of a program only through these functions of `UserSpace`:
+
+| Function | What it does |
+|---|---|
+| `read(address, buffer)` | Fills a buffer of the kernel with bytes of the program |
+| `write(address, data)` | Writes bytes of the kernel to the memory of the program |
+| `read_u32(address)`, `read_u64(address)` | Read a number, with the lowest byte first. It can be at any address. |
+
+They look up each page in the page tables of the program, check it, and copy through the direct map. The CPU does not have to use the address space. A wrong address is an error:
+
+| Error | Meaning |
+|---|---|
+| `OutsideRange` | Some of the bytes are not in the range for programs, or the address plus the length wraps around. This is checked first, so nothing was copied. |
+| `NotMapped` | A page is not mapped. |
+| `ClosedToUser` | A page is mapped, but the entry at one of the four levels does not allow user mode. |
+| `NotWritable` | Only for `write`: the program must not write to the page. This is true for read-only and for executable pages. |
+
+These are the rules for data from programs:
+
+- **An address of a program is a number.** The kernel never makes a pointer or a reference from it. So a page fault in the kernel is always a mistake in the kernel, and never caused by a wrong address from a program.
+- **Copy once, then check the copy.** The program can change its memory after the check. Code that checks the memory of the program and then copies it again can get other data than it has checked.
+- **Build values from bytes.** Bytes from a program can have any value, but some types of Rust, such as `bool`, cannot. So the kernel copies bytes and makes numbers from them.
+- **Limit a length before memory is allocated for it.** Otherwise a program could make the kernel use up all memory.
+- **A write can fail after a part of the data was written.** The pages are checked and written one after the other. If a page is wrong, the data for all pages before it is written, and nothing from there on. After a read that failed, the buffer may hold a part of the data, and must not be used.
+- **Copying nothing always works.** With a length of 0, the address does not matter: an empty slice in Rust has an address that nothing is mapped at.
+
+Reading borrows the `UserSpace`, and writing borrows it exclusively. The code that runs a program will need exclusive access too. So a program cannot change its memory during a copy.
 
 ### Protection against Meltdown
 
@@ -247,11 +277,12 @@ There is none. Some CPUs, mainly older ones from Intel, have an error that lets 
 
 ### Not supported yet
 
-- No code runs in user mode.
+- No code runs in user mode, and there are no system calls.
 - Programs cannot share memory.
 - All memory is taken when it is mapped, not when it is used first. There is no copy on write.
 - There are no large pages for programs.
 - With more than one CPU core, a `UserSpace` must not be in use on any of them when it is dropped.
+- A program with several threads could change its memory while the kernel copies it. The copy is not made for that.
 
 ## Device registers
 
@@ -303,7 +334,7 @@ For the page tables, the unit tests build and read tables in ordinary memory. Th
 
 The unit tests of kernel memory use the real frame allocator, page tables in ordinary memory, and a list in place of the TLB. They check the order of the steps above, let requests fail at every possible point and compare the state before and after, and allocate and free from four threads.
 
-The unit tests of the memory of programs use the real frame allocator and page tables in ordinary memory too. They check the limits of the range, numbers of pages that overflow, and requests with a page that is mapped already or is missing. They let requests fail at every frame that they need and compare the state before and after. One test compares the tables and the number of free frames with a simple list after each of 5,000 steps. Another one checks that the upper half is shared with the kernel, that it is closed to user mode, and that dropping an address space leaves the kernel's tables as they were.
+The unit tests of the memory of programs use the real frame allocator and page tables in ordinary memory too. They check the limits of the range, numbers of pages that overflow, and requests with a page that is mapped already or is missing. They let requests fail at every frame that they need and compare the state before and after. One test compares the tables and the number of free frames with a simple list after each of 5,000 steps. Another one checks that the upper half is shared with the kernel, that it is closed to user mode, and that dropping an address space leaves the kernel's tables as they were. The tests of copying cover a page that is missing in the middle, pages that are not writable, an entry at each level that forbids the access, addresses of the kernel, the first and the last byte of the range, a length of zero, and lengths that wrap around.
 
 | Test kernel | Checks |
 |---|---|
@@ -314,6 +345,7 @@ The unit tests of the memory of programs use the real frame allocator and page t
 | `address_space` | On Ferux's own page tables, no page is writable and executable, for programs, or in the lower half. Code, constants and variables have the right access at both of their addresses. All usable and reclaimable memory is mapped, the framebuffer is write-combining, only the local APIC is uncached, it is the only page in the range for kernel memory, and the direct map has no other memory. Every other page belongs to the kernel image. The guard page below each stack is not mapped at either address. `init` is refused before the IDT is loaded, and when it is called a second time. |
 | `pages` | Kernel memory has the right access and holds zeros, while its frames are not in a row. Guard pages are not mapped. After 500 rounds of allocating and freeing, no frame is lost. An address that is used again leads to its new frame. A request for all free memory fails and is undone, and requests that are larger than the range are refused. |
 | `user_space` | Two address spaces have different data at the same address, and the CPU reads the right data in each. Meanwhile, interrupts are off, and a breakpoint is handled. Kernel memory that is mapped later is in both, also if it is mapped while the CPU uses one of them. All pages in the lower half are open to user mode, all pages of the kernel are there and closed to it, and no page is both writable and executable. After 1,000 address spaces, as many frames are free as after the first one. |
+| `user_copy` | Data is written to an address space that the CPU does not use, across a page border, and read back. The CPU reads the same data at the addresses of the program. Addresses of the kernel, a length that wraps around, a read-only page and a page that is missing are errors, and the memory there does not change. |
 | `user_space_in_use` | Dropping an address space that the CPU uses gives a panic report, which is printed while the CPU still uses it. |
 | `page_after_free` | A read of kernel memory that was given back gives a page fault report with error code `0x0`, a read of a page that is not mapped. |
 | `write_code`, `write_constant`, `write_constant_direct_map` | A write to code, to a constant, and to a constant through the direct map gives a page fault report with error code `0x3`, a write to a page that is mapped. |

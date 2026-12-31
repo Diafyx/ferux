@@ -71,6 +71,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `address_space` | `kernel/tests/address_space.rs` | Ferux's own page tables map what they should, with the right access, and nothing else. See [Memory](memory.md#testing). |
 | `pages` | `kernel/tests/pages.rs` | Kernel memory can be allocated, used and given back, and no frame is lost. See [Memory](memory.md#testing). |
 | `user_space` | `kernel/tests/user_space.rs` | The CPU can use the address spaces of programs. Each has its own memory, all of them share the kernel, and no frame is lost. See [Memory](memory.md#testing). |
+| `user_copy` | `kernel/tests/user_copy.rs` | Data is copied between the kernel and the memory of a program, in both directions. Wrong addresses are errors. See [Memory](memory.md#testing). |
 | `user_space_in_use` | `kernel/tests/user_space_in_use.rs` | Dropping an address space that the CPU uses gives a panic report. |
 | `page_after_free` | `kernel/tests/page_after_free.rs` | A read of kernel memory that was given back gives a page fault with its address in CR2. |
 | `heap` | `kernel/tests/heap.rs` | `Box`, `Vec`, `String` and `BTreeMap` work, also over many frames, freed memory is used again, and running out of memory is an error. See [Kernel heap](heap.md#testing). |

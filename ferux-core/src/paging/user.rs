@@ -31,9 +31,17 @@
 //! Nothing here flushes the TLB, because the CPU must not use the tables while
 //! they change. A change needs exclusive access to the [`UserTables`], so the
 //! compiler refuses it while something else borrows the value.
+//!
+//! # Copying
+//!
+//! An address that comes from a program is only a number here. It is never made
+//! into a pointer or a reference. [`UserTables::read`] and [`UserTables::write`]
+//! look up each page, check it, and copy through the kernel's own mapping of the
+//! frame. So a wrong address is an error, and a page fault in the kernel is always
+//! a mistake in the kernel.
 
-use core::mem;
 use core::ops::Range;
+use core::{iter, mem};
 
 use super::entry::{ADDRESS, Access, MappedPage, USER, user_leaf, user_table_entry};
 #[cfg(any(feature = "user-space-tests", test))]
@@ -66,6 +74,39 @@ pub enum Error {
     NotMapped,
     /// There are not enough free frames for the pages and their page tables.
     OutOfFrames,
+}
+
+/// Why data could not be copied from or to the memory of a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyError {
+    /// Some of the bytes are not at addresses that a program can use. Nothing was
+    /// copied.
+    OutsideRange,
+    /// A page is not mapped.
+    NotMapped,
+    /// A page is mapped, but closed to user mode.
+    ClosedToUser,
+    /// A page is open to user mode, but the program must not write to it.
+    NotWritable,
+}
+
+/// Copies between buffers of the kernel and frames, by their physical address.
+pub(super) trait FrameMemory {
+    /// Fills `to` with the bytes from `physical` on.
+    ///
+    /// # Safety
+    ///
+    /// All bytes must be in one frame that `self` covers. Nothing may write to
+    /// them at the same time.
+    unsafe fn copy_from_frame(&self, physical: u64, to: &mut [u8]);
+
+    /// Writes `from` to the bytes from `physical` on.
+    ///
+    /// # Safety
+    ///
+    /// All bytes must be in one frame that `self` covers. Nothing else may use
+    /// them at the same time, and no Rust reference to them may exist.
+    unsafe fn copy_to_frame(&mut self, physical: u64, from: &[u8]);
 }
 
 impl From<OutOfFrames> for Error {
@@ -298,6 +339,71 @@ impl<'a, T: EditTables> UserTables<'a, T> {
     }
 }
 
+impl<T: EditTables + FrameMemory> UserTables<'_, T> {
+    /// Fills `buffer` with the memory of the program from `address` on.
+    ///
+    /// Every page must be open to user mode. On an error, `buffer` may hold a part
+    /// of the data.
+    pub(super) fn read(&self, address: u64, buffer: &mut [u8]) -> Result<(), CopyError> {
+        for (start, part) in page_parts(address, buffer.len())? {
+            let physical = self.physical_address(start, false)?;
+            // SAFETY: The page is one of the program, so it is a frame of `frames`,
+            // which `tables` covers, and the part ends in the same page. Only
+            // `write` and the program change it, and both need exclusive access to
+            // `self`.
+            unsafe { self.tables.copy_from_frame(physical, &mut buffer[part]) };
+        }
+        Ok(())
+    }
+
+    /// Writes `data` to the memory of the program from `address` on.
+    ///
+    /// Every page must be open to user mode and writable. The pages are checked and
+    /// written one after the other. So on an error, the data for all pages before
+    /// the wrong one is written, and nothing from there on.
+    pub(super) fn write(&mut self, address: u64, data: &[u8]) -> Result<(), CopyError> {
+        for (start, part) in page_parts(address, data.len())? {
+            let physical = self.physical_address(start, true)?;
+            // SAFETY: As in `read`. `self` is borrowed exclusively, and this module
+            // never gives out references to the memory of a program, so nothing else
+            // uses it now.
+            unsafe { self.tables.copy_to_frame(physical, &data[part]) };
+        }
+        Ok(())
+    }
+
+    /// Reads a 32-bit number, with the lowest byte first, as x86-64 stores it. It
+    /// can be at any address, also across a page border.
+    pub(super) fn read_u32(&self, address: u64) -> Result<u32, CopyError> {
+        self.read_array(address).map(u32::from_le_bytes)
+    }
+
+    /// As [`read_u32`](Self::read_u32), for a 64-bit number.
+    pub(super) fn read_u64(&self, address: u64) -> Result<u64, CopyError> {
+        self.read_array(address).map(u64::from_le_bytes)
+    }
+
+    fn read_array<const N: usize>(&self, address: u64) -> Result<[u8; N], CopyError> {
+        let mut bytes = [0; N];
+        self.read(address, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Returns where the byte at `address` is in physical memory, if the program may
+    /// read it, or write it if `write` is set. [`find`](Self::find) returns what the
+    /// entries at all four levels allow together, as the CPU does.
+    fn physical_address(&self, address: u64, write: bool) -> Result<u64, CopyError> {
+        let page = self.find(address).ok_or(CopyError::NotMapped)?;
+        if !page.user {
+            return Err(CopyError::ClosedToUser);
+        }
+        if write && !page.writable {
+            return Err(CopyError::NotWritable);
+        }
+        Ok(page.translate(address))
+    }
+}
+
 impl<T: EditTables> Drop for UserTables<'_, T> {
     fn drop(&mut self) {
         // Nothing is ever mapped outside this range.
@@ -329,6 +435,31 @@ fn page_range(address: u64, count: usize) -> Result<Range<u64>, Error> {
     Ok(address..end)
 }
 
+/// Splits `length` bytes from `address` on at the page borders. Returns the address
+/// of each part, and which of the bytes are in it.
+///
+/// All bytes must be in the range for programs. No bytes are no parts, whatever the
+/// address is: an empty slice in Rust has an address that nothing is mapped at.
+fn page_parts(
+    address: u64,
+    length: usize,
+) -> Result<impl Iterator<Item = (u64, Range<usize>)> + use<>, CopyError> {
+    let end = address
+        .checked_add(length as u64)
+        .ok_or(CopyError::OutsideRange)?;
+    if length > 0 && (address < USER_PAGES.start || end > USER_PAGES.end) {
+        return Err(CopyError::OutsideRange);
+    }
+    let mut done = 0;
+    Ok(iter::from_fn(move || {
+        let start = address + done as u64;
+        let left_in_page = (PAGE_SIZE - start % PAGE_SIZE) as usize;
+        let part = done..length.min(done + left_in_page);
+        done = part.end;
+        (!part.is_empty()).then_some((start, part))
+    }))
+}
+
 /// The address of each page in `pages`.
 fn each_page(pages: &Range<u64>) -> impl Iterator<Item = u64> + use<> {
     pages.clone().step_by(PAGE_SIZE as usize)
@@ -338,9 +469,9 @@ fn each_page(pages: &Range<u64>) -> impl Iterator<Item = u64> + use<> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::super::entry::{Cache, Size, leaf, table_entry};
+    use super::super::entry::{Cache, Size, WRITABLE, leaf, table_entry};
     use super::super::fixtures::FrameTables;
-    use super::super::walk::Tables;
+    use super::super::walk::{Tables, walk};
     use super::*;
     use crate::frames::fixtures::{TestMemory, filled};
     use Access::{Executable, ReadOnly, Writable};
@@ -784,6 +915,228 @@ mod tests {
         assert_eq!(new_space(&memory).err(), Some(OutOfFrames));
         drop(space);
         assert!(new_space(&memory).is_ok());
+    }
+
+    /// Three pages in a row, whose frames are in the opposite order. The first one
+    /// is `FIRST`.
+    fn three_pages(memory: &TestMemory) -> TestSpace<'_> {
+        let mut space = new_space(memory).unwrap();
+        for page in [2, 1, 0] {
+            space.map(FIRST + page * PAGE_SIZE, 1, Writable).unwrap();
+        }
+        space
+    }
+
+    const FIRST: u64 = MIB_2 - PAGE_SIZE;
+    const PAGE: usize = PAGE_SIZE as usize;
+
+    /// The bytes 1, 2, 3 and so on. The value 0 is left out, and 251 is prime, so
+    /// the bytes of two pages differ.
+    fn data(length: usize) -> Vec<u8> {
+        (0..length).map(|index| (index % 251) as u8 + 1).collect()
+    }
+
+    #[test]
+    fn data_is_copied_across_page_borders() {
+        let places = [
+            (0, 1),
+            (0, PAGE),
+            (0, 3 * PAGE),
+            (5, 7),
+            (PAGE - 1, 1),
+            (PAGE - 1, 2),
+            (PAGE - 1, PAGE + 2),
+            (PAGE, PAGE + 1),
+            (PAGE + 1, 2 * PAGE - 1),
+            (3 * PAGE - 1, 1),
+        ];
+        let memory = memory_with(3 + 4);
+        for (offset, length) in places {
+            let mut space = three_pages(&memory);
+            let data = data(length);
+            assert_eq!(space.write(FIRST + offset as u64, &data), Ok(()));
+
+            // The data is there, and all other bytes are still 0.
+            let mut expected = vec![0; 3 * PAGE];
+            expected[offset..offset + length].copy_from_slice(&data);
+            for (page, expected) in (0..).zip(expected.chunks(PAGE)) {
+                assert!(space.memory(FIRST + page * PAGE_SIZE) == expected);
+            }
+            // Reading gives the same data, and only as much as the buffer holds.
+            let mut buffer = vec![0xee; length + 2];
+            let inner = &mut buffer[1..=length];
+            assert_eq!(space.read(FIRST + offset as u64, inner), Ok(()));
+            assert!(buffer[1..=length] == data);
+            assert_eq!([buffer[0], buffer[length + 1]], [0xee; 2]);
+        }
+    }
+
+    #[test]
+    fn only_addresses_for_programs_can_be_copied() {
+        // The kernel has a page at the start of the upper half.
+        let memory = TestMemory::with_free_frames(20);
+        let root = kernel_frame(&memory);
+        map_for_the_kernel(&memory, root, KERNEL[0]);
+        let tables = FrameTables { memory: &memory };
+        // SAFETY: `FrameTables` reaches all frames of the memory. No CPU uses the
+        // tables, and the kernel's are never freed.
+        let mut space =
+            unsafe { UserTables::with_kernel(tables, &memory.allocator, root) }.unwrap();
+        let (start, end) = (USER_PAGES.start, USER_PAGES.end);
+        space.map(start, 1, Writable).unwrap();
+        space.map(end - PAGE_SIZE, 1, Writable).unwrap();
+
+        let refused = [
+            (0, 1),
+            (start - 1, 1),
+            (start - 1, 2),
+            (end - 1, 2),
+            (end, 1),
+            (1 << 47, 1),
+            (KERNEL[0] - 1, 2),
+            (KERNEL[0], 1),
+            (KERNEL[0], PAGE),
+            // The end is 2^64, and one byte more is at 0.
+            (u64::MAX, 1),
+            (u64::MAX, 2),
+        ];
+        for (address, length) in refused {
+            let context = format!("{address:#x} {length}");
+            let mut buffer = vec![0xee; length];
+            let result = space.read(address, &mut buffer);
+            assert_eq!(result, Err(CopyError::OutsideRange), "{context}");
+            assert!(buffer == vec![0xee; length], "{context}");
+            let result = space.write(address, &buffer);
+            assert_eq!(result, Err(CopyError::OutsideRange), "{context}");
+        }
+        for address in [start, end - PAGE_SIZE, KERNEL[0]] {
+            assert!(filled(space.memory(address), 0), "{address:#x}");
+        }
+        // No buffer is that long, but the check does not depend on it.
+        for (address, length) in [(start, usize::MAX), (end, usize::MAX), (0, usize::MAX)] {
+            let error = page_parts(address, length).err();
+            assert_eq!(error, Some(CopyError::OutsideRange), "{address:#x}");
+        }
+
+        // The first and the last byte of the range.
+        let mut byte = [0];
+        for (address, value) in [(start, 3), (end - 1, 4)] {
+            assert_eq!(space.write(address, &[value]), Ok(()));
+            assert_eq!(space.read(address, &mut byte), Ok(()));
+            assert_eq!(byte, [value]);
+        }
+        assert_eq!(space.memory(end - PAGE_SIZE)[PAGE - 1], 4);
+    }
+
+    #[test]
+    fn copying_nothing_is_allowed_at_any_address() {
+        let memory = memory_with(0);
+        let mut space = new_space(&memory).unwrap();
+        // An empty slice of bytes in Rust can have the address 1.
+        for address in [0, 1, FIRST, USER_PAGES.end, KERNEL[0], u64::MAX] {
+            assert_eq!(space.read(address, &mut []), Ok(()), "{address:#x}");
+            assert_eq!(space.write(address, &[]), Ok(()), "{address:#x}");
+        }
+    }
+
+    #[test]
+    fn a_copy_stops_at_a_page_that_is_missing() {
+        let memory = memory_with(3 + 4);
+        let mut space = three_pages(&memory);
+        space.unmap(FIRST + PAGE_SIZE, 1).unwrap();
+        let data = data(2 * PAGE);
+        // From the middle of the first page to the middle of the third one.
+        let start = FIRST + PAGE_SIZE / 2;
+        assert_eq!(space.write(start, &data), Err(CopyError::NotMapped));
+        // The part in the first page is written, and nothing after the gap.
+        let first = space.memory(FIRST);
+        assert!(first[..PAGE / 2] == [0; PAGE / 2]);
+        assert!(first[PAGE / 2..] == data[..PAGE / 2]);
+        assert!(filled(space.memory(FIRST + 2 * PAGE_SIZE), 0));
+
+        let mut buffer = vec![0xee; 2 * PAGE];
+        assert_eq!(space.read(start, &mut buffer), Err(CopyError::NotMapped));
+        let mut byte = [0xee];
+        let missing = FIRST + PAGE_SIZE;
+        assert_eq!(space.read(missing, &mut byte), Err(CopyError::NotMapped));
+        assert_eq!(space.write(missing, &byte), Err(CopyError::NotMapped));
+        assert_eq!(byte, [0xee]);
+    }
+
+    #[test]
+    fn only_writable_pages_can_be_written() {
+        for access in [ReadOnly, Executable] {
+            let memory = memory_with(2 + 4);
+            let mut space = new_space(&memory).unwrap();
+            space.map(FIRST, 1, Writable).unwrap();
+            space.map(FIRST + PAGE_SIZE, 1, access).unwrap();
+            space.memory(FIRST + PAGE_SIZE).fill(7);
+            let mut byte = [0];
+            assert_eq!(space.read(FIRST + PAGE_SIZE, &mut byte), Ok(()));
+            assert_eq!(byte, [7], "{access:?}");
+
+            let result = space.write(FIRST + PAGE_SIZE, &[1]);
+            assert_eq!(result, Err(CopyError::NotWritable), "{access:?}");
+            // The part before the border is written.
+            let result = space.write(FIRST + PAGE_SIZE - 2, &[1, 2, 3]);
+            assert_eq!(result, Err(CopyError::NotWritable), "{access:?}");
+            assert_eq!(space.memory(FIRST)[PAGE - 3..], [0, 1, 2]);
+            assert!(filled(space.memory(FIRST + PAGE_SIZE), 7), "{access:?}");
+        }
+    }
+
+    /// The entries at all four levels must allow a copy, as for the CPU.
+    #[test]
+    fn an_entry_at_any_level_can_forbid_a_copy() {
+        for level in [4, 3, 2, 1] {
+            let memory = memory_with(3 + 4);
+            let mut space = three_pages(&memory);
+            let table = walk(&space.tables, space.root, FIRST, level).unwrap();
+            let index = table_index(FIRST, level);
+            // SAFETY: This is an entry of a table in a frame of the memory. No CPU
+            // uses it, and it leads to the same frame as before.
+            let change = |space: &mut TestSpace<'_>, bit| unsafe {
+                let entry = space.tables.read(table, index);
+                space.tables.write(table, index, entry ^ bit);
+            };
+            let mut byte = [0xee];
+
+            change(&mut space, WRITABLE);
+            let result = space.write(FIRST, &byte);
+            assert_eq!(result, Err(CopyError::NotWritable), "level {level}");
+            assert_eq!(space.read(FIRST, &mut byte), Ok(()), "level {level}");
+            assert_eq!(byte, [0]);
+            change(&mut space, WRITABLE);
+
+            change(&mut space, USER);
+            byte = [0xee];
+            let closed = Err(CopyError::ClosedToUser);
+            assert_eq!(space.read(FIRST, &mut byte), closed, "level {level}");
+            assert_eq!(space.write(FIRST, &byte), closed, "level {level}");
+            assert_eq!(byte, [0xee]);
+            change(&mut space, USER);
+
+            assert_eq!(space.write(FIRST, &byte), Ok(()));
+            assert_eq!(space.memory(FIRST)[0], 0xee);
+        }
+    }
+
+    #[test]
+    fn numbers_have_their_lowest_byte_first() {
+        let memory = memory_with(3 + 4);
+        let mut space = three_pages(&memory);
+        // Two bytes before the border, and the others after it.
+        let address = FIRST + PAGE_SIZE - 2;
+        space.write(address, &[1, 2, 3, 4, 5, 6, 7, 0x88]).unwrap();
+        assert_eq!(space.read_u32(address), Ok(0x0403_0201));
+        assert_eq!(space.read_u64(address), Ok(0x8807_0605_0403_0201));
+        // The last numbers in the third page, then one byte further.
+        let end = FIRST + 3 * PAGE_SIZE;
+        assert_eq!(space.read_u32(end - 4), Ok(0));
+        assert_eq!(space.read_u64(end - 8), Ok(0));
+        assert_eq!(space.read_u32(end - 3), Err(CopyError::NotMapped));
+        assert_eq!(space.read_u64(end - 7), Err(CopyError::NotMapped));
+        assert_eq!(space.read_u64(KERNEL[0]), Err(CopyError::OutsideRange));
     }
 
     /// What the tables should map: the address of each page, and its access.

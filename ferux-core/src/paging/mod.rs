@@ -79,6 +79,8 @@ use image::Image;
 use range::LiveTables;
 #[cfg(target_os = "none")]
 use space::AddressSpace;
+#[cfg(target_os = "none")]
+use user::FrameMemory;
 use walk::{EditTables, table_index, walk};
 #[cfg(target_os = "none")]
 use walk::{Tables, find, visit};
@@ -692,6 +694,24 @@ impl EditTables for DirectMapTables {
                 options(nostack, preserves_flags),
             );
         }
+    }
+}
+
+#[cfg(target_os = "none")]
+impl FrameMemory for DirectMapTables {
+    unsafe fn copy_from_frame(&self, physical: u64, to: &mut [u8]) {
+        let from = (self.direct_map + physical) as *const u8;
+        // SAFETY: The direct map has every frame of the frame allocator. The caller
+        // guarantees that the bytes are in one of them, and that nothing writes to
+        // them now. `to` is memory of the kernel, so it is in no frame of a program.
+        unsafe { from.copy_to_nonoverlapping(to.as_mut_ptr(), to.len()) };
+    }
+
+    unsafe fn copy_to_frame(&mut self, physical: u64, from: &[u8]) {
+        let to = (self.direct_map + physical) as *mut u8;
+        // SAFETY: As above. The direct map of the frames is writable, and the caller
+        // guarantees that nothing else uses the bytes now.
+        unsafe { to.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
     }
 }
 

@@ -398,6 +398,12 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "user_copy",
+        kernel: Kernel::Test("user_copy"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
         name: "user_space_in_use",
         kernel: Kernel::Test("user_space_in_use"),
         setup: Setup::Plain,

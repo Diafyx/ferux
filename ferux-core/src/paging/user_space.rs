@@ -2,8 +2,9 @@
 //! kernel in the upper half.
 //!
 //! [`UserSpace::new`] makes an address space that has only the kernel.
-//! [`UserSpace::map`] adds memory for the program. Dropping the value gives all
-//! of it back, with the page tables.
+//! [`UserSpace::map`] adds memory for the program. [`UserSpace::read`] and
+//! [`UserSpace::write`] copy data between the program and the kernel. Dropping the
+//! value gives all memory back, with the page tables.
 //!
 //! No program runs yet, so the kernel does not use this module. In test kernels,
 //! `UserSpace::activate` lets the CPU use an address space for a moment.
@@ -31,10 +32,10 @@ use super::{DirectMapTables, EDITS, Error as PagingError};
 use crate::frames::{self, OutOfFrames};
 use crate::{boot, cpu};
 #[cfg(feature = "user-space-tests")]
-use {super::MappedPage, core::arch::asm, core::ptr};
+use {super::MappedPage, core::arch::asm};
 
 pub use super::entry::Access;
-pub use super::user::Error;
+pub use super::user::{CopyError, Error};
 
 /// The address space of one program, and all memory that the program has.
 #[must_use = "dropping the address space gives its memory back at once"]
@@ -83,6 +84,42 @@ impl UserSpace {
         self.tables.unmap(address, count)
     }
 
+    /// Fills `buffer` with the memory of the program from `address` on. The CPU does
+    /// not have to use the address space.
+    ///
+    /// The address and the length can be anything: if the program must not read all
+    /// of the bytes itself, the result is an error. Then `buffer` may hold a part of
+    /// the data, and must not be used. An empty `buffer` is right at any address.
+    ///
+    /// Copy data only once, and check the copy. The program can change its memory
+    /// before a second copy.
+    pub fn read(&self, address: u64, buffer: &mut [u8]) -> Result<(), CopyError> {
+        self.tables.read(address, buffer)
+    }
+
+    /// Writes `data` to the memory of the program from `address` on. The CPU does
+    /// not have to use the address space.
+    ///
+    /// The address can be anything: if the program must not write all of the bytes
+    /// itself, the result is an error. A write can fail after a part of the data was
+    /// written: all of it that is in the pages before the wrong one. For
+    /// [`CopyError::OutsideRange`], nothing was written. An empty `data` is right at
+    /// any address.
+    pub fn write(&mut self, address: u64, data: &[u8]) -> Result<(), CopyError> {
+        self.tables.write(address, data)
+    }
+
+    /// Reads a 32-bit number, with the lowest byte first, as x86-64 stores it. It
+    /// can be at any address, also across a page border.
+    pub fn read_u32(&self, address: u64) -> Result<u32, CopyError> {
+        self.tables.read_u32(address)
+    }
+
+    /// As [`read_u32`](Self::read_u32), for a 64-bit number.
+    pub fn read_u64(&self, address: u64) -> Result<u64, CopyError> {
+        self.tables.read_u64(address)
+    }
+
     /// Whether the CPU uses these page tables now.
     fn is_active(&self) -> bool {
         cpu::page_table_root() == self.tables.root()
@@ -115,25 +152,6 @@ impl UserSpace {
     pub fn for_each_page(&self, mut f: impl FnMut(MappedPage)) {
         let _edits = EDITS.lock();
         self.tables.for_each_page(&mut f);
-    }
-
-    /// Writes `value` to the memory of the program at `address`, also if the
-    /// program itself may only read it. The CPU does not have to use the address
-    /// space, because this goes through the direct map.
-    ///
-    /// # Panics
-    ///
-    /// If the program has no memory there, or `address` is not a multiple of 8.
-    pub fn write(&mut self, address: u64, value: u64) {
-        let page = self.page_of_program(address);
-        let direct_map = boot::hhdm_offset().expect("`new` needs the direct map");
-        let pointer: *mut u64 =
-            ptr::with_exposed_provenance_mut((direct_map + page.translate(address)) as usize);
-        // SAFETY: The page is open to user mode, so it is a frame that only this
-        // address space owns. The direct map has it, writable. No reference to the
-        // memory exists, and `self` is borrowed exclusively, so nothing else uses
-        // it now. The pointer is aligned, and the 8 bytes are in the page.
-        unsafe { pointer.write_volatile(value) };
     }
 
     /// Lets the CPU use this address space while `f` runs. After that, it uses
@@ -174,15 +192,6 @@ impl UserSpace {
         drop(self);
         panic!("the page tables that the CPU uses are free");
     }
-
-    /// The page of the program that has the 8 bytes at `address`.
-    fn page_of_program(&self, address: u64) -> MappedPage {
-        assert!(address.is_multiple_of(8), "{address:#x} is not aligned");
-        self.tables
-            .find(address)
-            .filter(|page| page.user)
-            .unwrap_or_else(|| panic!("the program has no memory at {address:#x}"))
-    }
 }
 
 /// An address space that the CPU uses now.
@@ -199,7 +208,11 @@ impl ActiveSpace<'_> {
     ///
     /// If the program has no memory there, or `address` is not a multiple of 8.
     pub fn read(&self, address: u64) -> u64 {
-        self.space.page_of_program(address);
+        assert!(address.is_multiple_of(8), "{address:#x} is not aligned");
+        assert!(
+            self.space.read_u64(address).is_ok(),
+            "the program has no memory at {address:#x}"
+        );
         let value: u64;
         // SAFETY: The page tables of the address space map the 8 bytes, which are
         // in one page, and the memory is initialized. In ring 0, the CPU may read

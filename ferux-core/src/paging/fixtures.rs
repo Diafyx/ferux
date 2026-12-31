@@ -12,6 +12,7 @@ use super::build::{BuildError, build};
 use super::entry::{PRESENT, WRITABLE};
 use super::image::{Image, PT_GNU_RELRO, PT_LOAD};
 use super::space::AddressSpace;
+use super::user::FrameMemory;
 use super::walk::{EditTables, Tables, find, table_index};
 use super::{ENTRIES, InitError, MappedPage, PAGE_SIZE};
 use crate::boot::{MemoryKind, MemoryRegion};
@@ -75,6 +76,21 @@ impl EditTables for FrameTables<'_> {
     unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
         // SAFETY: As for `read`.
         unsafe { self.entry(table, index).write(entry) }
+    }
+}
+
+impl FrameMemory for FrameTables<'_> {
+    unsafe fn copy_from_frame(&self, physical: u64, to: &mut [u8]) {
+        let from = self.memory.direct_map().wrapping_add(physical as usize);
+        // SAFETY: The caller guarantees that the bytes are in one frame of the
+        // `TestMemory`, and that nothing writes to them now.
+        unsafe { from.copy_to_nonoverlapping(to.as_mut_ptr(), to.len()) };
+    }
+
+    unsafe fn copy_to_frame(&mut self, physical: u64, from: &[u8]) {
+        let to = self.memory.direct_map().wrapping_add(physical as usize);
+        // SAFETY: As above, and nothing else uses the bytes now.
+        unsafe { to.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
     }
 }
 

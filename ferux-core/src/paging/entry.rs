@@ -39,7 +39,7 @@ pub(super) const PAT_HIGH_SHIFT_LARGE: u32 = 12;
 
 /// What may be done with a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Access {
+pub enum Access {
     /// Read, for constants.
     ReadOnly,
     /// Read and write, for variables and memory.
@@ -129,14 +129,14 @@ pub(super) const fn leaf(physical: u64, access: Access, cache: Cache, size: Size
 
 /// The entry that points to the table at `table`, in the tables of a program. As
 /// for [`table_entry`], the entries below it decide what is allowed there.
-#[cfg(test)]
+#[cfg(any(target_os = "none", test))]
 pub(super) const fn user_table_entry(table: u64) -> u64 {
     table_entry(table) | USER
 }
 
 /// The entry that maps a page of a program to the frame at `physical`. Programs
 /// have only small pages of normal memory.
-#[cfg(test)]
+#[cfg(any(target_os = "none", test))]
 pub(super) const fn user_leaf(physical: u64, access: Access) -> u64 {
     leaf(physical, access, Cache::WriteBack, Size::Small) | USER
 }

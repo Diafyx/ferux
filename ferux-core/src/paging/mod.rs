@@ -28,8 +28,10 @@
 //! present, so any access to it causes a page fault. It works before and after
 //! the switch.
 //!
-//! The page tables for the memory of programs are in `user`. The kernel does not
-//! use them yet, so only the unit tests build that code.
+//! Each program will have page tables of its own, in a
+//! [`user_space::UserSpace`]. They have the memory of the program in the lower
+//! half of the address space, and the kernel in the upper half. No program runs
+//! yet, so the kernel does not use them.
 //!
 //! Ferux reaches the tables through the higher-half direct map (HHDM), which
 //! maps physical memory at a fixed offset.
@@ -45,8 +47,10 @@ pub mod pages;
 #[cfg(any(target_os = "none", test))]
 mod range;
 mod space;
-#[cfg(test)]
+#[cfg(any(target_os = "none", test))]
 mod user;
+#[cfg(target_os = "none")]
+pub mod user_space;
 mod walk;
 
 #[cfg(target_os = "none")]
@@ -338,7 +342,7 @@ pub fn init() -> Result<Summary, InitError> {
     // Held until the switch is done, so no edit runs during it, and interrupts
     // are off.
     let mut edits = EDITS.lock();
-    if edits.own_tables {
+    if edits.own_root.is_some() {
         return Err(InitError::AlreadyInitialized);
     }
     if !cpu::idt::is_loaded() {
@@ -367,8 +371,11 @@ pub fn init() -> Result<Summary, InitError> {
         None => None,
     };
 
-    let tables = DirectMapTables { direct_map };
     let old_root = cpu::page_table_root();
+    let tables = DirectMapTables {
+        direct_map,
+        fixed_table: old_root,
+    };
     let is_absent = |address: u64| find(&tables, old_root, address).is_none();
     let absent = image.pages().map(|(address, _)| address);
     check_absent_pages(absent.filter(|&page| is_absent(page)), edits.guard_pages)?;
@@ -412,7 +419,7 @@ pub fn init() -> Result<Summary, InitError> {
         root,
         "the CPU does not use the new page tables"
     );
-    edits.own_tables = true;
+    edits.own_root = Some(root);
     // The next function takes a lock that is never held together with this one.
     drop(edits);
     pages::open();
@@ -503,10 +510,10 @@ fn compare_with_active(
     Ok(())
 }
 
-/// Whether the CPU uses the page tables that [`init`] built.
+/// Whether [`init`] has switched to Ferux's own page tables.
 #[cfg(target_os = "none")]
 pub(crate) fn own_tables_active() -> bool {
-    EDITS.lock().own_tables
+    EDITS.lock().own_root.is_some()
 }
 
 /// Returns the page that `address` is in, or `None` if it is not mapped. The
@@ -602,6 +609,15 @@ unsafe fn unmap(tables: &mut impl EditTables, root: u64, address: u64) -> Result
 struct DirectMapTables {
     /// The virtual address of physical address 0 in the direct map.
     direct_map: u64,
+    /// The physical address of a top-level table that must not change, because
+    /// its upper half is the kernel, in every address space.
+    ///
+    /// The address space of a program has copies of these entries (see `user`).
+    /// If one of them changed after boot, the kernel would have different memory
+    /// in different address spaces. So [`write`](EditTables::write) checks every
+    /// edit. For the tables that the CPU uses, this is the table in CR3. For the
+    /// tables of a program that the CPU does not use, it is the kernel's.
+    fixed_table: u64,
 }
 
 #[cfg(target_os = "none")]
@@ -615,7 +631,12 @@ impl DirectMapTables {
             return Err(Error::FiveLevelPaging);
         }
         let direct_map = boot::hhdm_offset().ok_or(Error::NoDirectMap)?;
-        Ok((Self { direct_map }, cpu::page_table_root()))
+        let root = cpu::page_table_root();
+        let tables = Self {
+            direct_map,
+            fixed_table: root,
+        };
+        Ok((tables, root))
     }
 
     /// The virtual address of entry `index` of the table at `table`.
@@ -641,7 +662,14 @@ impl Tables for DirectMapTables {
 
 #[cfg(target_os = "none")]
 impl EditTables for DirectMapTables {
+    /// # Panics
+    ///
+    /// If the entry is in the top-level table that must not change.
     unsafe fn write(&mut self, table: u64, index: usize, entry: u64) {
+        assert!(
+            table != self.fixed_table,
+            "entry {index} of the kernel's top-level page table must not change after boot"
+        );
         // The write is an `asm!` block without the `nomem` option. So the
         // compiler finishes every memory access that comes before it in the
         // code, and starts none that comes after it. A page table entry changes
@@ -652,9 +680,10 @@ impl EditTables for DirectMapTables {
         // - The last use of a page must be over before its entry is cleared.
         //
         // SAFETY: As for `read`. The direct map of both kinds of memory is
-        // writable. Every edit holds the `EDITS` lock, so no other edit
-        // writes at the same time. The caller guarantees that the new entry
-        // is sound.
+        // writable. Every edit of the kernel's tables holds the `EDITS` lock,
+        // and every edit of a program's tables has exclusive access to its
+        // `UserSpace`. So no other edit writes at the same time. The caller
+        // guarantees that the new entry is sound.
         unsafe {
             asm!(
                 "mov qword ptr [{address}], {entry}",
@@ -680,17 +709,18 @@ unsafe impl LiveTables for DirectMapTables {
 struct Edits {
     /// How many guard pages were unmapped.
     guard_pages: usize,
-    /// Whether the active tables are the ones that [`init`] built.
-    own_tables: bool,
+    /// The physical address of the top-level table that [`init`] built, once the
+    /// CPU uses it.
+    own_root: Option<u64>,
 }
 
-/// Held during every edit and during [`init`], so only one of them runs at a
-/// time. The frame allocator may be called while it is held, but the lock of
+/// Held during every edit of the kernel's tables and during [`init`], so only one
+/// of them runs at a time. The frame allocator may be called while it is held, but the lock of
 /// the addresses in `range` must not be taken.
 #[cfg(target_os = "none")]
 static EDITS: SpinLock<Edits> = SpinLock::new(Edits {
     guard_pages: 0,
-    own_tables: false,
+    own_root: None,
 });
 
 /// A mapped page of device registers. The mapping stays for the rest of the
@@ -777,7 +807,7 @@ impl DevicePage {
 ///   addresses.
 #[cfg(target_os = "none")]
 pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
-    if !EDITS.lock().own_tables {
+    if !own_tables_active() {
         return Err(Error::NotReady);
     }
     if !physical.is_multiple_of(PAGE_SIZE) {

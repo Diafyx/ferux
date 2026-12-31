@@ -392,6 +392,26 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "user_space",
+        kernel: Kernel::Test("user_space"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "user_space_in_use",
+        kernel: Kernel::Test("user_space_in_use"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] an address space may be dropped after the CPU used it\n",
+                "KERNEL PANIC: the address space of a program was dropped while the CPU used it\n",
+                "  at ",
+                "user_space.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "page_after_free",
         kernel: Kernel::Test("page_after_free"),
         setup: Setup::Plain,

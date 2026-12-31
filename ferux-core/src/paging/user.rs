@@ -1,9 +1,9 @@
 //! The memory of a program: the page tables for the lower half of the address
 //! space, and every frame that they lead to.
 //!
-//! The kernel cannot use this code yet, so only the unit tests build it. It
-//! works on every set of tables that implements [`EditTables`], like the code
-//! for kernel memory in `range`. There are two differences:
+//! The code works on every set of tables that implements [`EditTables`], like
+//! the code for kernel memory in `range`. The kernel uses it through
+//! `user_space`. There are two differences to kernel memory:
 //!
 //! - The addresses come from the file of the program or from the program itself.
 //!   So a wrong address or a wrong number of pages is an error, never a panic.
@@ -13,16 +13,31 @@
 //! Every page and every table is open to user mode. Entries for the kernel come
 //! from other functions, which cannot set the bit for that (see `entry`).
 //!
+//! # The upper half
+//!
+//! When a program causes an interrupt, the CPU stays on the page tables of the
+//! program. So the kernel must be in them too, at the same addresses. A
+//! top-level table from [`UserTables::with_kernel`] has copies of the upper 256
+//! entries of the kernel's top-level table. They lead to the *same* tables at
+//! level 3, so every later change of kernel memory below them is visible in all
+//! address spaces. This works because the entries themselves never change after
+//! boot (see `fixed_table` in `DirectMapTables`).
+//!
+//! The tables of the kernel do not belong to a [`UserTables`]. It never writes
+//! to them and never frees them.
+//!
 //! # The TLB
 //!
 //! Nothing here flushes the TLB, because the CPU must not use the tables while
-//! they change. A change needs exclusive access to the [`UserSpace`], so the
+//! they change. A change needs exclusive access to the [`UserTables`], so the
 //! compiler refuses it while something else borrows the value.
 
 use core::mem;
 use core::ops::Range;
 
-use super::entry::{ADDRESS, Access, MappedPage, user_leaf, user_table_entry};
+use super::entry::{ADDRESS, Access, MappedPage, USER, user_leaf, user_table_entry};
+#[cfg(any(feature = "user-space-tests", test))]
+use super::walk::visit;
 use super::walk::{EditTables, find, shift, table_index};
 use super::{ENTRIES, PAGE_SIZE};
 use crate::frames::{FrameAllocator, OutOfFrames};
@@ -32,16 +47,18 @@ use crate::frames::{FrameAllocator, OutOfFrames};
 /// The first 64 KiB are left out, so that a null pointer faults, also with a
 /// small offset. The last page of the lower half is left out, as in Linux: some
 /// CPUs have errors that code at its very end can cause.
+///
+/// The upper half is the kernel's, so nothing here ever changes an entry for it.
 pub(super) const USER_PAGES: Range<u64> = 0x1_0000..0x7fff_ffff_f000;
 
 /// Why pages of a program could not be mapped or unmapped. Nothing changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub enum Error {
     /// The request is for no pages.
     NoPages,
     /// The address is not at the start of a page.
     NotAligned,
-    /// Some of the pages are not in [`USER_PAGES`].
+    /// Some of the pages are not at addresses that a program can use.
     OutsideRange,
     /// One of the pages to map is mapped already.
     AlreadyMapped,
@@ -64,11 +81,12 @@ impl From<OutOfFrames> for Error {
 ///
 /// Between two calls, this is always true:
 ///
-/// - Every entry that is not empty is from [`user_leaf`] or
+/// - Every entry for the lower half that is not empty is from [`user_leaf`] or
 ///   [`user_table_entry`], and leads to a frame of `frames` that has no other
 ///   owner and no other entry.
 /// - Every table except the top-level one has an entry that is not empty.
-pub(super) struct UserSpace<'a, T: EditTables> {
+/// - The entries for the upper half are empty, or those of the kernel.
+pub(super) struct UserTables<'a, T: EditTables> {
     tables: T,
     /// Where the frames for pages and page tables come from, and go back to.
     frames: &'a FrameAllocator,
@@ -76,7 +94,7 @@ pub(super) struct UserSpace<'a, T: EditTables> {
     root: u64,
 }
 
-impl<'a, T: EditTables> UserSpace<'a, T> {
+impl<'a, T: EditTables> UserTables<'a, T> {
     /// Creates an address space that maps nothing. It needs one frame, for the
     /// top-level table.
     ///
@@ -95,6 +113,54 @@ impl<'a, T: EditTables> UserSpace<'a, T> {
             frames,
             root,
         })
+    }
+
+    /// Creates an address space that maps only the kernel, in the upper half.
+    /// `kernel_root` is the physical address of the kernel's top-level table.
+    ///
+    /// # Panics
+    ///
+    /// If one of the entries for the kernel is open to user mode.
+    ///
+    /// # Safety
+    ///
+    /// As for [`new`](Self::new). `tables` must also read the table at
+    /// `kernel_root`. Its entries for the upper half must not change, and the
+    /// tables that they lead to must stay, as long as the value exists.
+    pub(super) unsafe fn with_kernel(
+        tables: T,
+        frames: &'a FrameAllocator,
+        kernel_root: u64,
+    ) -> Result<Self, OutOfFrames> {
+        // SAFETY: The caller guarantees the same conditions.
+        let mut space = unsafe { Self::new(tables, frames)? };
+        for index in ENTRIES / 2..ENTRIES {
+            // SAFETY: The caller guarantees that this is a page table. An index is
+            // less than 512.
+            let entry = unsafe { space.tables.read(kernel_root, index) };
+            assert!(
+                entry & USER == 0,
+                "entry {index} of the kernel's page tables is open to user mode"
+            );
+            // SAFETY: The table is ours, and the CPU does not use it yet. The entry
+            // maps the kernel at the same addresses as before, with the same
+            // rights.
+            unsafe { space.tables.write(space.root, index, entry) };
+        }
+        Ok(space)
+    }
+
+    /// The physical address of the top-level table.
+    #[cfg(target_os = "none")]
+    pub(super) fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// Calls `f` with every page that is mapped, also those of the kernel, from
+    /// the lowest address up.
+    #[cfg(any(feature = "user-space-tests", test))]
+    pub(super) fn for_each_page(&self, f: &mut impl FnMut(MappedPage)) {
+        visit(&self.tables, self.root, f);
     }
 
     /// Returns the page that `address` is in, or `None` if it is not mapped.
@@ -232,13 +298,14 @@ impl<'a, T: EditTables> UserSpace<'a, T> {
     }
 }
 
-impl<T: EditTables> Drop for UserSpace<'_, T> {
+impl<T: EditTables> Drop for UserTables<'_, T> {
     fn drop(&mut self) {
         // Nothing is ever mapped outside this range.
         self.clear(USER_PAGES);
         // SAFETY: `new` forgot the owner of the frame, and this is the only place
-        // that frees it. The table is empty, and the caller of `new` guarantees
-        // that the CPU does not use it any more.
+        // that frees it. The table has at most the entries of the kernel now,
+        // whose tables stay. The caller of `new` guarantees that the CPU does not
+        // use the table any more.
         unsafe { self.frames.free(self.root) };
     }
 }
@@ -271,9 +338,9 @@ fn each_page(pages: &Range<u64>) -> impl Iterator<Item = u64> + use<> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::super::entry::Cache;
+    use super::super::entry::{Cache, Size, leaf, table_entry};
     use super::super::fixtures::FrameTables;
-    use super::super::walk::visit;
+    use super::super::walk::Tables;
     use super::*;
     use crate::frames::fixtures::{TestMemory, filled};
     use Access::{Executable, ReadOnly, Writable};
@@ -284,12 +351,12 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const GIB_512: u64 = 1 << 39;
 
-    type TestSpace<'a> = UserSpace<'a, FrameTables<'a>>;
+    type TestSpace<'a> = UserTables<'a, FrameTables<'a>>;
 
     fn new_space(memory: &TestMemory) -> Result<TestSpace<'_>, OutOfFrames> {
         // SAFETY: `FrameTables` reaches all frames of the memory. No CPU uses the
         // tables.
-        unsafe { UserSpace::new(FrameTables { memory }, &memory.allocator) }
+        unsafe { UserTables::new(FrameTables { memory }, &memory.allocator) }
     }
 
     /// Memory with `free` frames, and an address space that took one more.
@@ -305,7 +372,7 @@ mod tests {
         /// Every page that is mapped, in order.
         fn pages(&self) -> Vec<MappedPage> {
             let mut pages = Vec::new();
-            visit(&self.tables, self.root, &mut |page| pages.push(page));
+            self.for_each_page(&mut |page| pages.push(page));
             pages
         }
 
@@ -597,6 +664,117 @@ mod tests {
         assert!(filled(other.memory(MIB_2), 3));
         drop(other);
         assert_eq!(free(), 24);
+    }
+
+    /// The addresses of three top-level entries that the kernel has: its direct
+    /// map, kernel memory, and the kernel image.
+    const KERNEL: [u64; 3] = [
+        0xffff_8000_0000_0000,
+        0xffff_ff00_0000_0000,
+        0xffff_ffff_8000_0000,
+    ];
+
+    /// Takes a frame that is never freed, and returns its physical address.
+    fn kernel_frame(memory: &TestMemory) -> u64 {
+        let frame = memory.allocator.allocate(1, 1).unwrap();
+        let address = frame.physical_address();
+        mem::forget(frame);
+        address
+    }
+
+    /// Maps a page as the kernel does, with the page tables that it needs.
+    fn map_for_the_kernel(memory: &TestMemory, root: u64, address: u64) {
+        let mut tables = FrameTables { memory };
+        let mut table = root;
+        for level in [4, 3, 2] {
+            let index = table_index(address, level);
+            // SAFETY: These are page tables in frames of the memory. No CPU uses
+            // them.
+            unsafe {
+                if tables.read(table, index) == 0 {
+                    tables.write(table, index, table_entry(kernel_frame(memory)));
+                }
+                table = tables.read(table, index) & ADDRESS;
+            }
+        }
+        let page = leaf(
+            kernel_frame(memory),
+            Writable,
+            Cache::WriteBack,
+            Size::Small,
+        );
+        // SAFETY: As above.
+        unsafe { tables.write(table, table_index(address, 1), page) };
+    }
+
+    #[test]
+    fn the_kernel_is_shared_and_closed_to_user_mode() {
+        let memory = TestMemory::with_free_frames(40);
+        let free = || memory.allocator.counts().free;
+        let root = kernel_frame(&memory);
+        // The page in the lower half must not be in the new address space.
+        for page in [MIB_2].into_iter().chain(KERNEL) {
+            map_for_the_kernel(&memory, root, page);
+        }
+        let kernel = FrameTables { memory: &memory };
+        let top_level = || -> Vec<u64> {
+            // SAFETY: `root` is a page table in a frame of the memory.
+            let entry = |index| unsafe { kernel.read(root, index) };
+            (0..ENTRIES).map(entry).collect()
+        };
+        let old_entries = top_level();
+        let old_free = free();
+        let new = || {
+            let tables = FrameTables { memory: &memory };
+            // SAFETY: `FrameTables` reaches all frames of the memory. No CPU uses
+            // the tables, and the kernel's are never freed.
+            unsafe { UserTables::with_kernel(tables, &memory.allocator, root) }.unwrap()
+        };
+
+        let mut space = new();
+        assert_eq!(free(), old_free - 1);
+        let pages = space.pages();
+        assert_eq!(addresses(&pages), KERNEL);
+        for page in pages {
+            assert_eq!(find(&kernel, root, page.address), Some(page));
+            assert!(!page.user);
+        }
+
+        space.map(MIB_2, 2, Writable).unwrap();
+        space.map(USER_PAGES.end - PAGE_SIZE, 1, ReadOnly).unwrap();
+        let open: Vec<bool> = space.pages().iter().map(|page| page.user).collect();
+        assert_eq!(open, [true, true, true, false, false, false]);
+
+        // The kernel maps one more page, with new tables at levels 2 and 1.
+        let later = KERNEL[1] + GIB;
+        map_for_the_kernel(&memory, root, later);
+        assert!(space.find(later).is_some());
+        assert_eq!(space.find(later), find(&kernel, root, later));
+
+        // Dropping the address space leaves everything of the kernel.
+        drop(space);
+        assert_eq!(free(), old_free - 3);
+        assert_eq!(top_level(), old_entries);
+        assert_eq!(
+            addresses(&new().pages()),
+            [KERNEL[0], KERNEL[1], later, KERNEL[2]]
+        );
+    }
+
+    #[test]
+    #[should_panic = "entry 510 of the kernel's page tables is open to user mode"]
+    fn a_kernel_entry_that_is_open_to_user_mode_is_refused() {
+        let memory = TestMemory::with_free_frames(20);
+        let root = kernel_frame(&memory);
+        map_for_the_kernel(&memory, root, KERNEL[1]);
+        let mut tables = FrameTables { memory: &memory };
+        // SAFETY: These are page tables in frames of the memory. No CPU uses them,
+        // and the kernel's are never freed.
+        unsafe {
+            let entry = tables.read(root, 510);
+            tables.write(root, 510, entry | USER);
+            let _ = UserTables::with_kernel(tables, &memory.allocator, root);
+        }
     }
 
     #[test]

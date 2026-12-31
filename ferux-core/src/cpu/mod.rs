@@ -55,8 +55,8 @@ pub(crate) fn page_table_root() -> u64 {
 ///
 /// - `root` must be the physical address of a top-level page table for 4-level
 ///   paging. No Rust reference to it or to a table below it may exist, and
-///   all of them must stay unchanged, except through `paging`, for the rest
-///   of the run.
+///   all of them must stay unchanged, except through `paging`, until the CPU
+///   uses other tables.
 /// - The tables must map every address that the kernel still uses to the same
 ///   memory as before, with the rights that each use needs. That includes the
 ///   code that runs, the stack, the GDT, the TSS and the IDT.

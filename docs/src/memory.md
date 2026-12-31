@@ -134,7 +134,7 @@ Then `init` writes the address of the new top-level table to CR3. Every address 
 
 `paging::lookup(address)` returns the page that an address is in, as the active tables say, and `paging::for_each_page` goes through all of them. The test kernels use both.
 
-After the switch, the page tables change in three places: [kernel memory](#kernel-memory) is mapped and unmapped, a page of [device registers](#device-registers) is mapped, and a [guard page](#guard-pages) is unmapped. No entry of the top-level table changes any more.
+After the switch, the page tables change in three places: [kernel memory](#kernel-memory) is mapped and unmapped, a page of [device registers](#device-registers) is mapped, and a [guard page](#guard-pages) is unmapped. No entry of the top-level table changes any more. The function that writes page table entries checks this, and panics otherwise, because the [address spaces of programs](#the-shared-upper-half) have copies of these entries.
 
 ## Kernel memory
 
@@ -163,7 +163,7 @@ The functions need no heap, because the [kernel heap](heap.md#large-requests) is
 
 Kernel memory has a range of 1 GiB at `0xffffff0000000000`. A bitmap has one bit for each page, 32 KiB in all, and uses the same code as [the frame allocator](#the-bitmap). A request takes the first free addresses that fit.
 
-The range has entry 510 of the top-level table to itself. `paging::init` adds the level 3 table for it, which is empty at first. So no entry of the top-level table has to change later. Tables at level 2 and 1 are added when a request needs them, and stay for the rest of the run. For the whole range, they take at most 513 frames, about 2 MiB.
+The range has entry 510 of the top-level table to itself. `paging::init` adds the level 3 table for it, which is empty at first. So no entry of the top-level table has to change later, and the range is in [every address space](#the-shared-upper-half). Tables at level 2 and 1 are added when a request needs them, and stay for the rest of the run. For the whole range, they take at most 513 frames, about 2 MiB.
 
 ### Giving memory back
 
@@ -187,16 +187,16 @@ Three locks are involved. The frame allocator may be called while the page table
 
 ## Memory of programs
 
-Programs do not run yet, so the kernel does not use this part, and only the unit tests build it. The code is in `ferux-core/src/paging/user.rs`.
+Programs do not run yet, so only the test kernels use this part. The code is in `ferux-core/src/paging/user_space.rs` and `user.rs`.
 
-Each program will have page tables of its own for the lower half of the address space. The type `UserSpace` owns these tables and all memory in them. The addresses are divided like this:
+Each program will have an address space of its own, a `UserSpace`. It has page tables for the lower half, which belong to the program, and [shares the upper half with the kernel](#the-shared-upper-half). `UserSpace::new()` makes one without memory for the program. The type owns the tables for the lower half and all memory in them. The addresses are divided like this:
 
 | Virtual addresses | Who may use them |
 |---|---|
 | `0x0` to `0xffff` | Nobody. They are never mapped, so a null pointer causes a page fault, also with a small offset. |
 | `0x10000` to `0x7fffffffefff` | The program |
 | `0x7ffffffff000` to `0x7fffffffffff` | Nobody. This is the last page of the lower half, and it is never mapped. Some CPUs have errors that code at its very end can cause. |
-| From `0xffff800000000000` | The kernel |
+| From `0xffff800000000000` | The kernel, the same in every address space |
 
 `map(address, count, access)` maps `count` pages to new frames filled with zeros. `unmap(address, count)` gives pages back. The addresses will come from program files and from programs, so a wrong one is an error and never a panic:
 
@@ -215,15 +215,43 @@ These rules hold:
 - **No page is both writable and executable.** A page is read-only, writable or executable, as for the kernel.
 - **Every page is open to user mode, and no page of the kernel is.** The CPU lets a program use a page only if the entries at all four levels have the *user* bit. The functions that make entries for the kernel cannot set it. Two other functions make the entries for programs.
 - **A page table is freed with its last page.** This is different from [kernel memory](#the-range), where page tables stay.
-- **There is one owner.** Dropping a `UserSpace` gives every page and every page table back to the frame allocator. The page tables themselves are the only list of these frames.
-- **A change needs exclusive access.** The compiler refuses to change the tables while something else uses them. So the CPU cannot have old translations of a page that is freed, and nothing has to be flushed.
+- **There is one owner.** Dropping a `UserSpace` gives every page of the program and every page table for them back to the frame allocator. The page tables themselves are the only list of these frames.
+- **A change needs exclusive access.** The compiler refuses to change the tables while something else uses them. Code that lets the CPU use the tables borrows the `UserSpace` until the CPU uses other tables again. So the CPU cannot have old translations of a page that is freed, and nothing has to be flushed.
+
+### The shared upper half
+
+When a program causes an interrupt, the CPU stays on the page tables of the program. The handler, its stack and everything that it uses must be mapped there too. So the kernel is in every address space, at the same addresses, and closed to user mode.
+
+A new top-level table gets copies of entries 256 to 511 of the kernel's top-level table. They lead to the same level 3 tables, not to copies of them:
+
+| Entries | Kernel's top-level table | Top-level table of a program |
+|---|---|---|
+| 0 to 255 | Empty | Lead to the tables of the program |
+| 256 to 511 | Lead to the tables of the kernel | Lead to the same tables of the kernel |
+
+So when the kernel maps or unmaps memory for itself, the change is there in all address spaces at once. This works only if the top-level entries themselves never change after boot. `paging::init` makes all of them, and every later write to a page table checks that it is not in that table.
+
+The kernel's tables do not belong to a `UserSpace`. Dropping one frees its top-level table, but nothing that entries 256 to 511 lead to.
+
+### Switching to an address space
+
+Writing the address of a top-level table to CR3 makes the CPU use it. The code goes on at the same addresses, because the kernel is in both. The same instruction drops all translations that the CPU has cached, also those from the upper levels, because Ferux uses no global pages and no process-context identifiers. `paging::init` checks that both are off.
+
+An address space must not be dropped while the CPU uses it. The compiler refuses that, because the CPU uses it only while it is borrowed. As one more check, dropping a `UserSpace` reads CR3, and panics if its table is there. Then nothing is freed, and the panic report works as always, because the kernel is in those tables too.
+
+`UserSpace::activate(f)` runs a function while the CPU uses the address space, with interrupts off, and then loads the page tables from before. It is behind the Cargo feature `user-space-tests`, which only the test kernels enable, like the functions that look at every page and that write to the memory of a program.
+
+### Protection against Meltdown
+
+There is none. Some CPUs, mainly older ones from Intel, have an error that lets a program find out what is in kernel memory by measuring times. The user bit does not stop that, because the kernel is mapped while the program runs. The direct map has all memory that Ferux uses, so a program could read the memory of other programs too. Protection would need separate page tables for the kernel, which make every entry to the kernel slower.
 
 ### Not supported yet
 
-- The CPU cannot use these tables, because the kernel is not mapped in them.
+- No code runs in user mode.
 - Programs cannot share memory.
 - All memory is taken when it is mapped, not when it is used first. There is no copy on write.
 - There are no large pages for programs.
+- With more than one CPU core, a `UserSpace` must not be in use on any of them when it is dropped.
 
 ## Device registers
 
@@ -263,7 +291,9 @@ A guard page can be unmapped before or after the switch to Ferux's own page tabl
 
 In the range for kernel memory, the entry of a page must be empty before the page is mapped, and present before it is unmapped. Anything else means that the bookkeeping is wrong, so it is a panic.
 
-One lock makes sure that only one edit runs at a time, and none during the switch.
+The top-level table of the kernel must not change after boot. The function that writes an entry compares the address of the table with it, whoever calls it, so such a write is a panic too.
+
+One lock makes sure that only one edit of the kernel's tables runs at a time, and none during the switch. The tables of a program need no lock, because a change needs exclusive access to its `UserSpace`.
 
 ## Testing
 
@@ -273,7 +303,7 @@ For the page tables, the unit tests build and read tables in ordinary memory. Th
 
 The unit tests of kernel memory use the real frame allocator, page tables in ordinary memory, and a list in place of the TLB. They check the order of the steps above, let requests fail at every possible point and compare the state before and after, and allocate and free from four threads.
 
-The unit tests of the memory of programs use the real frame allocator and page tables in ordinary memory too. They check the limits of the range, numbers of pages that overflow, and requests with a page that is mapped already or is missing. They let requests fail at every frame that they need and compare the state before and after. One test compares the tables and the number of free frames with a simple list after each of 5,000 steps.
+The unit tests of the memory of programs use the real frame allocator and page tables in ordinary memory too. They check the limits of the range, numbers of pages that overflow, and requests with a page that is mapped already or is missing. They let requests fail at every frame that they need and compare the state before and after. One test compares the tables and the number of free frames with a simple list after each of 5,000 steps. Another one checks that the upper half is shared with the kernel, that it is closed to user mode, and that dropping an address space leaves the kernel's tables as they were.
 
 | Test kernel | Checks |
 |---|---|
@@ -283,6 +313,8 @@ The unit tests of the memory of programs use the real frame allocator and page t
 | `guard_page` | The guard pages are not among the constants. One is unmapped once, a second unmap is refused, and Ferux's own page tables leave the page out. Another one is read, unmapped after the switch, and read again. The second read gives a page fault report with the page's address in CR2. |
 | `address_space` | On Ferux's own page tables, no page is writable and executable, for programs, or in the lower half. Code, constants and variables have the right access at both of their addresses. All usable and reclaimable memory is mapped, the framebuffer is write-combining, only the local APIC is uncached, it is the only page in the range for kernel memory, and the direct map has no other memory. Every other page belongs to the kernel image. The guard page below each stack is not mapped at either address. `init` is refused before the IDT is loaded, and when it is called a second time. |
 | `pages` | Kernel memory has the right access and holds zeros, while its frames are not in a row. Guard pages are not mapped. After 500 rounds of allocating and freeing, no frame is lost. An address that is used again leads to its new frame. A request for all free memory fails and is undone, and requests that are larger than the range are refused. |
+| `user_space` | Two address spaces have different data at the same address, and the CPU reads the right data in each. Meanwhile, interrupts are off, and a breakpoint is handled. Kernel memory that is mapped later is in both, also if it is mapped while the CPU uses one of them. All pages in the lower half are open to user mode, all pages of the kernel are there and closed to it, and no page is both writable and executable. After 1,000 address spaces, as many frames are free as after the first one. |
+| `user_space_in_use` | Dropping an address space that the CPU uses gives a panic report, which is printed while the CPU still uses it. |
 | `page_after_free` | A read of kernel memory that was given back gives a page fault report with error code `0x0`, a read of a page that is not mapped. |
 | `write_code`, `write_constant`, `write_constant_direct_map` | A write to code, to a constant, and to a constant through the direct map gives a page fault report with error code `0x3`, a write to a page that is mapped. |
 | `run_data`, `run_direct_map` | A jump to a variable and to a frame in the direct map gives a page fault report with error code `0x11`, an instruction fetch from a page that is mapped. |

@@ -125,6 +125,16 @@ harness = false
 test = false
 
 [[test]]
+name = "user_space"
+harness = false
+test = false
+
+[[test]]
+name = "user_space_in_use"
+harness = false
+test = false
+
+[[test]]
 name = "page_after_free"
 harness = false
 test = false
@@ -348,7 +358,7 @@ test = false
 ferux-core = { path = "../ferux-core" }
 
 [dev-dependencies]
-ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests", "heap-fill", "thread-tests", "measurements"] }
+ferux-core = { path = "../ferux-core", features = ["qemu-exit", "exception-tests", "heap-fill", "thread-tests", "measurements", "user-space-tests"] }
 
 [lints]
 workspace = true

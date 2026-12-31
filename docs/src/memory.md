@@ -1,6 +1,6 @@
 # Memory
 
-This chapter describes how Ferux hands out physical memory, the page tables that decide which virtual addresses lead to it, and how the kernel gets memory of its own.
+This chapter describes how Ferux hands out physical memory, the page tables that decide which virtual addresses lead to it, how the kernel gets memory of its own, and which memory programs will have.
 
 ## The frame allocator
 
@@ -93,7 +93,7 @@ Ferux's own page tables map these ranges. No other address is mapped.
 
 | Virtual addresses | What is there | Access |
 |---|---|---|
-| Below `0x0000800000000000` | Nothing. This half is for programs. | None |
+| Below `0x0000800000000000` | Nothing. This half is for [programs](#memory-of-programs). | None |
 | From the HHDM offset, `0xffff800000000000` in QEMU | The *higher-half direct map* (HHDM): physical address `p` is at virtual address `HHDM offset + p` | See the next table |
 | 1 GiB from `0xffffff0000000000` | [Kernel memory](#kernel-memory) and [device registers](#device-registers). Empty at the switch. | Read, write |
 | From `0xffffffff80000000` or above | The kernel image: headers and constants | Read |
@@ -185,6 +185,46 @@ Three locks are involved. The frame allocator may be called while the page table
 - Pages cannot grow or shrink.
 - With more than one CPU core, the other cores have to flush their TLBs too before a frame is given back.
 
+## Memory of programs
+
+Programs do not run yet, so the kernel does not use this part, and only the unit tests build it. The code is in `ferux-core/src/paging/user.rs`.
+
+Each program will have page tables of its own for the lower half of the address space. The type `UserSpace` owns these tables and all memory in them. The addresses are divided like this:
+
+| Virtual addresses | Who may use them |
+|---|---|
+| `0x0` to `0xffff` | Nobody. They are never mapped, so a null pointer causes a page fault, also with a small offset. |
+| `0x10000` to `0x7fffffffefff` | The program |
+| `0x7ffffffff000` to `0x7fffffffffff` | Nobody. This is the last page of the lower half, and it is never mapped. Some CPUs have errors that code at its very end can cause. |
+| From `0xffff800000000000` | The kernel |
+
+`map(address, count, access)` maps `count` pages to new frames filled with zeros. `unmap(address, count)` gives pages back. The addresses will come from program files and from programs, so a wrong one is an error and never a panic:
+
+| Error | Meaning |
+|---|---|
+| `NoPages` | `count` is 0. |
+| `NotAligned` | The address is not at the start of a page. |
+| `OutsideRange` | Some of the pages are not in the range for programs. |
+| `AlreadyMapped` | One of the pages to map is mapped already. |
+| `NotMapped` | One of the pages to unmap is not mapped. |
+| `OutOfFrames` | There are not enough free frames for the pages and their page tables. |
+
+These rules hold:
+
+- **An error changes nothing.** If the memory runs out halfway, the pages and the page tables that were added for the request are freed again.
+- **No page is both writable and executable.** A page is read-only, writable or executable, as for the kernel.
+- **Every page is open to user mode, and no page of the kernel is.** The CPU lets a program use a page only if the entries at all four levels have the *user* bit. The functions that make entries for the kernel cannot set it. Two other functions make the entries for programs.
+- **A page table is freed with its last page.** This is different from [kernel memory](#the-range), where page tables stay.
+- **There is one owner.** Dropping a `UserSpace` gives every page and every page table back to the frame allocator. The page tables themselves are the only list of these frames.
+- **A change needs exclusive access.** The compiler refuses to change the tables while something else uses them. So the CPU cannot have old translations of a page that is freed, and nothing has to be flushed.
+
+### Not supported yet
+
+- The CPU cannot use these tables, because the kernel is not mapped in them.
+- Programs cannot share memory.
+- All memory is taken when it is mapped, not when it is used first. There is no copy on write.
+- There are no large pages for programs.
+
 ## Device registers
 
 Devices such as the local APIC, the interrupt controller of each CPU core, have *registers* at fixed physical addresses. Reading or writing them talks to the device, not to memory. The direct map does not cover them, so they need a mapping of their own.
@@ -232,6 +272,8 @@ The unit tests of the frame allocator use ordinary memory in place of physical m
 For the page tables, the unit tests build and read tables in ordinary memory. They use the memory map of QEMU, one with 1 TiB, and random ones that are compared with a simple list. They check the entry encoding, the CPU checks, the ELF program headers, where large pages fit, and that every refused edit writes nothing. The two checks before the switch have tests of their own: each one gets tables with one mistake at a time, and must find it. Doc tests check that a `static` guard page compiles and that a `'static` reference to a constant one does not.
 
 The unit tests of kernel memory use the real frame allocator, page tables in ordinary memory, and a list in place of the TLB. They check the order of the steps above, let requests fail at every possible point and compare the state before and after, and allocate and free from four threads.
+
+The unit tests of the memory of programs use the real frame allocator and page tables in ordinary memory too. They check the limits of the range, numbers of pages that overflow, and requests with a page that is mapped already or is missing. They let requests fail at every frame that they need and compare the state before and after. One test compares the tables and the number of free frames with a simple list after each of 5,000 steps.
 
 | Test kernel | Checks |
 |---|---|

@@ -3,6 +3,10 @@
 //! [`leaf`] makes the entry that maps a page, from an [`Access`] and a
 //! [`Cache`] type. No [`Access`] is both writable and executable, so Ferux
 //! cannot make an entry for such a page.
+//!
+//! Only `user_leaf` and `user_table_entry` make entries that are open to code in
+//! ring 3. They are for the memory of programs. The tables of the kernel use
+//! [`leaf`] and [`table_entry`], which cannot set the bit for that.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +16,8 @@ use super::{LARGE_PAGE_SIZE, PAGE_SIZE};
 pub(super) const PRESENT: u64 = 1 << 0;
 /// Entry bit: writes are allowed.
 pub(super) const WRITABLE: u64 = 1 << 1;
-/// Entry bit: code in ring 3 may use the page. Ferux never sets it.
+/// Entry bit: code in ring 3 may use the page, if the entries at all levels have
+/// it. The entries for the kernel never do.
 pub(super) const USER: u64 = 1 << 2;
 /// Entry bit at levels 3 and 2: the entry maps a large page.
 pub(super) const LARGE: u64 = 1 << 7;
@@ -32,7 +37,7 @@ pub(super) const PAT_HIGH_SHIFT: u32 = 7;
 /// Bit 7 marks the large page itself.
 pub(super) const PAT_HIGH_SHIFT_LARGE: u32 = 12;
 
-/// What the kernel may do with a page.
+/// What may be done with a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
     /// Read, for constants.
@@ -122,6 +127,20 @@ pub(super) const fn leaf(physical: u64, access: Access, cache: Cache, size: Size
     physical | PRESENT | access | large | cache
 }
 
+/// The entry that points to the table at `table`, in the tables of a program. As
+/// for [`table_entry`], the entries below it decide what is allowed there.
+#[cfg(test)]
+pub(super) const fn user_table_entry(table: u64) -> u64 {
+    table_entry(table) | USER
+}
+
+/// The entry that maps a page of a program to the frame at `physical`. Programs
+/// have only small pages of normal memory.
+#[cfg(test)]
+pub(super) const fn user_leaf(physical: u64, access: Access) -> u64 {
+    leaf(physical, access, Cache::WriteBack, Size::Small) | USER
+}
+
 /// A page that page tables map, and what the CPU allows there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MappedPage {
@@ -205,6 +224,16 @@ mod tests {
             assert_eq!(entry, expected, "{access:?} {cache:?} {size:?}");
         }
         assert_eq!(table_entry(0x4000), 0x4003);
+
+        let user_entries = [
+            (ReadOnly, 0x8000_0000_0010_0005),
+            (Writable, 0x8000_0000_0010_0007),
+            (Executable, 0x0010_0005),
+        ];
+        for (access, expected) in user_entries {
+            assert_eq!(user_leaf(0x0010_0000, access), expected, "{access:?}");
+        }
+        assert_eq!(user_table_entry(0x4000), 0x4007);
     }
 
     #[test]
@@ -214,7 +243,21 @@ mod tests {
                 let entry = leaf(0, access, Cache::WriteBack, size);
                 assert!(entry & WRITABLE == 0 || entry & NO_EXECUTE != 0);
             }
+            let entry = user_leaf(0, access);
+            assert!(entry & WRITABLE == 0 || entry & NO_EXECUTE != 0);
         }
+    }
+
+    #[test]
+    fn entries_for_the_kernel_are_closed_to_user_mode() {
+        for access in [Access::ReadOnly, Access::Writable, Access::Executable] {
+            for cache in Cache::ALL {
+                for size in [Size::Small, Size::Large] {
+                    assert_eq!(leaf(0, access, cache, size) & USER, 0);
+                }
+            }
+        }
+        assert_eq!(table_entry(0) & USER, 0);
     }
 
     #[test]

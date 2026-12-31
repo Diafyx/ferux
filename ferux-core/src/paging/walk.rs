@@ -39,7 +39,7 @@ pub(super) const fn table_index(address: u64, level: u32) -> usize {
 
 /// The number of address bits below the index into a table at `level`. One
 /// entry at that level covers this power of two in bytes.
-const fn shift(level: u32) -> u32 {
+pub(super) const fn shift(level: u32) -> u32 {
     12 + 9 * (level - 1)
 }
 

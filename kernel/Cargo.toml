@@ -130,6 +130,11 @@ harness = false
 test = false
 
 [[test]]
+name = "user_copy"
+harness = false
+test = false
+
+[[test]]
 name = "user_space_in_use"
 harness = false
 test = false

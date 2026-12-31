@@ -73,10 +73,10 @@ fn main() -> ! {
     let mut first = new_space();
     let mut second = new_space();
     map(&mut first, SHARED_ADDRESS, 2, Access::Writable);
-    map(&mut second, SHARED_ADDRESS, 1, Access::ReadOnly);
-    first.write(SHARED_ADDRESS, 0x1111);
-    first.write(SHARED_ADDRESS + PAGE_SIZE, 0x1112);
-    second.write(SHARED_ADDRESS, 0x2222);
+    map(&mut second, SHARED_ADDRESS, 1, Access::Writable);
+    write(&mut first, SHARED_ADDRESS, 0x1111);
+    write(&mut first, SHARED_ADDRESS + PAGE_SIZE, 0x1112);
+    write(&mut second, SHARED_ADDRESS, 0x2222);
     let read = |space: &UserSpace| space.activate(|active| active.read(SHARED_ADDRESS));
     check(
         "each address space has its own data at the same address",
@@ -153,7 +153,7 @@ fn main() -> ! {
         map(&mut space, FIRST_PAGE, 1 + round % 5, Access::Writable);
         map(&mut space, LAST_PAGE, 1, Access::ReadOnly);
         let value = round as u64;
-        space.write(FIRST_PAGE, value);
+        write(&mut space, FIRST_PAGE, value);
         if space.activate(|active| active.read(FIRST_PAGE)) != value {
             check("the address space of this round has its own data", false);
         }
@@ -225,6 +225,12 @@ fn map(space: &mut UserSpace, address: u64, count: usize, access: Access) {
     space
         .map(address, count, access)
         .expect("the pages are free, and there is enough memory");
+}
+
+fn write(space: &mut UserSpace, address: u64, value: u64) {
+    space
+        .write(address, &value.to_le_bytes())
+        .expect("the program can write there");
 }
 
 /// Kernel memory in which every byte is `value`.

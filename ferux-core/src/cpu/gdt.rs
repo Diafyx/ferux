@@ -4,9 +4,9 @@
 //! the base address and the limit of code and data. Three things are still
 //! needed:
 //!
-//! - A code segment. It tells the CPU to run 64-bit code in ring 0, the most
-//!   privileged level.
-//! - A data segment, for the stack segment register.
+//! - Code segments. They tell the CPU to run 64-bit code, and in which ring:
+//!   ring 0, the most privileged level, for the kernel, and ring 3 for programs.
+//! - Data segments, for the stack segment register, also one for each ring.
 //! - A TSS. In 64-bit mode it holds no task state, only stack addresses. Its
 //!   Interrupt Stack Table (IST) lists stacks that the CPU switches to before
 //!   it runs the handler of a chosen exception, whatever the stack pointer
@@ -24,7 +24,14 @@
 //! | `0x00` | The null descriptor, which the CPU never uses |
 //! | `0x08` | [`KERNEL_CODE`]: 64-bit code, ring 0 |
 //! | `0x10` | [`KERNEL_DATA`]: data, ring 0 |
-//! | `0x18` | [`TSS`]: the TSS, which takes two entries |
+//! | `0x18` | [`USER_DATA`]: data, ring 3 |
+//! | `0x20` | [`USER_CODE`]: 64-bit code, ring 3 |
+//! | `0x28` | [`TSS`]: the TSS, which takes two entries |
+//!
+//! The `syscall` and `sysret` instructions need this order. `syscall` takes the
+//! kernel data segment from the entry after the kernel code segment. `sysret`
+//! takes the code segment for 64-bit programs from the entry after the user data
+//! segment. Ferux does not use them yet.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -42,8 +49,22 @@ pub const KERNEL_CODE: u16 = 0x08;
 /// The selector of the kernel data segment.
 pub const KERNEL_DATA: u16 = 0x10;
 
+/// The ring of programs, as the low two bits of a selector.
+const USER_RING: u16 = 3;
+
+/// The selector of the data segment for programs. Its low two bits are 3, the
+/// ring that may use it.
+pub const USER_DATA: u16 = 0x18 | USER_RING;
+
+/// The selector of the 64-bit code segment for programs. Its low two bits are
+/// 3, the ring that the code runs in.
+pub const USER_CODE: u16 = 0x20 | USER_RING;
+
 /// The selector of the TSS.
-pub const TSS: u16 = 0x18;
+pub const TSS: u16 = 0x28;
+
+/// The number of 8-byte entries in the GDT.
+const GDT_ENTRIES: usize = 7;
 
 /// The size of each IST stack.
 pub const IST_STACK_SIZE: usize = 16 * 1024;
@@ -72,6 +93,14 @@ const KERNEL_CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
 /// The data segment descriptor: present, ring 0, data, writable. The
 /// accessed bit is already set, so the CPU does not write it.
 const KERNEL_DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
+
+/// The data segment descriptor for programs: as [`KERNEL_DATA_DESCRIPTOR`], but
+/// ring 3.
+const USER_DATA_DESCRIPTOR: u64 = 0x00cf_f300_0000_ffff;
+
+/// The code segment descriptor for programs: as [`KERNEL_CODE_DESCRIPTOR`], but
+/// ring 3.
+const USER_CODE_DESCRIPTOR: u64 = 0x00af_fb00_0000_ffff;
 
 /// The access byte of the TSS descriptor: present, ring 0, available 64-bit
 /// TSS. `ltr` changes it to "busy".
@@ -115,7 +144,7 @@ impl TaskStateSegment {
 /// The GDT and the TSS.
 #[repr(C, align(16))]
 struct Tables {
-    gdt: [u64; 5],
+    gdt: [u64; GDT_ENTRIES],
     tss: TaskStateSegment,
 }
 
@@ -128,7 +157,7 @@ struct TablesCell(UnsafeCell<Tables>);
 unsafe impl Sync for TablesCell {}
 
 static TABLES: TablesCell = TablesCell(UnsafeCell::new(Tables {
-    gdt: [0; 5],
+    gdt: [0; GDT_ENTRIES],
     tss: TaskStateSegment::new([0; 7]),
 }));
 
@@ -185,15 +214,8 @@ pub fn init() -> Result<(), AlreadyLoaded> {
 
     let tables = TABLES.0.get();
     let gdt = tables as u64 + offset_of!(Tables, gdt) as u64;
-    let [tss_low, tss_high] = tss_descriptor(tables as u64 + offset_of!(Tables, tss) as u64);
     let contents = Tables {
-        gdt: [
-            0,
-            KERNEL_CODE_DESCRIPTOR,
-            KERNEL_DATA_DESCRIPTOR,
-            tss_low,
-            tss_high,
-        ],
+        gdt: gdt_entries(tables as u64 + offset_of!(Tables, tss) as u64),
         tss: TaskStateSegment::new(ist),
     };
     // SAFETY: `tables` points to a static, so it is valid. `LOADED` was
@@ -202,7 +224,7 @@ pub fn init() -> Result<(), AlreadyLoaded> {
     // nothing else reads or writes them now.
     unsafe { tables.write(contents) };
     let pointer = DescriptorTablePointer {
-        limit: (size_of::<[u64; 5]>() - 1) as u16,
+        limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
         base: gdt,
     };
 
@@ -328,11 +350,25 @@ pub(crate) fn memory_in_use() -> [Range<u64>; 2 + IST_STACK_COUNT] {
     let ist = unsafe { ist.cast::<[u64; IST_STACK_COUNT]>().read_unaligned() };
     let [stack_1, stack_2, stack_3] = ist.map(|top| top - IST_STACK_SIZE as u64..top);
     [
-        active.gdt..active.gdt + size_of::<[u64; 5]>() as u64,
+        active.gdt..active.gdt + size_of::<[u64; GDT_ENTRIES]>() as u64,
         tss..tss + TSS_SIZE as u64,
         stack_1,
         stack_2,
         stack_3,
+    ]
+}
+
+/// Returns the entries of the GDT, with a descriptor for the TSS at `tss_base`.
+const fn gdt_entries(tss_base: u64) -> [u64; GDT_ENTRIES] {
+    let [tss_low, tss_high] = tss_descriptor(tss_base);
+    [
+        0,
+        KERNEL_CODE_DESCRIPTOR,
+        KERNEL_DATA_DESCRIPTOR,
+        USER_DATA_DESCRIPTOR,
+        USER_CODE_DESCRIPTOR,
+        tss_low,
+        tss_high,
     ]
 }
 
@@ -383,30 +419,65 @@ mod tests {
     }
 
     #[test]
-    fn code_descriptor_is_64_bit_ring_0_code() {
-        let d = KERNEL_CODE_DESCRIPTOR;
-        assert_eq!((d >> 47) & 1, 1, "present");
-        assert_eq!((d >> 45) & 0b11, 0, "ring 0");
-        assert_eq!((d >> 43) & 1, 1, "code");
-        assert_eq!((d >> 53) & 1, 1, "64-bit (L)");
-        assert_eq!((d >> 54) & 1, 0, "D must be 0 when L is 1");
+    fn code_descriptors_are_64_bit_code_for_their_ring() {
+        for (d, ring) in [(KERNEL_CODE_DESCRIPTOR, 0), (USER_CODE_DESCRIPTOR, 3)] {
+            assert_eq!((d >> 47) & 1, 1, "present");
+            assert_eq!((d >> 45) & 0b11, ring, "ring");
+            assert_eq!((d >> 44) & 1, 1, "not a system segment");
+            assert_eq!((d >> 43) & 1, 1, "code");
+            assert_eq!(
+                (d >> 42) & 1,
+                0,
+                "only code of the same ring can jump to it"
+            );
+            assert_eq!((d >> 40) & 1, 1, "accessed");
+            assert_eq!((d >> 53) & 1, 1, "64-bit (L)");
+            assert_eq!((d >> 54) & 1, 0, "D must be 0 when L is 1");
+        }
     }
 
     #[test]
-    fn data_descriptor_is_writable_ring_0_data() {
-        let d = KERNEL_DATA_DESCRIPTOR;
-        assert_eq!((d >> 47) & 1, 1, "present");
-        assert_eq!((d >> 45) & 0b11, 0, "ring 0");
-        assert_eq!((d >> 43) & 1, 0, "data");
-        assert_eq!((d >> 41) & 1, 1, "writable");
+    fn data_descriptors_are_writable_data_for_their_ring() {
+        for (d, ring) in [(KERNEL_DATA_DESCRIPTOR, 0), (USER_DATA_DESCRIPTOR, 3)] {
+            assert_eq!((d >> 47) & 1, 1, "present");
+            assert_eq!((d >> 45) & 0b11, ring, "ring");
+            assert_eq!((d >> 44) & 1, 1, "not a system segment");
+            assert_eq!((d >> 43) & 1, 0, "data");
+            assert_eq!((d >> 42) & 1, 0, "grows up");
+            assert_eq!((d >> 41) & 1, 1, "writable");
+            assert_eq!((d >> 40) & 1, 1, "accessed");
+        }
     }
 
     #[test]
     fn selectors_match_the_table_layout() {
-        assert_eq!(KERNEL_CODE, 8);
-        assert_eq!(KERNEL_DATA, 2 * 8);
-        assert_eq!(TSS, 3 * 8);
+        let tss_address = 0xffff_ffff_8001_7c20;
+        let entries = gdt_entries(tss_address);
+        let entry = |selector: u16| entries[usize::from(selector / 8)];
+        assert_eq!(entries[0], 0);
+        assert_eq!(entry(KERNEL_CODE), KERNEL_CODE_DESCRIPTOR);
+        assert_eq!(entry(KERNEL_DATA), KERNEL_DATA_DESCRIPTOR);
+        assert_eq!(entry(USER_DATA), USER_DATA_DESCRIPTOR);
+        assert_eq!(entry(USER_CODE), USER_CODE_DESCRIPTOR);
+        assert_eq!(entry(TSS), tss_descriptor(tss_address)[0]);
+        assert_eq!(entry(TSS + 8), tss_descriptor(tss_address)[1]);
+        assert_eq!(usize::from(TSS) + 2 * 8, size_of_val(&entries));
         assert_eq!(IstStack::DoubleFault as usize, 1);
         assert_eq!(IstStack::MachineCheck as usize, IST_STACK_COUNT);
+    }
+
+    #[test]
+    fn selectors_have_their_ring_in_the_low_bits() {
+        let rings = [KERNEL_CODE, KERNEL_DATA, USER_DATA, USER_CODE, TSS].map(|s| s & 0b11);
+        assert_eq!(rings, [0, 0, 3, 3, 0]);
+    }
+
+    /// `syscall` and `sysret` compute the selectors from two numbers in a
+    /// register: the kernel code selector, and a base for programs.
+    #[test]
+    fn the_order_fits_syscall_and_sysret() {
+        assert_eq!(KERNEL_DATA, KERNEL_CODE + 8);
+        let base = USER_DATA - 8;
+        assert_eq!(USER_CODE, base + 16);
     }
 }

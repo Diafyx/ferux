@@ -8,10 +8,10 @@
 //! entry at level 3 or 2 can also map a large page (1 GiB or 2 MiB) itself.
 //!
 //! [`init`] builds Ferux's own tables and switches to them. They map the
-//! kernel image, the memory that Ferux uses, and the framebuffer, and nothing
-//! else. No page is both writable and executable. The new tables are built and
-//! checked before the switch, because a mistake in them could reset the
-//! machine without a message:
+//! kernel image, the memory that Ferux uses, the framebuffer and the modules
+//! that Limine loaded, and nothing else. No page is both writable and
+//! executable. The new tables are built and checked before the switch, because
+//! a mistake in them could reset the machine without a message:
 //!
 //! 1. `build` checks the finished tables against the plan they were built
 //!    from.
@@ -57,6 +57,7 @@ mod walk;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt;
+use core::iter;
 use core::ops::Range;
 #[cfg(target_os = "none")]
 use core::{mem, ptr};
@@ -391,6 +392,7 @@ pub fn init() -> Result<Summary, InitError> {
         image_start: image_addresses.start,
         image_physical: loaded.physical_base,
         framebuffer: framebuffer_pages,
+        modules: boot::module_pages(),
         left_out: &left_out,
     };
     space.validate(cpu::physical_address_bits())?;
@@ -412,8 +414,9 @@ pub fn init() -> Result<Summary, InitError> {
     //   checked without the plan that everything that is in use now is mapped
     //   at the same address, with the rights it needs: the whole image, which
     //   has this code, the statics, the stack, the GDT, the TSS and the IDT,
-    //   all memory of the frame allocator and of the bootloader, and the
-    //   framebuffer. Only constants became read-only.
+    //   all memory of the frame allocator and of the bootloader, the
+    //   framebuffer and the modules. Only constants and modules became
+    //   read-only, and nothing writes to a module.
     // - `CpuState::check` made sure that the CPU keeps no old translations.
     unsafe { cpu::load_page_tables(root) };
     assert_eq!(
@@ -509,6 +512,11 @@ fn compare_with_active(
     if let Some(addresses) = framebuffer {
         comparison.memory(addresses, Use::Write, Cache::WriteCombining)?;
     }
+    // Safe code may hold references to the modules since the boot started.
+    for module in boot::modules().into_iter().flatten() {
+        let bytes = module.contents.as_ptr_range();
+        memory(bytes.start as u64..bytes.end as u64, Use::Read)?;
+    }
     Ok(())
 }
 
@@ -551,17 +559,19 @@ pub fn for_each_page(mut f: impl FnMut(MappedPage)) -> Result<(), Error> {
 /// direct map leaves those out, and Rust code never uses them. Pages that
 /// the map does not list at all are allowed.
 ///
-/// `image` and `framebuffer` are the physical addresses of the kernel image and
-/// of the framebuffer. The page must not be in them, also if the map does not
-/// list them. The Limine protocol calls its entries for these two illustrative.
+/// `image`, `framebuffer` and `modules` are the physical addresses of the
+/// kernel image, of the framebuffer and of the modules. The page must not be in
+/// them, also if the map does not list them. The Limine protocol calls its
+/// entries for these illustrative.
 fn check_device_page(
     regions: impl Iterator<Item = MemoryRegion>,
     image: &Range<u64>,
     framebuffer: Option<&Range<u64>>,
+    modules: &[Range<u64>],
     physical: u64,
 ) -> Result<(), Error> {
     let end = physical + PAGE_SIZE;
-    for used in [Some(image), framebuffer].into_iter().flatten() {
+    for used in iter::once(image).chain(framebuffer).chain(modules) {
         if used.start < end && physical < used.end {
             return Err(Error::NotDeviceMemory);
         }
@@ -819,8 +829,8 @@ impl DevicePage {
 /// - the memory map lists the page as anything but reserved, because then it
 ///   may be memory that Rust code uses, or that the direct map already maps
 ///   with a different caching type;
-/// - the page is in the kernel image or in the framebuffer, also if the memory
-///   map does not list them;
+/// - the page is in the kernel image, in the framebuffer or in a module, also
+///   if the memory map does not list them;
 /// - no-execute protection is off, or PAT entry 3 does not mean uncached;
 /// - there is no memory map;
 /// - there are not enough free frames for page tables, or not enough free
@@ -842,7 +852,8 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
         Some(addresses) => Some(physical_range(addresses)?),
         None => None,
     };
-    check_device_page(regions, &image, framebuffer.as_ref(), physical)?;
+    let modules = boot::module_pages();
+    check_device_page(regions, &image, framebuffer.as_ref(), modules, physical)?;
     if !cpu::no_execute_enabled() {
         return Err(Error::NoExecuteOff);
     }
@@ -852,10 +863,10 @@ pub fn map_device_page(physical: u64) -> Result<DevicePage, Error> {
     }
 
     // SAFETY: The memory map lists the page as reserved or not at all, and the
-    // page is not in the kernel image or the framebuffer. So it cannot be
-    // memory that Rust code uses. Ferux's own page tables are active, and their
-    // direct map leaves such pages out. So no other mapping gives the page a
-    // different caching type.
+    // page is not in the kernel image, the framebuffer or a module. So it
+    // cannot be memory that Rust code uses. Ferux's own page tables are active,
+    // and their direct map leaves such pages out. So no other mapping gives the
+    // page a different caching type.
     let address = unsafe { pages::map_device(physical)? };
     Ok(DevicePage { address })
 }
@@ -1022,21 +1033,36 @@ mod tests {
     }
 
     #[test]
-    fn device_pages_must_not_be_the_image_or_the_framebuffer() {
-        // The memory map lists neither of them.
+    fn device_pages_must_not_be_the_image_the_framebuffer_or_a_module() {
+        // The memory map lists none of them.
         let map = [region(0, 0x9_f000, MemoryKind::Usable)];
         let image = 0xa02_4000..0xa05_9000;
         // The framebuffer need not start and end at a page.
         let framebuffer = 0x8000_0800..0x803e_8800;
         let check = |framebuffer, physical| {
-            check_device_page(map.iter().copied(), &image, framebuffer, physical)
+            let modules = [0..0, 0xa10_0000..0xa10_3000];
+            check_device_page(map.iter().copied(), &image, framebuffer, &modules, physical)
         };
         // The first and the last page of each one, then the pages around them.
-        for page in [0xa02_4000, 0xa05_8000, 0x8000_0000, 0x803e_8000] {
+        for page in [
+            0xa02_4000,
+            0xa05_8000,
+            0x8000_0000,
+            0x803e_8000,
+            0xa10_0000,
+            0xa10_2000,
+        ] {
             let result = check(Some(&framebuffer), page);
             assert_eq!(result, Err(Error::NotDeviceMemory), "{page:#x}");
         }
-        for page in [0xa02_3000, 0xa05_9000, 0x7fff_f000, 0x803e_9000] {
+        for page in [
+            0xa02_3000,
+            0xa05_9000,
+            0x7fff_f000,
+            0x803e_9000,
+            0xa0f_f000,
+            0xa10_3000,
+        ] {
             assert_eq!(check(Some(&framebuffer), page), Ok(()), "{page:#x}");
         }
         assert_eq!(check(None, 0x8000_0000), Ok(()), "without a framebuffer");
@@ -1066,7 +1092,7 @@ mod tests {
             region(0xfd00_0000, 0x40_0000, MemoryKind::Framebuffer),
         ];
         let image = 0xa02_4000..0xa05_9000;
-        let check = |physical| check_device_page(map.iter().copied(), &image, None, physical);
+        let check = |physical| check_device_page(map.iter().copied(), &image, None, &[], physical);
         assert_eq!(check(0xfee0_0000), Ok(()), "not listed");
         assert_eq!(check(0xf000_0000), Ok(()), "reserved");
         assert_eq!(check(0x9_e000), Err(Error::NotDeviceMemory), "usable");

@@ -8,6 +8,7 @@
 //! LICENSE                          the Ferux license
 //! NOTICE                           the Ferux notices
 //! boot/ferux                       the kernel
+//! boot/modules/                    the modules, if there are any
 //! boot/limine/limine.conf          the Limine configuration
 //! boot/limine/limine-uefi-cd.bin   the FAT image that UEFI firmware starts Limine from
 //! boot/limine/LICENSE              the Limine license
@@ -23,7 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{LIMINE_CONF, Layout, cargo, copy, io_error, limine, requests, run};
+use crate::{Layout, cargo, copy, io_error, limine, modules, requests, run};
 
 /// The image file, relative to the target directory.
 pub const IMAGE: &str = "image/ferux-x86_64.iso";
@@ -53,8 +54,7 @@ pub fn build(layout: &Layout) -> Result<PathBuf, String> {
     }
 
     copy(&layout.kernel(true), &root.join("boot").join("ferux"))?;
-    let conf = limine_dir.join("limine.conf");
-    fs::write(&conf, LIMINE_CONF).map_err(|e| io_error("write", &conf, &e))?;
+    modules::add(&root, &limine_dir.join("limine.conf"), modules::KERNEL)?;
     copy(&limine.uefi_cd(), &root.join(UEFI_CD))?;
     copy(&limine.efi(), &efi_boot.join("BOOTX64.EFI"))?;
     for notice in limine.notices() {

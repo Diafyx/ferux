@@ -30,8 +30,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::modules::Module;
 use crate::qemu::{self, Drive};
-use crate::{Layout, cargo, io_error, make_boot_dir, requests};
+use crate::{Layout, cargo, io_error, make_boot_dir, modules, requests};
 
 /// How long one test case may run. The boot takes a few seconds, so this
 /// leaves room for slow machines without hardware acceleration.
@@ -100,6 +101,8 @@ enum Setup {
         after: &'static str,
         commands: &'static [&'static str],
     },
+    /// Files that Limine loads next to the kernel.
+    Modules(&'static [Module]),
 }
 
 /// One test case.
@@ -108,6 +111,36 @@ struct Case {
     kernel: Kernel,
     setup: Setup,
     expect: Expect,
+}
+
+/// The modules of the `modules` test kernel, which has the same list.
+const TEST_MODULES: &[Module] = &[
+    Module {
+        name: "empty",
+        contents: Vec::new,
+    },
+    Module {
+        name: "short.txt",
+        contents: || b"A file that Limine loaded.\n".to_vec(),
+    },
+    // Three pages and a part of a fourth one.
+    Module {
+        name: "pages",
+        contents: || pattern(3 * 4096 + 5),
+    },
+    // Has at least one page of 2 MiB, wherever Limine puts it.
+    Module {
+        name: "large",
+        contents: || pattern(4 * 1024 * 1024 + 1),
+    },
+];
+
+/// Returns `length` bytes that look random, so a byte from the wrong place is
+/// noticed. `kernel/tests/modules.rs` has the same function.
+fn pattern(length: u32) -> Vec<u8> {
+    (0..length)
+        .map(|at| (at.wrapping_mul(0x9e37_79b1) >> 24) as u8)
+        .collect()
 }
 
 /// What the Ferux kernel must print when it boots.
@@ -472,6 +505,18 @@ const CASES: &[Case] = &[
         name: "write_constant_direct_map",
         kernel: Kernel::Test("write_constant_direct_map"),
         setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "modules",
+        kernel: Kernel::Test("modules"),
+        setup: Setup::Modules(TEST_MODULES),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "write_module",
+        kernel: Kernel::Test("write_module"),
+        setup: Setup::Modules(TEST_MODULES),
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
@@ -936,7 +981,11 @@ pub fn run(layout: &Layout, release: bool) -> Result<ExitCode, String> {
             _ => {}
         }
         let boot_dir = format!("test-boot/{}", case.name);
-        make_boot_dir(layout, &layout.target.join(&boot_dir), &kernel)?;
+        let modules = match case.setup {
+            Setup::Modules(modules) => modules,
+            _ => modules::KERNEL,
+        };
+        make_boot_dir(layout, &layout.target.join(&boot_dir), &kernel, modules)?;
         run_case(layout, case.setup, case.expect, &Drive::BootDir(&boot_dir))
     })
 }
@@ -1128,7 +1177,8 @@ fn run_case(
     command.args(QEMU_TEST_ARGS);
     let mut commands_after = None;
     match setup {
-        Setup::Plain => {}
+        // The modules are in the boot directory.
+        Setup::Plain | Setup::Modules(_) => {}
         Setup::QemuArgs(args) => {
             command.args(args);
         }
@@ -1519,6 +1569,14 @@ mod tests {
     #[test]
     fn escapes_are_removed() {
         assert_eq!(strip_escapes("\u{1b}[2J\u{1b}[0;31mred\u{1b}[0m."), "red.");
+    }
+
+    #[test]
+    fn the_pattern_differs_from_page_to_page() {
+        let pattern = pattern(3 * 4096);
+        let (first, rest) = pattern.split_at(4096);
+        let (second, third) = rest.split_at(4096);
+        assert!(first != second && second != third && first != third);
     }
 
     #[test]

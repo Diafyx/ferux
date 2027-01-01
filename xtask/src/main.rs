@@ -4,6 +4,7 @@
 
 mod image;
 mod limine;
+mod modules;
 mod qemu;
 mod requests;
 mod test;
@@ -12,6 +13,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+use modules::Module;
 
 const USAGE: &str = "\
 Usage: cargo xtask <command>
@@ -141,7 +144,8 @@ impl Layout {
     }
 }
 
-/// The Limine configuration. In the boot directory, it is next to Limine's
+/// The start of the Limine configuration. The modules come after it, see
+/// [`modules::add`]. In the boot directory, it is next to Limine's
 /// UEFI executable, where Limine looks first. In the ISO image, it is
 /// `boot/limine/limine.conf`. In both, `boot():` is the drive that holds it.
 const LIMINE_CONF: &str = "\
@@ -163,6 +167,7 @@ verbose: yes
 ///   EFI/BOOT/BOOTX64.EFI   Limine, started by the UEFI firmware
 ///   EFI/BOOT/limine.conf   the Limine configuration
 ///   boot/ferux             the kernel
+///   boot/modules/          the modules, if there are any
 /// ```
 fn build(layout: &Layout, release: bool) -> Result<(), String> {
     println!("Building the kernel");
@@ -174,7 +179,7 @@ fn build(layout: &Layout, release: bool) -> Result<(), String> {
     requests::check(&layout.kernel(release))?;
 
     let boot = layout.boot();
-    make_boot_dir(layout, &boot, &layout.kernel(release))?;
+    make_boot_dir(layout, &boot, &layout.kernel(release), modules::KERNEL)?;
     println!("Boot directory: {}", boot.display());
     Ok(())
 }
@@ -193,9 +198,14 @@ fn cargo(layout: &Layout, args: &[&str]) -> Command {
     command
 }
 
-/// Creates the boot directory `boot` for the kernel file `kernel`, replacing
-/// any old one.
-fn make_boot_dir(layout: &Layout, boot: &Path, kernel: &Path) -> Result<(), String> {
+/// Creates the boot directory `boot` for the kernel file `kernel` and its
+/// modules, replacing any old one.
+fn make_boot_dir(
+    layout: &Layout,
+    boot: &Path,
+    kernel: &Path,
+    modules: &[Module],
+) -> Result<(), String> {
     let limine = limine::fetch(&layout.target)?;
     if boot.exists() {
         fs::remove_dir_all(boot).map_err(|e| io_error("remove", boot, &e))?;
@@ -206,8 +216,7 @@ fn make_boot_dir(layout: &Layout, boot: &Path, kernel: &Path) -> Result<(), Stri
         fs::create_dir_all(dir).map_err(|e| io_error("create", dir, &e))?;
     }
     copy(&limine.efi(), &efi_boot.join("BOOTX64.EFI"))?;
-    let conf = efi_boot.join("limine.conf");
-    fs::write(&conf, LIMINE_CONF).map_err(|e| io_error("write", &conf, &e))?;
+    modules::add(boot, &efi_boot.join("limine.conf"), modules)?;
     copy(kernel, &kernel_dir.join("ferux"))
 }
 

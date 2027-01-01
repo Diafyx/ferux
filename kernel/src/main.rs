@@ -77,6 +77,15 @@ fn kernel_main() -> ! {
         }
         Err(error) => error!("No memory map: {error:?}"),
     }
+    match boot::modules() {
+        Ok(modules) => {
+            for module in modules {
+                info!("Module: {}, {} bytes", module.name, module.contents.len());
+            }
+        }
+        // The kernel can run without its modules.
+        Err(error) => warning!("No module is used: {error:?}"),
+    }
 
     // Nothing more can start without memory, so a failure stops the boot.
     frames::init().expect("could not set up the frame allocator");

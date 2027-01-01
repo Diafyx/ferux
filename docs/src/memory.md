@@ -109,6 +109,7 @@ Limine chooses the HHDM offset, and Ferux keeps it. So a pointer into the direct
 | Bootloader-reclaimable memory | Read, write. The frame allocator hands it out later in the boot. |
 | The framebuffer | Read, write, and *write-combining*: the CPU collects writes and sends them together, which makes drawing faster |
 | The kernel image | Variables: read, write. Code and constants: read. |
+| [Modules](boot.md#modules) | Read |
 | Everything else, such as ACPI tables and reserved memory | Not mapped |
 
 These rules hold for every page:
@@ -116,6 +117,7 @@ These rules hold for every page:
 - **No page is both writable and executable** (W^X). A bug that writes to the wrong address cannot change code, and data cannot run as code. The function that makes page table entries has no way to ask for both.
 - **No second address gives more rights.** Code and constants are read-only in the direct map too.
 - **Constants stay constant.** Some constants hold addresses, which the bootloader has to fill in when it loads the kernel. Limine leaves their pages writable. The linker marks them (*RELRO*), and Ferux maps them read-only.
+- **Modules stay as they are.** Ferux takes their addresses from Limine's list of modules, not from the memory map, whose entries for them are only a hint. The whole last page of a module is mapped. The protocol gives each module its pages to itself.
 - **The guard page below each stack is not mapped at all.** It is left out at both addresses. So is every other guard page in the kernel image that was unmapped before the switch.
 
 The direct map uses 2 MiB pages where they fit, which needs fewer tables and fewer entries in the TLB, the CPU's cache of translations. A large page never covers two regions of the memory map, and never physical address 0, because the CPU can have different caching rules for the first MiB. The kernel image uses 4 KiB pages.
@@ -128,7 +130,7 @@ The kernel calls `ferux_core::paging::init()` once, after the IDT is loaded and 
 2. **The kernel image.** The ELF program headers at the start of the image say which pages have code, constants and variables. Limine reports the physical address. Every page in the headers must be mapped now, except the guard pages that Ferux unmapped.
 3. **Building.** The tables are built in a block of frames that the CPU does not use yet. If the block is too small, `init` tries again with one twice as large, and at the end gives back the frames that it does not need. Mapping a page twice is an error. This part has no `unsafe` code.
 4. **The check against the plan.** The finished tables are read again, the way the CPU reads them. Every page that was asked for must be there, with the right address, access and caching type. No page may be both writable and executable, and there must be no other page. The table for kernel memory must be there and empty.
-5. **The check without the plan.** The plan can be wrong too, for example if a segment ends one page early. So the new tables are also compared with the active ones. Every page of the kernel image must lead to the same memory with the same access as before, except for the changes above. In the direct map, the same memory must not give more rights. The code that makes the switch, the kernel stack, the GDT, the TSS, the IDT, the exception stacks, all memory of the frame allocator and of the bootloader, and the framebuffer must be mapped as their use needs it.
+5. **The check without the plan.** The plan can be wrong too, for example if a segment ends one page early. So the new tables are also compared with the active ones. Every page of the kernel image must lead to the same memory with the same access as before, except for the changes above. In the direct map, the same memory must not give more rights. The code that makes the switch, the kernel stack, the GDT, the TSS, the IDT, the exception stacks, all memory of the frame allocator and of the bootloader, the framebuffer and the modules must be mapped as their use needs it.
 
 Then `init` writes the address of the new top-level table to CR3. Every address in use leads to the same memory as before, so the code runs on. The write also drops all old translations from the TLB. The frames of the page tables are never given back.
 
@@ -301,7 +303,7 @@ Devices such as the local APIC, the interrupt controller of each CPU core, have 
 - `paging::init` has not switched to Ferux's own page tables yet. Limine's direct map may have the registers as normal memory;
 - the address is not at the start of a page, or beyond what the CPU can address;
 - the memory map lists the page as anything but *reserved*. Any other kind may be memory that Rust code uses, or memory that the direct map already maps with a different caching type. The CPU does not refuse that, but its behavior is then undefined. Pages that the memory map does not list, such as the local APIC on QEMU, are allowed;
-- the page is in the kernel image or in the framebuffer. The memory map may leave these two out, so Ferux looks up their physical addresses in its own page tables;
+- the page is in the kernel image, in the framebuffer or in a module. The memory map may leave these out. So Ferux looks up the physical addresses of the first two in its own page tables, and has a list of the pages of the modules;
 - no-execute protection is off, or PAT entry 3 does not mean uncached;
 - there is no memory map;
 - there are not enough free frames for page tables, or not enough free addresses.
@@ -330,7 +332,7 @@ One lock makes sure that only one edit of the kernel's tables runs at a time, an
 
 The unit tests of the frame allocator use ordinary memory in place of physical memory. They cover memory maps that QEMU does not have: gaps, regions that are not aligned, very small regions, overlaps, no usable memory, and memory of the bootloader next to usable memory or far above it. One test compares the bitmap with a simple list over 20,000 requests, and another allocates and frees from four threads. They also run [under Miri](testing.md#unit-tests-under-miri).
 
-For the page tables, the unit tests build and read tables in ordinary memory. They use the memory map of QEMU, one with 1 TiB, and random ones that are compared with a simple list. They check the entry encoding, the CPU checks, the ELF program headers, where large pages fit, and that every refused edit writes nothing. The two checks before the switch have tests of their own: each one gets tables with one mistake at a time, and must find it. Doc tests check that a `static` guard page compiles and that a `'static` reference to a constant one does not.
+For the page tables, the unit tests build and read tables in ordinary memory. They use the memory map of QEMU, one with 1 TiB, and random ones that are compared with a simple list. They check the entry encoding, the CPU checks, the ELF program headers, where large pages fit, that modules are read-only, and that every refused edit writes nothing. The two checks before the switch have tests of their own: each one gets tables with one mistake at a time, and must find it. Doc tests check that a `static` guard page compiles and that a `'static` reference to a constant one does not.
 
 The unit tests of kernel memory use the real frame allocator, page tables in ordinary memory, and a list in place of the TLB. They check the order of the steps above, let requests fail at every possible point and compare the state before and after, and allocate and free from four threads.
 
@@ -348,5 +350,7 @@ The unit tests of the memory of programs use the real frame allocator and page t
 | `user_copy` | Data is written to an address space that the CPU does not use, across a page border, and read back. The CPU reads the same data at the addresses of the program. Addresses of the kernel, a length that wraps around, a read-only page and a page that is missing are errors, and the memory there does not change. |
 | `user_space_in_use` | Dropping an address space that the CPU uses gives a panic report, which is printed while the CPU still uses it. |
 | `page_after_free` | A read of kernel memory that was given back gives a page fault report with error code `0x0`, a read of a page that is not mapped. |
+| `modules` | Four modules have the right names and sizes: an empty one, one of 27 bytes, one of three pages and 5 bytes, and one of 4 MiB and 1 byte. Every byte is right on Limine's page tables, on Ferux's own, and after every free frame was overwritten, with those that the bootloader used. Every page of a module is read-only, not executable and closed to programs. |
+| `write_module` | A write to a module gives a page fault report with error code `0x3`. |
 | `write_code`, `write_constant`, `write_constant_direct_map` | A write to code, to a constant, and to a constant through the direct map gives a page fault report with error code `0x3`, a write to a page that is mapped. |
 | `run_data`, `run_direct_map` | A jump to a variable and to a frame in the direct map gives a page fault report with error code `0x11`, an instruction fetch from a page that is mapped. |

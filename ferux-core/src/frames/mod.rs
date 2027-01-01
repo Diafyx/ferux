@@ -160,8 +160,8 @@ pub fn reclaim_bootloader_memory() -> Result<usize, ReclaimError> {
     //   specification gives this memory to the operating system then. Ferux
     //   cannot check that devices and CPU cores which the firmware used keep
     //   to that.
-    // The kernel image and the framebuffer are not in this memory either:
-    // `paging::init` refuses to map the same page twice.
+    // The kernel image, the framebuffer and the modules are not in this memory
+    // either: `paging::init` refuses to map the same page twice.
     unsafe { ALLOCATOR.reclaim(regions, memory) }
 }
 

@@ -340,6 +340,16 @@ harness = false
 test = false
 
 [[test]]
+name = "modules"
+harness = false
+test = false
+
+[[test]]
+name = "write_module"
+harness = false
+test = false
+
+[[test]]
 name = "timer_log"
 harness = false
 test = false

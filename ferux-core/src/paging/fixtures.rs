@@ -265,6 +265,7 @@ pub(super) struct Plan {
     pub(super) image: Image,
     pub(super) image_physical: u64,
     pub(super) framebuffer: Option<Range<u64>>,
+    pub(super) modules: Vec<Range<u64>>,
     pub(super) left_out: Vec<u64>,
 }
 
@@ -279,6 +280,7 @@ impl Plan {
             image: Image::parse(&headers, IMAGE).unwrap(),
             image_physical: IMAGE_PHYSICAL,
             framebuffer: Some(FRAMEBUFFER),
+            modules: Vec::new(),
             left_out: vec![STACK_GUARD],
         }
     }
@@ -294,6 +296,7 @@ impl Plan {
             image_start: IMAGE.start,
             image_physical: self.image_physical,
             framebuffer: self.framebuffer.clone(),
+            modules: &self.modules,
             left_out: &|address| self.left_out.contains(&address),
         })
     }

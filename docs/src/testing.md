@@ -54,7 +54,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
 | `panic_message_guard` | `kernel/tests/panic_message_guard.rs` | A panic whose message owns a lock guard prints the report, and interrupts stay off. |
-| `boot_info` | `kernel/tests/boot_info.rs` | The [copies of the bootloader's responses](boot.md#copies-of-the-responses) are complete, and the texts are in the kernel image. |
+| `boot_info` | `kernel/tests/boot_info.rs` | The [copies of the bootloader's responses](boot.md#copies-of-the-responses) are complete, and the texts are in the kernel image. Without modules in the Limine configuration, there are none. |
 | `gdt` | `kernel/tests/gdt.rs` | Ferux's GDT and TSS are loaded, in the kernel image, with the right selectors, and only once. See [CPU setup](cpu.md#testing). |
 | `breakpoint` | `kernel/tests/breakpoint.rs` | A breakpoint runs the breakpoint function with every register saved, and the code continues with every register restored. QEMU exits with the success status. |
 | `divide_error` | `kernel/tests/divide_error.rs` | A divide error prints its exception report with every register value. |
@@ -80,6 +80,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `write_code` | `kernel/tests/write_code.rs` | A write to a function gives a page fault. |
 | `write_constant` | `kernel/tests/write_constant.rs` | A write to a constant gives a page fault. |
 | `write_constant_direct_map` | `kernel/tests/write_constant_direct_map.rs` | The same write through the direct map gives a page fault too. |
+| `modules` | `kernel/tests/modules.rs` | The files that Limine loads next to the kernel have the right names, sizes and contents, also after all free memory was overwritten. See [Memory](memory.md#testing). |
+| `write_module` | `kernel/tests/write_module.rs` | A write to such a file gives a page fault. |
 | `run_data` | `kernel/tests/run_data.rs` | A jump to a variable gives a page fault. |
 | `run_direct_map` | `kernel/tests/run_direct_map.rs` | A jump to a frame in the direct map gives a page fault. |
 | `target_refused` | `kernel/tests/target_refused.rs` | The functions that the five cases above use for the write and the jump refuse an access that the page tables allow. |
@@ -133,7 +135,11 @@ Each test case may run for 120 seconds. When it fails, the runner prints the rea
 
 ### Pressing keys
 
-A test case can have a `Setup` that differs from a plain boot: extra QEMU options, or commands for the QEMU monitor. For the commands, the runner listens on a free TCP port on `127.0.0.1` and starts QEMU with its monitor connected to that port. Once the serial output contains a given text, the runner sends the commands: `sendkey` presses a key, and `mce` raises a machine check. This works the same on Linux and Windows.
+A test case can have a `Setup` that differs from a plain boot: extra QEMU options, [files for the kernel](#files-for-a-test-kernel), or commands for the QEMU monitor. For the commands, the runner listens on a free TCP port on `127.0.0.1` and starts QEMU with its monitor connected to that port. Once the serial output contains a given text, the runner sends the commands: `sendkey` presses a key, and `mce` raises a machine check. This works the same on Linux and Windows.
+
+### Files for a test kernel
+
+A test case with `Setup::Modules` lists the [modules](boot.md#modules) that its kernel needs. Each one has a name and a function that makes its contents, so the files are the same on Linux and Windows, and none of them is in the repository. The runner writes them to the boot directory of the case, `target/test-boot/<case>/`. All other cases have the modules of the Ferux kernel, which are none for now.
 
 ### Measurements
 
@@ -206,4 +212,4 @@ The `runner_pass` and `runner_fail` cases check the runner itself: a test kernel
 
 1. Add `kernel/tests/<name>.rs`, based on an existing test kernel.
 2. List it in `kernel/Cargo.toml` as a `[[test]]` with `harness = false` and `test = false`.
-3. Add a case to `CASES` in `xtask/src/test.rs` that says how to boot the kernel, and what it must print or how it must exit.
+3. Add a case to `CASES` in `xtask/src/test.rs` that says how to boot the kernel, and what it must print or how it must exit. If the kernel needs files, list them in the `Setup` of the case.

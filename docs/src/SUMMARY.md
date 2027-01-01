@@ -11,6 +11,7 @@
 - [Interrupts and timer](interrupts.md)
 - [Threads](threads.md)
 - [Locks](locks.md)
+- [Program files](program-files.md)
 - [Keyboard](keyboard.md)
 - [Framebuffer console](console.md)
 - [Panic reports](panics.md)

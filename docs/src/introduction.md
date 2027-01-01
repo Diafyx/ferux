@@ -16,6 +16,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [Interrupts and timer](interrupts.md) describes how hardware interrupts reach Ferux through the legacy PICs and the local APIC, and the timer tick.
 - [Threads](threads.md) describes how several pieces of kernel code take turns on the CPU core: how threads start, wait and end, their order, their stacks and the context switch.
 - [Locks](locks.md) describes the spin lock and the mutex, when to use which, and the rule for locks and interrupts.
+- [Program files](program-files.md) describes what the file of a program must look like, and how Ferux checks it.
 - [Keyboard](keyboard.md) describes the PS/2 keyboard driver and how scan codes become key events.
 - [Framebuffer console](console.md) describes how the log is drawn on the screen.
 - [Panic reports](panics.md) describes what happens when the kernel panics.

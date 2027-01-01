@@ -33,6 +33,13 @@ use crate::framebuffer::{Channel, Format, Framebuffer};
 use crate::paging::image::{self, ImageError};
 use crate::sync::{SetOnce, SpinLock};
 
+mod modules;
+
+#[cfg(all(feature = "exception-tests", target_os = "none"))]
+pub use modules::write_to_module;
+pub use modules::{MODULE_LIMIT, Module, ModulesError};
+use modules::{ModuleResponse, Modules};
+
 /// The base revision of the protocol that Ferux is written for.
 const BASE_REVISION: u64 = 6;
 
@@ -78,6 +85,9 @@ struct Requests {
     framebuffer: Request<FramebufferResponse>,
     hhdm: Request<HhdmResponse>,
     executable_address: Request<ExecutableAddressResponse>,
+    /// Asks only for the files in the Limine configuration. Ferux names none
+    /// itself, which would need revision 1 of the request.
+    modules: Request<ModuleResponse>,
     /// Asks for 4-level paging, the only mode that Ferux's page table code
     /// supports, even on a CPU that has 5-level paging. Ferux does not read
     /// the response. It checks the paging mode in the CPU instead.
@@ -98,6 +108,7 @@ static REQUESTS: Requests = Requests {
     framebuffer: Request::new([0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b]),
     hhdm: Request::new([0x48dc_f1cb_8ad2_b852, 0x6398_4e95_9a98_244b]),
     executable_address: Request::new([0x71ba_7686_3cc5_5f63, 0xb264_4a48_c516_a487]),
+    modules: Request::new([0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee]),
     paging_mode: Request::with_fields(
         [0x95c1_a0ed_ab09_44cb, 0xa4e5_cb38_42f7_488a],
         1,
@@ -397,6 +408,7 @@ struct BootInfo {
     region_count: Result<usize, MemoryMapError>,
     /// The memory map. Only the first `region_count` regions are part of it.
     regions: [MemoryRegion; MEMORY_MAP_LIMIT],
+    modules: Modules,
 }
 
 /// The responses to copy from. `None` if Limine did not answer the request.
@@ -406,6 +418,7 @@ struct Responses<'a> {
     framebuffer: Option<&'a FramebufferResponse>,
     executable_address: Option<&'a ExecutableAddressResponse>,
     memory_map: Option<&'a MemoryMapResponse>,
+    modules: Option<&'a ModuleResponse>,
 }
 
 impl<'a> Responses<'a> {
@@ -416,6 +429,7 @@ impl<'a> Responses<'a> {
             framebuffer: REQUESTS.framebuffer.response(memory),
             executable_address: REQUESTS.executable_address.response(memory),
             memory_map: REQUESTS.memory_map.response(memory),
+            modules: REQUESTS.modules.response(memory),
         }
     }
 }
@@ -434,6 +448,7 @@ impl BootInfo {
                 length: 0,
                 kind: MemoryKind::Usable,
             }; MEMORY_MAP_LIMIT],
+            modules: Modules::new(),
         }
     }
 
@@ -467,6 +482,12 @@ impl BootInfo {
             Some(response) => unsafe { copy_memory_map(response, &mut self.regions) },
             None => Err(MemoryMapError::NotProvided),
         };
+        let regions = self.region_count.map(|count| &self.regions[..count]);
+        // SAFETY: The caller guarantees that the pointers are valid.
+        unsafe {
+            self.modules
+                .copy(responses.modules, self.hhdm_offset, regions);
+        }
     }
 
     /// The memory map, without the unused rest of `regions`.
@@ -489,7 +510,7 @@ fn copy_from_bootloader() {
         // specifies, and aligns the data. All data that `copy` reads through
         // them is in the same memory as the responses, so it is valid as long
         // as `memory` exists, and nothing writes to it. `copy` does not read
-        // the pixel memory.
+        // the pixel memory or the contents of the modules.
         unsafe { info.copy(&responses) };
         *BOOTLOADER_MEMORY.lock() = Some(memory);
     });
@@ -500,11 +521,11 @@ fn copy_from_bootloader() {
 /// provided it: physical address `p` is at virtual address `offset + p`.
 ///
 /// In Limine's page tables, with base revision 6, the direct map covers
-/// usable memory, bootloader-reclaimable memory, the kernel, the framebuffer,
-/// ACPI memory and reserved memory that the memory map marks as mapped. In
-/// Ferux's own tables (see `paging::init`), the offset is the same, but ACPI
-/// memory and reserved memory are left out, and so are guard pages. Neither
-/// covers device registers.
+/// usable memory, bootloader-reclaimable memory, the kernel, the modules, the
+/// framebuffer, ACPI memory and reserved memory that the memory map marks as
+/// mapped. In Ferux's own tables (see `paging::init`), the offset is the same,
+/// but ACPI memory and reserved memory are left out, and so are guard pages.
+/// Neither covers device registers.
 pub fn hhdm_offset() -> Option<u64> {
     BOOT_INFO.get()?.hhdm_offset
 }
@@ -531,6 +552,24 @@ struct Text {
 }
 
 impl Text {
+    /// Text with no bytes.
+    const fn new() -> Self {
+        Self {
+            bytes: [0; TEXT_LIMIT],
+            length: 0,
+        }
+    }
+
+    /// Adds a byte at the end. Returns whether there was room for it.
+    fn push(&mut self, byte: u8) -> bool {
+        let Some(free) = self.bytes.get_mut(self.length) else {
+            return false;
+        };
+        *free = byte;
+        self.length += 1;
+        true
+    }
+
     /// Copies a 0-terminated string, without the 0 byte. A longer string than
     /// [`TEXT_LIMIT`] bytes is cut there.
     ///
@@ -539,10 +578,7 @@ impl Text {
     /// `string` must point to a 0-terminated string that nothing writes to
     /// during the call.
     unsafe fn copy(string: *const c_char) -> Self {
-        let mut text = Self {
-            bytes: [0; TEXT_LIMIT],
-            length: 0,
-        };
+        let mut text = Self::new();
         while text.length < TEXT_LIMIT {
             // SAFETY: The bytes before this one are not 0, so this byte is
             // still part of the string, or is its 0 byte.
@@ -550,8 +586,7 @@ impl Text {
             if byte == 0 {
                 break;
             }
-            text.bytes[text.length] = byte;
-            text.length += 1;
+            text.push(byte);
         }
         text
     }
@@ -789,10 +824,48 @@ pub fn memory_map() -> Result<impl Iterator<Item = MemoryRegion> + Clone, Memory
     Ok(info.memory_map()?.iter().copied())
 }
 
+/// Returns the files that Limine loaded next to the kernel, in the order of the
+/// Limine configuration. There are none if the configuration lists none.
+///
+/// An error means that Limine loaded files, but Ferux uses none of them. Their
+/// memory then stays unused.
+pub fn modules() -> Result<impl Iterator<Item = Module> + Clone, ModulesError> {
+    let copies = match BOOT_INFO.get() {
+        Some(info) => info.modules.copies()?,
+        None => &[],
+    };
+    Ok(copies.iter().map(|copy| Module {
+        name: copy.name.as_str(),
+        // SAFETY:
+        // - The copy checked that the size fits a slice. Every byte value is a
+        //   valid `u8`. The address of an empty module is not null either.
+        // - Limine maps the module at this address, readable. Ferux's own page
+        //   tables map the same bytes at the same address, which
+        //   `paging::init` checks, and never unmap them.
+        // - The bytes never change. By the protocol, the module has its pages
+        //   to itself, and the checks of the copy make sure that they are not
+        //   memory of the frame allocator, also not after it got the memory
+        //   of the bootloader. `paging::init` maps them read-only, and refuses
+        //   to map a page twice, so they are not the kernel image or the
+        //   framebuffer. `map_device_page` refuses them. Ferux makes no other
+        //   pointer to them, so nothing writes to them before the switch
+        //   either.
+        contents: unsafe { slice::from_raw_parts(copy.address.as_ptr(), copy.size) },
+    }))
+}
+
+/// Returns the physical addresses of the pages of each module that
+/// [`modules()`] returns. The range of an empty module is empty.
+#[cfg(any(target_os = "none", test))]
+pub(crate) fn module_pages() -> &'static [Range<u64>] {
+    BOOT_INFO.get().map_or(&[], |info| info.modules.pages())
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::{offset_of, size_of};
 
+    use super::modules::File;
     use super::*;
 
     #[test]
@@ -822,6 +895,7 @@ mod tests {
         assert_eq!(REQUESTS.framebuffer.id[..2], COMMON_MAGIC);
         assert_eq!(REQUESTS.hhdm.id[..2], COMMON_MAGIC);
         assert_eq!(REQUESTS.executable_address.id[..2], COMMON_MAGIC);
+        assert_eq!(REQUESTS.modules.id[..2], COMMON_MAGIC);
         assert_eq!(REQUESTS.paging_mode.id[..2], COMMON_MAGIC);
     }
 
@@ -891,6 +965,7 @@ mod tests {
         assert!(responses.framebuffer.is_none());
         assert!(responses.executable_address.is_none());
         assert!(responses.memory_map.is_none());
+        assert!(responses.modules.is_none());
         // Host tests never make the copy.
         assert!(take_bootloader_memory().is_none());
         assert!(bootloader_info().is_none());
@@ -899,6 +974,8 @@ mod tests {
         assert!(framebuffer_range().is_none());
         assert!(hhdm_offset().is_none());
         assert!(executable_address().is_none());
+        assert_eq!(modules().unwrap().count(), 0);
+        assert!(module_pages().is_empty());
     }
 
     /// Copies responses that a test made.
@@ -918,12 +995,14 @@ mod tests {
             framebuffer: None,
             executable_address: None,
             memory_map: None,
+            modules: None,
         });
         assert!(info.hhdm_offset.is_none());
         assert!(info.bootloader.is_none());
         assert!(info.framebuffer.is_none());
         assert!(info.executable_address.is_none());
         assert_eq!(info.memory_map(), Err(MemoryMapError::NotProvided));
+        assert!(info.modules.copies().unwrap().is_empty());
     }
 
     #[test]
@@ -947,6 +1026,15 @@ mod tests {
                 ..rgb_entry()
             };
             let framebuffers = [ptr::from_ref(&entry)];
+            let path = String::from("/boot/modules/first\0");
+            // Nothing reads the contents, so the address need not be valid.
+            let file = File {
+                revision: 0,
+                address: ptr::without_provenance(0xffff_8000_0020_0000),
+                size: 0x1001,
+                path: path.as_ptr().cast(),
+            };
+            let files = [ptr::from_ref(&file)];
             copy(&Responses {
                 hhdm: Some(&HhdmResponse {
                     revision: 0,
@@ -972,6 +1060,11 @@ mod tests {
                     entry_count: 2,
                     entries: entries.as_ptr(),
                 }),
+                modules: Some(&ModuleResponse {
+                    revision: 0,
+                    module_count: 1,
+                    modules: files.as_ptr(),
+                }),
             })
         };
 
@@ -996,6 +1089,12 @@ mod tests {
                 region(0x10_0000, 0x1000, MemoryKind::BootloaderReclaimable),
             ]
         );
+        let [module] = info.modules.copies().unwrap() else {
+            panic!("there is one module");
+        };
+        assert_eq!((module.name.as_str(), module.size), ("first", 0x1001));
+        assert_eq!(module.address.as_ptr() as u64, 0xffff_8000_0020_0000);
+        assert!(info.modules.pages().iter().eq([&(0x20_0000..0x20_2000)]));
     }
 
     #[test]

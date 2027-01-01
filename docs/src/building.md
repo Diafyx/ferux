@@ -40,6 +40,8 @@ It does three things:
      boot/ferux             the kernel
    ```
 
+   If a kernel has [modules](boot.md#modules), their files are in `boot/modules/`, and the Limine configuration has a line for each one. `KERNEL` in `xtask/src/modules.rs` is the list of the modules of the Ferux kernel, for the boot directory and for the ISO image. It is empty for now. A name can have small letters, digits, `-`, `_` and `.`. It starts with a letter or a digit, and has at most 64 characters.
+
 The download uses the `curl` and `tar` programs. Windows 10 and later and macOS include both. On Linux, install `curl` as shown above if it is missing.
 
 To build only the kernel, run `cargo build -p kernel --target x86_64-unknown-none`.

@@ -61,6 +61,10 @@ fn main() -> ! {
             "no region of the memory map is empty",
             regions.clone().all(|region| region.length > 0),
         ),
+        (
+            "there are no modules",
+            boot::modules().is_ok_and(|mut modules| modules.next().is_none()),
+        ),
         ("the log has the framebuffer", outputs.screen.is_some()),
         (
             "the framebuffer is handed out only once",

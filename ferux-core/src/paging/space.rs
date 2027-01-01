@@ -51,8 +51,8 @@ pub(super) struct Mapping {
 /// address is mapped then.
 ///
 /// - The *direct map*: usable memory, bootloader-reclaimable memory, the
-///   framebuffer and the kernel image, at a fixed offset from their physical
-///   addresses. Never executable.
+///   framebuffer, the modules and the kernel image, at a fixed offset from
+///   their physical addresses. Never executable.
 /// - The kernel image, with the access of each segment.
 pub(super) struct AddressSpace<'a, R> {
     /// The physical memory map.
@@ -67,6 +67,9 @@ pub(super) struct AddressSpace<'a, R> {
     /// The physical addresses of the framebuffer, as whole pages, if there is
     /// one that Ferux draws on.
     pub(super) framebuffer: Option<Range<u64>>,
+    /// The physical addresses of the modules, as whole pages. Some may be
+    /// empty.
+    pub(super) modules: &'a [Range<u64>],
     /// Whether the image page at a virtual address stays unmapped, such as a
     /// guard page.
     pub(super) left_out: &'a dyn Fn(u64) -> bool,
@@ -90,7 +93,11 @@ impl<R: Iterator<Item = MemoryRegion> + Clone> AddressSpace<'_, R> {
                 .saturating_add(address - self.image_start);
             start..start.saturating_add(PAGE_SIZE)
         });
-        for range in regions.chain(self.framebuffer.clone()).chain(image_pages) {
+        let ranges = regions
+            .chain(self.framebuffer.clone())
+            .chain(self.modules.iter().cloned())
+            .chain(image_pages);
+        for range in ranges {
             if !(range.start | range.end).is_multiple_of(PAGE_SIZE) {
                 return Err(InitError::UnalignedMemory(Hex(range.start)));
             }
@@ -131,6 +138,18 @@ impl<R: Iterator<Item = MemoryRegion> + Clone> AddressSpace<'_, R> {
                 large: true,
             })?;
         }
+        // There are shared references to the modules, so nothing may write to
+        // them.
+        for module in self.modules.iter().filter(|module| !module.is_empty()) {
+            f(&Mapping {
+                address: self.direct_map + module.start,
+                physical: module.start,
+                length: module.end - module.start,
+                access: Access::ReadOnly,
+                cache: Cache::WriteBack,
+                large: true,
+            })?;
+        }
         for (address, access) in self.image.pages() {
             if (self.left_out)(address) {
                 continue;
@@ -158,9 +177,9 @@ impl<R: Iterator<Item = MemoryRegion> + Clone> AddressSpace<'_, R> {
         Ok(())
     }
 
-    /// The regions that are in the direct map as a whole. The kernel image and
-    /// the framebuffer are not among them, because the memory map does not
-    /// say exactly where they are.
+    /// The regions that are in the direct map as a whole. The kernel image, the
+    /// modules and the framebuffer are not among them, because the memory map
+    /// does not say exactly where they are.
     fn direct_mapped_regions(&self) -> impl Iterator<Item = MemoryRegion> {
         self.regions.clone().filter(|region| match region.kind {
             // The frame allocator hands out usable memory, and reclaimable
@@ -250,6 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn modules_are_read_only_in_the_direct_map() {
+        let mut plan = Plan::new(Vec::new());
+        plan.framebuffer = None;
+        let image_mappings = mappings(&plan).len();
+        plan.modules = vec![0x40_0000..0x80_1000, 0..0, 0x10_0000..0x10_1000];
+        let mappings = mappings(&plan);
+        let module = |physical, length| Mapping {
+            address: DIRECT_MAP + physical,
+            physical,
+            length,
+            access: Access::ReadOnly,
+            cache: Cache::WriteBack,
+            large: true,
+        };
+        let expected = [module(0x40_0000, 0x40_1000), module(0x10_0000, 0x1000)];
+        assert_eq!(mappings[..2], expected);
+        assert_eq!(mappings.len(), 2 + image_mappings, "nothing if empty");
+    }
+
+    #[test]
     fn every_image_page_has_its_access_at_both_addresses() {
         let plan = Plan::new(Vec::new());
         let mappings = mappings(&plan);
@@ -310,6 +349,15 @@ mod tests {
         // Regions of other kinds are not mapped, so they may be anywhere.
         let reserved = region(0xfd_0000_0001, 0x3_0000_0000, MemoryKind::Reserved);
         assert_eq!(validate(&Plan::new(vec![reserved])), Ok(()));
+
+        let with_module = |module| {
+            let mut plan = Plan::new(Vec::new());
+            plan.modules = vec![0..0, module];
+            validate(&plan)
+        };
+        assert_eq!(with_module((1 << 40) - 0x1000..1 << 40), Ok(()));
+        assert_eq!(with_module(1 << 40..(1 << 40) + 0x1000), too_high(1 << 40));
+        assert_eq!(with_module(0x1000..0x1800), unaligned(0x1000));
 
         let mut plan = Plan::new(Vec::new());
         plan.image_physical = 0x10_0800;

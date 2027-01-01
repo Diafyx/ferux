@@ -443,26 +443,26 @@ fn check_exceptions() {
     // 8.2.2 reports one for user mode.
     let (mut context, mut space) = program(jump);
     context.registers.rbx = NOT_CANONICAL;
-    let exit = user_mode::run(&mut context, &mut space);
-    check(
+    check_exit_in(
         "a jump to an address that is not canonical",
-        [
+        user_mode::run(&mut context, &mut space),
+        &[
             exception(GENERAL_PROTECTION, Some(0), None),
             exception(PAGE_FAULT, Some(0x14), Some(NOT_CANONICAL)),
-        ]
-        .contains(&exit),
+        ],
     );
-    // `push rax`.
+    // `push rax`. The manuals name a stack fault. QEMU 11.1.0 does not make a difference
+    // between the stack and other memory, and reports a general protection fault.
     let (mut context, mut space) = program(&[0x50]);
     context.rsp = NOT_CANONICAL;
-    let exit = user_mode::run(&mut context, &mut space);
-    check(
+    check_exit_in(
         "a push to an address that is not canonical",
-        [
+        user_mode::run(&mut context, &mut space),
+        &[
             exception(STACK_FAULT, Some(0), None),
+            exception(GENERAL_PROTECTION, Some(0), None),
             exception(PAGE_FAULT, Some(0x6), Some(NOT_CANONICAL - 8)),
-        ]
-        .contains(&exit),
+        ],
     );
     check("the memory of the kernel did not change", secret_is_safe());
 }
@@ -576,10 +576,16 @@ fn secret_is_safe() -> bool {
 }
 
 fn check_exit(name: &str, exit: Exit, expected: Exit) {
-    if exit != expected {
+    check_exit_in(name, exit, &[expected]);
+}
+
+/// As [`check_exit`], if CPUs or versions of QEMU differ.
+fn check_exit_in(name: &str, exit: Exit, expected: &[Exit]) {
+    let ok = expected.contains(&exit);
+    if !ok {
         error!("expected {expected:x?}, but got {exit:x?}");
     }
-    check(name, exit == expected);
+    check(name, ok);
 }
 
 fn check(name: &str, ok: bool) {

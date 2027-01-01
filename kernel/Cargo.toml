@@ -140,6 +140,26 @@ harness = false
 test = false
 
 [[test]]
+name = "user_mode"
+harness = false
+test = false
+
+[[test]]
+name = "user_mode_panic"
+harness = false
+test = false
+
+[[test]]
+name = "user_mode_double_fault"
+harness = false
+test = false
+
+[[test]]
+name = "user_mode_with_lock"
+harness = false
+test = false
+
+[[test]]
 name = "page_after_free"
 harness = false
 test = false

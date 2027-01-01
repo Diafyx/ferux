@@ -21,7 +21,7 @@ A *selector* picks an entry: it is the entry's offset in the table. Ferux's GDT 
 | `0x20` | User code: 64-bit code, ring 3. |
 | `0x28` | The TSS descriptor. A 64-bit TSS descriptor takes two entries. |
 
-Nothing uses the two user segments yet, because Ferux does not run programs yet. The low two bits of a selector are a ring number, so programs will see `0x1b` as their data selector and `0x23` as their code selector.
+The two user segments are for code in [user mode](user-mode.md). The low two bits of a selector are a ring number, so programs see `0x1b` as their data selector and `0x23` as their code selector.
 
 The order of the segments is not free. The `syscall` and `sysret` instructions, a fast way into the kernel and back, compute the selectors:
 
@@ -36,7 +36,7 @@ The code and data descriptors have their *accessed* bit set already, so the CPU 
 
 ## The Task State Segment and the IST stacks
 
-In 64-bit mode, the Task State Segment (TSS) holds no task state, only stack addresses. The important part for now is the *Interrupt Stack Table* (IST): up to seven stacks that the CPU can switch to before it runs the handler of an exception, whatever the stack pointer was before.
+In 64-bit mode, the Task State Segment (TSS) holds no task state, only stack addresses. One of them is the stack pointer for ring 0: the CPU loads it when an exception stops code in ring 3. `user_mode::run` writes it before each [run of a program](user-mode.md#the-way-into-user-mode-and-back). The *Interrupt Stack Table* (IST) has up to seven more stacks, which the CPU can switch to before it runs the handler of an exception, whatever the stack pointer was before.
 
 Some exceptions need this. A double fault often happens because the stack itself is broken, for example after a stack overflow. A handler that runs on the broken stack would fault again, and the CPU would reset. With its own stack, the handler can still print a report.
 
@@ -52,7 +52,7 @@ The [IDT entries](#the-interrupt-descriptor-table) for these three exceptions se
 
 A non-maskable interrupt (NMI) can reach the CPU core through the LINT1 pin of its local APIC, or as a message from a device or from another core. Limine masks the pin, and Ferux does not unmask it yet, so nothing arrives that way. The mask has no effect on messages. An NMI that does arrive is fatal and ends in a report, unless another panic report is already running.
 
-The TSS has no I/O permission bitmap. The stack pointers for a change from user mode to the kernel are unused until Ferux has user mode.
+The TSS has no I/O permission bitmap, so code in user mode cannot use any I/O port. The stack pointers for rings 1 and 2 are unused.
 
 ## The kernel stack
 
@@ -102,6 +102,7 @@ What appears on the serial port and the screen depends on when the overflow happ
 3. A far return reloads the code segment register (CS) with the kernel code selector. CS cannot be written with a plain `mov`.
 4. The stack segment register (SS) and DS, ES, FS and GS are loaded with the kernel data selector. In 64-bit mode their base is 0, so memory accesses do not change. Ferux does not use the FS and GS base registers.
 5. `ltr` loads the task register with the TSS selector.
+6. `lldt` loads the null selector, which turns off the *Local Descriptor Table* (LDT). This is a second table of segments, which Ferux does not use. After a reset, the CPU expects it in the first 64 KiB of the address space, in the half for programs, although nothing is mapped there. Limine turns it off too, but the kernel does not depend on that.
 
 The kernel calls `gdt::init` once, right after the log is set up, and logs `GDT and TSS loaded`. A second call changes nothing and returns an error, because the TSS descriptor is busy after the first `ltr`, and loading it again would fault.
 
@@ -121,7 +122,7 @@ Three entries switch to an IST stack first:
 | 8 | Double fault | 1 |
 | 18 | Machine check | 3 |
 
-`ferux_core::cpu::idt::init` builds the IDT and loads it with `lidt`. The kernel calls it once, right after `gdt::init`, and logs `IDT loaded`. It returns an error if the GDT is not loaded yet, because the entries use its code segment and IST stacks, or if the IDT is loaded already.
+`ferux_core::cpu::idt::init` builds the IDT and loads it with `lidt`. The kernel calls it once, right after `gdt::init`, and logs `IDT loaded`. It returns an error if the GDT is not loaded yet, because the entries use its code segment and IST stacks, or if the IDT is loaded already. At the end, it turns on the exception for [machine checks](#machine-checks), and turns off the [instructions that programs must not use](user-mode.md#what-a-program-can-use).
 
 ## Machine checks
 
@@ -145,7 +146,7 @@ The entry routine then:
 1. Pushes all 15 general-purpose registers. The stack now holds a complete `Frame`: the registers, the vector, the error code, and what the CPU pushed (RIP, CS, RFLAGS, RSP and SS).
 2. Loads [fixed flags](#flags-in-a-handler) into RFLAGS.
 3. Aligns the stack to 16 bytes, as the calling convention requires, and calls `dispatch` in Rust with the address of the frame.
-4. When `dispatch` returns, which can be after [other threads](threads.md#when-a-turn-is-over) have run, restores the registers, drops the vector and the error code, and returns to the interrupted code with `iretq`.
+4. When `dispatch` returns, which can be after [other threads](threads.md#when-a-turn-is-over) have run, restores the registers, drops the vector and the error code, and returns to the interrupted code with `iretq`. If the exception has ended the [run of a program](user-mode.md), the routine returns to the kernel code that started the run instead.
 
 The routine does not save the SSE registers. The kernel is built for a target that uses no SSE registers, and that target has no *red zone*, an area below the stack pointer that functions may use without moving it. So the handler cannot overwrite anything that the interrupted code still needs. If SSE is turned on for the whole kernel, for example with `-C target-feature=+sse`, the build fails.
 
@@ -163,6 +164,8 @@ The flags of the interrupted code are in the frame. `iretq` loads them from ther
 `Frame::from_user_mode` says whether the interrupted code ran in user mode. It reads the ring from the low two bits of the saved CS.
 
 ## Exception reports
+
+An exception of code in user mode ends the [run of that program](user-mode.md#the-way-into-user-mode-and-back), and the kernel goes on. The rest of this section is about the kernel, and about the [three exceptions](user-mode.md#exceptions-that-still-stop-the-kernel) that stop it also while a program runs.
 
 `dispatch` handles a breakpoint and returns. Every other exception is fatal: `dispatch` panics with a report of the saved state, so the [panic handler](panics.md) prints it on the serial port and the screen and halts the CPU core. A page fault or double fault report also has CR2, the address that the code tried to use. A double fault does not set CR2 itself, so there CR2 holds the address of the last page fault, which often caused the double fault. If CR2 is in the guard page below a stack, the report names that stack after the first line, for example `kernel stack overflow: CR2 is in the guard page` (see [The kernel stack](#the-kernel-stack)). The last line has the [thread](threads.md) that ran, if threads are started. A report from a kernel without threads looks like this:
 
@@ -185,7 +188,7 @@ For a fault, RIP is the address of the instruction that caused it. The error cod
 
 ## Breakpoints
 
-A breakpoint (`int3`) is not fatal. `idt::init` takes a function that runs for each breakpoint. The kernel passes `log::report_breakpoint`, which logs the line `Breakpoint, continuing at RIP=` with the address of the instruction after `int3`. The function runs with interrupts disabled. If it waits for a lock that the interrupted code holds, the CPU core hangs.
+A breakpoint (`int3`) in the kernel is not fatal. `idt::init` takes a function that runs for each breakpoint. The kernel passes `log::report_breakpoint`, which logs the line `Breakpoint, continuing at RIP=` with the address of the instruction after `int3`. The function runs with interrupts disabled. If it waits for a lock that the interrupted code holds, the CPU core hangs.
 
 ## Testing
 
@@ -218,4 +221,4 @@ Two more test kernels overflow the kernel stack with plain Rust code, without `t
 
 The `exception_stacks` test kernel overflows all three IST stacks in one boot, with a panic handler that starts an endless chain of calls. The test runner raises a machine check, and its stack overflows. The double fault handler then raises a non-maskable interrupt, whose stack overflows too, and at last the double fault stack overflows. Each overflow must give a double fault report that names the right stack. After the last report, the double fault stack overflows once more while the report is still running. The CPU core must halt then, and the machine must not reset.
 
-Unit tests check the encoding of the descriptors and the IDT entries, the order of the segments, which vectors have an error code and switch stacks, that only the breakpoint is open to user mode, that a frame knows whether it is from user mode, the text of the reports, that a guard page is right below each stack, and that an address in a guard page gives the name of its stack.
+Unit tests check the encoding of the descriptors and the IDT entries, the order of the segments, which vectors have an error code and switch stacks, that the TSS has no I/O permission bitmap, that only the breakpoint is open to user mode, that a frame knows whether it is from user mode, the text of the reports, that a guard page is right below each stack, and that an address in a guard page gives the name of its stack.

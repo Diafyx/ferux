@@ -57,7 +57,7 @@ use crate::frames::{FrameAllocator, OutOfFrames};
 /// CPUs have errors that code at its very end can cause.
 ///
 /// The upper half is the kernel's, so nothing here ever changes an entry for it.
-pub(super) const USER_PAGES: Range<u64> = 0x1_0000..0x7fff_ffff_f000;
+pub(crate) const USER_PAGES: Range<u64> = 0x1_0000..0x7fff_ffff_f000;
 
 /// Why pages of a program could not be mapped or unmapped. Nothing changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,6 +367,18 @@ impl<T: EditTables + FrameMemory> UserTables<'_, T> {
             // SAFETY: As in `read`. `self` is borrowed exclusively, and this module
             // never gives out references to the memory of a program, so nothing else
             // uses it now.
+            unsafe { self.tables.copy_to_frame(physical, &data[part]) };
+        }
+        Ok(())
+    }
+
+    /// As [`write`](Self::write), but the pages do not have to be writable. For test
+    /// kernels, which put the code of a program into executable pages.
+    #[cfg(all(feature = "user-space-tests", target_os = "none"))]
+    pub(super) fn fill(&mut self, address: u64, data: &[u8]) -> Result<(), CopyError> {
+        for (start, part) in page_parts(address, data.len())? {
+            let physical = self.physical_address(start, false)?;
+            // SAFETY: As in `write`.
             unsafe { self.tables.copy_to_frame(physical, &data[part]) };
         }
         Ok(())

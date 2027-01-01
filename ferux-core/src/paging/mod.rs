@@ -30,8 +30,7 @@
 //!
 //! Each program will have page tables of its own, in a
 //! [`user_space::UserSpace`]. They have the memory of the program in the lower
-//! half of the address space, and the kernel in the upper half. No program runs
-//! yet, so the kernel does not use them.
+//! half of the address space, and the kernel in the upper half.
 //!
 //! Ferux reaches the tables through the higher-half direct map (HHDM), which
 //! maps physical memory at a fixed offset.
@@ -87,6 +86,8 @@ use walk::{Tables, find, visit};
 
 pub use entry::MappedPage;
 pub use image::ImageError;
+#[cfg(any(target_os = "none", test))]
+pub(crate) use user::USER_PAGES as USER_ADDRESSES;
 
 /// The size of a page.
 pub const PAGE_SIZE: u64 = 4096;

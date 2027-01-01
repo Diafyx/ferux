@@ -73,6 +73,11 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `user_space` | `kernel/tests/user_space.rs` | The CPU can use the address spaces of programs. Each has its own memory, all of them share the kernel, and no frame is lost. See [Memory](memory.md#testing). |
 | `user_copy` | `kernel/tests/user_copy.rs` | Data is copied between the kernel and the memory of a program, in both directions. Wrong addresses are errors. See [Memory](memory.md#testing). |
 | `user_space_in_use` | `kernel/tests/user_space_in_use.rs` | Dropping an address space that the CPU uses gives a panic report. |
+| `user_mode` | `kernel/tests/user_mode.rs` | Code runs in user mode with its own registers and memory. Everything that it must not do ends its run with the right exception, and the kernel goes on. See [User mode](user-mode.md#testing). |
+| `user_mode_cpu_max` | `kernel/tests/user_mode.rs`, on a CPU with every feature that QEMU has | The same, also with AVX. |
+| `user_mode_panic` | `kernel/tests/user_mode_panic.rs` | An exception in the kernel still gives a panic report after a program has run. |
+| `user_mode_double_fault` | `kernel/tests/user_mode_double_fault.rs` | A double fault while a program runs gives a report with the registers of the program. |
+| `user_mode_with_lock` | `kernel/tests/user_mode_with_lock.rs` | Running a program while a lock is held gives a panic report. |
 | `page_after_free` | `kernel/tests/page_after_free.rs` | A read of kernel memory that was given back gives a page fault with its address in CR2. |
 | `heap` | `kernel/tests/heap.rs` | `Box`, `Vec`, `String` and `BTreeMap` work, also over many frames, freed memory is used again, and running out of memory is an error. See [Kernel heap](heap.md#testing). |
 | `heap_out_of_memory` | `kernel/tests/heap_out_of_memory.rs` | A failed allocation that the code does not handle gives a panic report with its size. |

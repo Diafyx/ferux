@@ -1,6 +1,6 @@
 # Memory
 
-This chapter describes how Ferux hands out physical memory, the page tables that decide which virtual addresses lead to it, how the kernel gets memory of its own, and which memory programs will have.
+This chapter describes how Ferux hands out physical memory, the page tables that decide which virtual addresses lead to it, how the kernel gets memory of its own, and which memory programs have.
 
 ## The frame allocator
 
@@ -187,9 +187,9 @@ Three locks are involved. The frame allocator may be called while the page table
 
 ## Memory of programs
 
-Programs do not run yet, so only the test kernels use this part. The code is in `ferux-core/src/paging/user_space.rs` and `user.rs`.
+The Ferux kernel does not start programs yet, so only the test kernels use this part. The code is in `ferux-core/src/paging/user_space.rs` and `user.rs`.
 
-Each program will have an address space of its own, a `UserSpace`. It has page tables for the lower half, which belong to the program, and [shares the upper half with the kernel](#the-shared-upper-half). `UserSpace::new()` makes one without memory for the program. The type owns the tables for the lower half and all memory in them. The addresses are divided like this:
+Each program has an address space of its own, a `UserSpace`. It has page tables for the lower half, which belong to the program, and [shares the upper half with the kernel](#the-shared-upper-half). `UserSpace::new()` makes one without memory for the program. The type owns the tables for the lower half and all memory in them. The addresses are divided like this:
 
 | Virtual addresses | Who may use them |
 |---|---|
@@ -237,9 +237,11 @@ The kernel's tables do not belong to a `UserSpace`. Dropping one frees its top-l
 
 Writing the address of a top-level table to CR3 makes the CPU use it. The code goes on at the same addresses, because the kernel is in both. The same instruction drops all translations that the CPU has cached, also those from the upper levels, because Ferux uses no global pages and no process-context identifiers. `paging::init` checks that both are off.
 
+`user_mode::run` does this at the start and at the end of each [run of a program](user-mode.md#the-way-into-user-mode-and-back), with interrupts off in between.
+
 An address space must not be dropped while the CPU uses it. The compiler refuses that, because the CPU uses it only while it is borrowed. As one more check, dropping a `UserSpace` reads CR3, and panics if its table is there. Then nothing is freed, and the panic report works as always, because the kernel is in those tables too.
 
-`UserSpace::activate(f)` runs a function while the CPU uses the address space, with interrupts off, and then loads the page tables from before. It is behind the Cargo feature `user-space-tests`, which only the test kernels enable, like the function that looks at every page.
+`UserSpace::activate(f)` runs a function while the CPU uses the address space, with interrupts off, and then loads the page tables from before. It is behind the Cargo feature `user-space-tests`, which only the test kernels enable, like the function that looks at every page and `fill`, which writes the code of a program into its executable pages.
 
 ### Copying data
 
@@ -269,7 +271,7 @@ These are the rules for data from programs:
 - **A write can fail after a part of the data was written.** The pages are checked and written one after the other. If a page is wrong, the data for all pages before it is written, and nothing from there on. After a read that failed, the buffer may hold a part of the data, and must not be used.
 - **Copying nothing always works.** With a length of 0, the address does not matter: an empty slice in Rust has an address that nothing is mapped at.
 
-Reading borrows the `UserSpace`, and writing borrows it exclusively. The code that runs a program will need exclusive access too. So a program cannot change its memory during a copy.
+Reading borrows the `UserSpace`, and writing borrows it exclusively. [Running a program](user-mode.md#running-a-program) needs exclusive access too. So a program cannot change its memory during a copy.
 
 ### Protection against Meltdown
 
@@ -277,7 +279,8 @@ There is none. Some CPUs, mainly older ones from Intel, have an error that lets 
 
 ### Not supported yet
 
-- No code runs in user mode, and there are no system calls.
+- There are no system calls.
+- Program files cannot be loaded.
 - Programs cannot share memory.
 - All memory is taken when it is mapped, not when it is used first. There is no copy on write.
 - There are no large pages for programs.

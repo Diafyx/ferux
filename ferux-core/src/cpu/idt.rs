@@ -11,8 +11,12 @@
 //! shared routine. That routine saves every general-purpose register, which
 //! makes the stack a [`Frame`], and calls `dispatch` in Rust.
 //!
-//! `dispatch` logs a breakpoint through the function given to [`init`], and
-//! returns to the code after it. It passes the timer line of the legacy PICs
+//! If the interrupted code ran in user mode, `dispatch` lets
+//! [`user_mode::run`] return with the frame. The three exceptions with an IST stack
+//! mean a problem in the computer or the kernel, so they are fatal there too.
+//!
+//! For code of the kernel, `dispatch` logs a breakpoint through the function given to
+//! [`init`], and returns to the code after it. It passes the timer line of the legacy PICs
 //! (vector 32) to the timer and the keyboard line (vector 33) to the
 //! keyboard driver, and ignores spurious interrupts from the PICs and the
 //! local APIC (vector 255). Every other exception or interrupt is fatal:
@@ -49,6 +53,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
 use super::interrupts::{HandlerGuard, run_device_handler, switch_point};
+use super::user_mode;
 use crate::{apic, keyboard, pic, stack, timer};
 
 /// The number of vectors, and so of IDT entries.
@@ -61,7 +66,7 @@ const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: u64 = 8;
 
 /// The vector of the page fault exception.
-const PAGE_FAULT: u64 = 14;
+pub(super) const PAGE_FAULT: u64 = 14;
 
 /// The type and access byte of every entry, without the privilege level:
 /// present, 64-bit interrupt gate.
@@ -123,6 +128,27 @@ pub struct Frame {
     pub rsp: u64,
     /// The stack segment. Only the low 16 bits are the selector.
     pub ss: u64,
+}
+
+impl Registers {
+    /// Every register is 0.
+    pub const ZERO: Self = Self {
+        rax: 0,
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        rsi: 0,
+        rdi: 0,
+        rbp: 0,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+    };
 }
 
 impl Frame {
@@ -205,10 +231,11 @@ pub(crate) fn memory_in_use() -> Range<u64> {
 }
 
 /// Builds the IDT, with an entry stub for every vector, and loads it. Then
-/// turns on the machine check exception, which is off when the kernel starts.
+/// turns on the machine check exception, which is off when the kernel starts, and
+/// turns off the instructions that programs must not use (see [`user_mode`]).
 /// Call it once, at boot, after [`gdt::init`], on the CPU core that boots.
 ///
-/// `breakpoint` runs for each breakpoint (`int3`). When it returns, the code
+/// `breakpoint` runs for each breakpoint (`int3`) in the kernel. When it returns, the code
 /// continues after the `int3` instruction. It runs with interrupts disabled.
 /// If it waits for a lock that the interrupted code holds, the CPU core
 /// hangs. The heap has such a lock, so the function must not allocate or free
@@ -255,6 +282,7 @@ pub fn init(breakpoint: fn(&Frame)) -> Result<(), InitError> {
         );
     }
     super::enable_machine_checks();
+    user_mode::init();
     Ok(())
 }
 
@@ -299,17 +327,30 @@ const fn privilege_level(vector: usize) -> u8 {
     if vector == BREAKPOINT as usize { 3 } else { 0 }
 }
 
+/// Whether an interrupt of code in user mode with this vector ends the run of the
+/// program, so that the kernel goes on with other work.
+///
+/// This is so for every exception except the three with an IST stack. They mean a
+/// problem in the computer or the kernel. That is so for a double fault too: the
+/// program can cause the first exception, but the second one comes from the IDT, the
+/// GDT, the TSS or the stack of the kernel (Intel SDM, Volume 3A, "Double Fault
+/// Exception"). Vectors from 32 on are interrupts, which are off in user mode, and `int`
+/// cannot use their gates.
+const fn ends_run(vector: u64) -> bool {
+    vector < 32 && ist_stack(vector as usize) == 0
+}
+
 /// Whether the CPU pushes an error code for an exception.
 ///
 /// Only the CPU pushes it. An `int` instruction for one of these vectors
 /// pushes none, so its frame would be off by one entry. Ferux never uses
 /// `int` with these vectors.
-const fn has_error_code(vector: u64) -> bool {
+pub(super) const fn has_error_code(vector: u64) -> bool {
     matches!(vector, 8 | 10..=14 | 17 | 21 | 29 | 30)
 }
 
 /// The names of the CPU exceptions, by vector.
-const EXCEPTION_NAMES: [&str; 32] = [
+pub(super) const EXCEPTION_NAMES: [&str; 32] = [
     "divide error",
     "debug",
     "non-maskable interrupt",
@@ -405,19 +446,20 @@ unsafe extern "C" fn stub<const VECTOR: u8>() {
 }
 
 /// The routine that every entry stub jumps to. It saves the general-purpose
-/// registers, loads [`HANDLER_FLAGS`], calls `dispatch` with a pointer to the
-/// [`Frame`], restores the registers, and returns from the interrupt.
+/// registers, loads [`HANDLER_FLAGS`], and calls `dispatch` with a pointer to the
+/// [`Frame`]. If `dispatch` returns 0, it goes on in [`resume`]. Otherwise a program has
+/// ended its run, and it goes on in `user_mode::leave`.
 ///
 /// # Safety
 ///
 /// Only an entry stub may jump to it, with the stack as the stub leaves it.
 // SAFETY: The routine has no prologue, so the stack is exactly what the
-// stub left. The pushes complete a `Frame`, and the pops undo them in
-// reverse order. `popfq` takes off what the push before it pushed, and leaves
+// stub left. The pushes complete a `Frame`, which RSP points to again before the jump
+// to `resume`. `popfq` takes off what the push before it pushed, and leaves
 // interrupts off, as they are. RBX keeps the frame address across the call, because
 // `dispatch` preserves it, as the calling convention requires. If `dispatch`
 // lets other threads run before it returns, the switch keeps RBX, and nothing
-// else changes the stack of the paused thread.
+// else changes the stack of the paused thread. RAX and RBX are what `leave` needs.
 #[unsafe(naked)]
 unsafe extern "C" fn entry_routine() {
     naked_asm!(
@@ -448,7 +490,30 @@ unsafe extern "C" fn entry_routine() {
         // instruction would not. Align it anyway.
         "and rsp, -16",
         "call {dispatch}",
+        "test rax, rax",
+        "jnz {leave}",
         "mov rsp, rbx",
+        "jmp {resume}",
+        flags = const HANDLER_FLAGS,
+        dispatch = sym dispatch,
+        leave = sym user_mode::leave,
+        resume = sym resume,
+    )
+}
+
+/// Loads all registers from the [`Frame`] at RSP, and continues the code that they
+/// belong to.
+///
+/// # Safety
+///
+/// Only assembly may jump to it, with interrupts off and with RSP at a [`Frame`]. The
+/// registers in the frame must be those of code that may continue now, in its ring.
+// SAFETY: The function has no prologue. The pops take the registers off in the order of
+// the fields of `Registers`, and `iretq` takes the last five fields of the frame. It never
+// returns to a caller.
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn resume() {
+    naked_asm!(
         "pop rax",
         "pop rbx",
         "pop rcx",
@@ -467,18 +532,19 @@ unsafe extern "C" fn entry_routine() {
         // Drop the vector and the error code.
         "add rsp, 16",
         "iretq",
-        flags = const HANDLER_FLAGS,
-        dispatch = sym dispatch,
     )
 }
 
 /// Handles an exception or interrupt. Only `entry_routine` calls it.
 ///
+/// Returns 0 if the interrupted code continues. If a program has ended its run, returns
+/// the stack pointer that `user_mode::enter` has stored in the TSS.
+///
 /// # Safety
 ///
 /// `frame` must point to the [`Frame`] on the stack, which stays valid and
 /// unchanged until this function returns.
-unsafe extern "C" fn dispatch(frame: *const Frame) {
+unsafe extern "C" fn dispatch(frame: *const Frame) -> u64 {
     // SAFETY: The caller guarantees that `frame` points to a valid frame
     // that nothing changes while this function runs. This includes the time in
     // which the thread is paused in `switch_point`: only the thread itself uses
@@ -496,19 +562,25 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
     let cr2 = matches!(frame.vector, PAGE_FAULT | DOUBLE_FAULT).then(read_cr2);
     // A fatal exception never returns from here, so its handler stays counted.
     let handler = HandlerGuard::new();
+    if frame.from_user_mode() && ends_run(frame.vector) {
+        // Interrupts are off in user mode, so `run` can still read CR2.
+        //
+        // SAFETY: Every gate turns interrupts off, and nothing above turns them on.
+        return unsafe { gdt::entry_stack() };
+    }
     if frame.vector == BREAKPOINT {
         // SAFETY: `init` wrote the breakpoint function before it loaded the
         // IDT, and nothing writes it again (see `StateCell`). This copies the
         // value without creating a reference.
         if let Some(breakpoint) = unsafe { (*STATE.0.get()).breakpoint } {
             breakpoint(frame);
-            return;
+            return 0;
         }
     }
     if frame.vector == u64::from(apic::SPURIOUS_VECTOR) {
         // A spurious interrupt from the local APIC needs no handling and no
         // end-of-interrupt.
-        return;
+        return 0;
     }
     if pic::line(frame.vector).is_some_and(handle_pic_line) {
         // The PIC has any end-of-interrupt that it needs, and after the next line
@@ -517,7 +589,7 @@ unsafe extern "C" fn dispatch(frame: *const Frame) {
         // the end-of-interrupt, no tick would arrive in the other thread.
         drop(handler);
         switch_point();
-        return;
+        return 0;
     }
     let stack_overflow = cr2.and_then(stack::overflowed_stack);
     panic!(
@@ -548,7 +620,7 @@ fn handle_pic_line(line: u8) -> bool {
 }
 
 /// Returns CR2, which holds the address of the last page fault.
-fn read_cr2() -> u64 {
+pub(super) fn read_cr2() -> u64 {
     let cr2;
     // SAFETY: Reading CR2 only copies it into a register. It does not change
     // the CPU state, and the kernel runs in ring 0, where it is allowed.
@@ -789,6 +861,16 @@ mod tests {
             .filter(|&(_, ist)| ist != 0)
             .collect();
         assert_eq!(switching, [(2, 2), (8, 1), (18, 3)]);
+    }
+
+    #[test]
+    fn exceptions_of_a_program_end_its_run_except_for_three() {
+        let fatal: Vec<u64> = (0..VECTORS as u64).filter(|&v| !ends_run(v)).collect();
+        let interrupts = 32..VECTORS as u64;
+        assert_eq!(
+            fatal,
+            [2, 8, 18].into_iter().chain(interrupts).collect::<Vec<_>>()
+        );
     }
 
     #[test]

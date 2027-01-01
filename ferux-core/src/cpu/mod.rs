@@ -13,6 +13,7 @@ mod interrupts;
 pub mod target;
 #[cfg(feature = "exception-tests")]
 pub mod trigger;
+pub mod user_mode;
 
 pub(crate) use interrupts::InterruptsOff;
 #[cfg(target_os = "none")]
@@ -29,7 +30,6 @@ const IA32_APIC_BASE: u32 = 0x1b;
 const IA32_PAT: u32 = 0x277;
 
 /// The MSR with the extended feature enable bits, such as no-execute.
-#[cfg(target_os = "none")]
 const IA32_EFER: u32 = 0xc000_0080;
 
 /// The CR4 bit that turns on the machine check exception.
@@ -169,6 +169,28 @@ unsafe fn read_msr(msr: u32) -> u64 {
         );
     }
     (u64::from(high) << 32) | u64::from(low)
+}
+
+/// Writes a model-specific register.
+///
+/// # Safety
+///
+/// - The CPU must have the MSR, and `value` must be allowed in it. Otherwise `wrmsr`
+///   raises a general protection fault.
+/// - The new value must not change what the code of the kernel relies on.
+unsafe fn write_msr(msr: u32, value: u64) {
+    // SAFETY: The caller guarantees that the write is allowed and what it changes. The
+    // kernel runs in ring 0, where the instruction is allowed. The block has no `nomem`
+    // option, so the compiler finishes earlier memory accesses first.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 /// Returns the page attribute table, or `None` if the CPU has none.

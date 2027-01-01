@@ -226,8 +226,8 @@ The switch is a *naked function*: the compiler adds no code to it, so the source
 | The direction flag | No | It is clear at every call and return. |
 | The other flags | No | They may change in every call. |
 | MXCSR and the control word of the x87 unit | No | A function must keep them, but nothing in the kernel changes them. |
-| The SSE, AVX and x87 registers | No | The kernel is built without them. Programs in user mode will need them. |
-| CS, SS, DS, ES, FS, GS, CR3 and the TSS | No | They are the same for all kernel code. |
+| The SSE, AVX and x87 registers | No | The kernel is built without them. In user mode, they are [turned off](user-mode.md#no-floating-point-numbers-yet). |
+| CS, SS, DS, ES, FS, GS, CR3 and the TSS | No | They are the same for all kernel code. They are different while a [program runs](user-mode.md), but interrupts are off then, so there is no switch. |
 | The shadow stack pointer | No | The CPU feature behind it is off. |
 
 ### A new stack

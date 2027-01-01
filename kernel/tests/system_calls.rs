@@ -23,7 +23,7 @@ use ferux_core::paging::user_space::{self, Access, UserSpace};
 use ferux_core::paging::{self, PAGE_SIZE};
 use ferux_core::qemu::{self, Outcome};
 use ferux_core::{frames, stack, thread, timer};
-use kernel::system_calls::{self, Next};
+use kernel::system_calls::{self, Kernel, Next};
 use kernel::{error, info, log};
 
 ferux_core::entry_point!(main);
@@ -104,7 +104,7 @@ fn check_registers() {
     );
 
     // RAX has the value of its pattern, which is not the number of a call.
-    let next = system_calls::handle(&mut context);
+    let next = system_calls::handle(&mut context, &mut Kernel { space: &space });
     let answer = Registers {
         rax: Error::UnknownCall.code(),
         rdx: 0,
@@ -141,7 +141,7 @@ fn check_flags() {
     let flags = 0x24_4cd7;
     let called = user_mode::run(&mut context, &mut space) == Exit::SystemCall
         && context.rflags == flags
-        && system_calls::handle(&mut context) == Next::Continue;
+        && system_calls::handle(&mut context, &mut Kernel { space: &space }) == Next::Continue;
     let exit = user_mode::run(&mut context, &mut space);
     check(
         "the flags of a program stay the same over a call",
@@ -161,7 +161,7 @@ fn check_flags() {
     context.registers.rax = UNKNOWN;
     let called = user_mode::run(&mut context, &mut space) == Exit::SystemCall
         && context.rip == CODE + 8
-        && system_calls::handle(&mut context) == Next::Continue;
+        && system_calls::handle(&mut context, &mut Kernel { space: &space }) == Next::Continue;
     let exit = user_mode::run(&mut context, &mut space);
     check(
         "with the trap flag, a call works, and the next instruction traps",
@@ -300,7 +300,7 @@ fn run_to_end(
         match user_mode::run(context, space) {
             Exit::SystemCall => {
                 on_call(context);
-                if let Next::End(code) = system_calls::handle(context) {
+                if let Next::End(code) = system_calls::handle(context, &mut Kernel { space }) {
                     return Ok(code);
                 }
             }

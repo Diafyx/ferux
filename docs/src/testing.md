@@ -81,6 +81,7 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `user_mode_with_lock` | `kernel/tests/user_mode_with_lock.rs` | Running a program while a lock is held gives a panic report. |
 | `user_mode_preemption` | `kernel/tests/user_mode_preemption.rs` | Programs that do not give up the CPU core share it with each other and with the kernel, also one that never ends. Each one goes on after a pause with its own registers and memory. See [User mode](user-mode.md#testing). |
 | `system_calls` | `kernel/tests/system_calls.rs` | Programs make system calls, go on with the answer, and end themselves with an exit code. No other `int` instruction works, except for the breakpoint. See [System calls](system-calls.md#testing). |
+| `program_calls` | `kernel/tests/program_calls.rs` | Programs write text to the log, read the time and sleep. Wrong addresses and lengths give an error, and their text does not appear. |
 | `user_mode_threads` | `kernel/tests/user_mode_threads.rs` | Many threads run programs that end, while the timer switches between them. No page fault gets the address of another one, and no frame is lost. |
 | `page_after_free` | `kernel/tests/page_after_free.rs` | A read of kernel memory that was given back gives a page fault with its address in CR2. |
 | `heap` | `kernel/tests/heap.rs` | `Box`, `Vec`, `String` and `BTreeMap` work, also over many frames, freed memory is used again, and running out of memory is an error. See [Kernel heap](heap.md#testing). |

@@ -31,8 +31,23 @@ The kernel sets RCX and R11 to 0, although it does not need them. The CPU has a 
 | Number | Name | Arguments | Result |
 |---|---|---|---|
 | 1 | `exit` | The exit code | The call does not return. |
+| 2 | `console_write` | The address and the length of a text | 0 |
+| 3 | `time_now` | | The time in nanoseconds |
+| 4 | `sleep_until` | A time in nanoseconds | 0 |
 
 `exit` ends the program. Exit code 0 means that the program did its work. The program decides what other codes mean.
+
+`console_write` writes a text to the log of the kernel. The text has at most 1024 bytes and should be UTF-8. Each line of it becomes a line of the log, with the thread of the program in front:
+
+```text
+[INFO ] Program in thread 3 "greeter": Hello
+```
+
+The kernel replaces bytes that are not valid UTF-8 and characters that control a terminal or the direction of text. So a program cannot clear the screen, and each line that it writes has its thread in front. Only on the screen of Ferux, a long line goes on in the next row, without a mark. After an error, nothing of the text was written. The [screen](console.md) has only the letters of ASCII and shows `?` for others.
+
+`time_now` returns the time since the timer started. It changes only with each [tick](interrupts.md), about every 10 ms.
+
+`sleep_until` lets other threads run until `time_now` is at least the given time. If that is so already, it returns at once. A program that works in steps of equal length adds the length to the last time, so its own run time does not add up. A very large time means that the program sleeps for good.
 
 No call has the number 0, so a program that forgets to set RAX gets an error.
 
@@ -41,6 +56,8 @@ No call has the number 0, so a program that forgets to set RAX gets an error.
 | Code | Name | Meaning |
 |---|---|---|
 | 1 | `UnknownCall` | No call has this number. |
+| 2 | `BadAddress` | The program has no memory at some of the addresses. |
+| 3 | `TextTooLong` | The text has more than 1024 bytes. |
 
 An error does not end the program. It goes on, and can do something else.
 
@@ -55,12 +72,16 @@ So a call is handled by ordinary code in the thread of the program: on the stack
 
 `handle` is outside the [trusted core](architecture.md#the-trusted-core) and has no `unsafe` code. The trusted core does not know what the numbers mean. It only opens the gate and returns the registers.
 
-Every value in the registers comes from the program and can be wrong, by mistake or on purpose. `handle` gives an error for a wrong value, and never causes a panic.
+Every value in the registers comes from the program and can be wrong, by mistake or on purpose. `handle` gives an error for a wrong value, and never causes a panic. It checks a length before it copies anything, and it copies the memory of a program [only once](memory.md#copying-data).
+
+`handle` reaches the rest of the kernel through the trait `System`, which has four functions: read memory of the program, write a line, get the time, and sleep. The unit tests use a simple replacement for it, so they run on the host without a program.
 
 ## Limits
 
-- Ending itself is all that a program can ask for.
-- There are no rights yet. Every program can make every call.
+- A program cannot read input.
+- There are no rights yet. Every program can make every call, and can fill the log.
+- Interrupts are off while a line is written. A program that writes many long lines can cause [lost ticks](interrupts.md#lost-ticks), and then the clock goes too slowly.
+- Nothing can end a program that sleeps.
 - The way through `int 0x80` is slower than `syscall`.
 
 ## Testing
@@ -75,4 +96,10 @@ The `system_calls` test kernel checks that:
 - `int` with each of the 254 vectors other than 3 and 128 gives a general protection fault;
 - the calls of four threads do not mix while the timer switches between the threads, and while some calls sleep.
 
-Unit tests check the numbers in `ferux-abi`, and call `handle` with wrong numbers and with 50,000 sets of registers that look random but are the same in every run.
+The `program_calls` test kernel makes the other calls. The test runner looks for the lines of the programs in the serial output. The kernel checks that:
+
+- a wrong address and a wrong length give the right error, and nothing of the text is written;
+- a program reads the same time as the kernel, and a sleep lasts until the given time;
+- one program runs while another one sleeps.
+
+Unit tests check the numbers in `ferux-abi`, and call `handle` with wrong numbers, wrong addresses, long and broken texts, and with 50,000 sets of registers that look random but are the same in every run.

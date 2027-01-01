@@ -8,6 +8,9 @@ use crate::apic;
 pub mod gdt;
 pub mod idt;
 mod interrupts;
+// Only kernel builds can change CR4, and the unit tests check the other functions.
+#[cfg(any(target_os = "none", test))]
+pub mod protection;
 // It reads the active page tables, which only kernel builds can do.
 #[cfg(all(feature = "exception-tests", target_os = "none"))]
 pub mod target;

@@ -266,7 +266,7 @@ They look up each page in the page tables of the program, check it, and copy thr
 
 These are the rules for data from programs:
 
-- **An address of a program is a number.** The kernel never makes a pointer or a reference from it. So a page fault in the kernel is always a mistake in the kernel, and never caused by a wrong address from a program.
+- **An address of a program is a number.** The kernel never makes a pointer or a reference from it. So a page fault in the kernel is always a mistake in the kernel, and never caused by a wrong address from a program. On CPUs with [SMAP](cpu.md#protections-between-the-kernel-and-programs), the kernel cannot use such an address directly at all.
 - **Copy once, then check the copy.** The program can change its memory after the check. Code that checks the memory of the program and then copies it again can get other data than it has checked.
 - **Build values from bytes.** Bytes from a program can have any value, but some types of Rust, such as `bool`, cannot. So the kernel copies bytes and makes numbers from them.
 - **Limit a length before memory is allocated for it.** Otherwise a program could make the kernel use up all memory.
@@ -278,6 +278,14 @@ Reading borrows the `UserSpace`, and writing borrows it exclusively. [Running a 
 ### Protection against Meltdown
 
 There is none. Some CPUs, mainly older ones from Intel, have an error that lets a program find out what is in kernel memory by measuring times. The user bit does not stop that, because the kernel is mapped while the program runs. The direct map has all memory that Ferux uses, so a program could read the memory of other programs too. Protection would need separate page tables for the kernel, which make every entry to the kernel slower.
+
+The kernel logs a warning at boot if the CPU may have this error:
+
+```text
+[WARN ] This CPU may be open to the Meltdown attack. Ferux has no protection against it
+```
+
+There is no warning for CPUs of AMD, which do not have the error, and for CPUs that report that they do not have it (the bit RDCL_NO). Some older CPUs do not have the error but cannot report it, so the warning can be wrong for them.
 
 ### Not supported yet
 

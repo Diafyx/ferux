@@ -101,10 +101,19 @@ An exception in the kernel itself is fatal as before.
 
 - **A program that never causes an exception stops the machine.** Interrupts are off while a program runs. An endless loop in a program blocks all threads, the timer and the keyboard for good. The timer cannot pause a program yet.
 - There are no system calls. A program can only calculate, use its own memory and end with an exception.
-- There is no protection against [Meltdown](memory.md#protection-against-meltdown) and similar errors of the CPU.
-- A program can find out some addresses and settings of the kernel, for example with `sidt` and `smsw`. It cannot use the memory there. Newer CPUs can forbid these instructions, but Ferux does not turn that on yet.
+- On a CPU without UMIP, a program can find out some addresses and settings of the kernel, for example with `sidt` and `smsw`. It cannot use the memory there. Newer CPUs [forbid these instructions](cpu.md#protections-between-the-kernel-and-programs).
 - A program can read the time stamp counter of the CPU.
 - Each program has one thread.
+
+## What Ferux does not protect against
+
+The rules in this chapter stop a program from using memory of the kernel or of another program directly. But a program can also learn something from how long its own instructions take. Such attacks are called *side channels*. Ferux has no protection against them:
+
+- **Meltdown.** Some CPUs, mainly older ones from Intel, let a program find out what is in the memory of the kernel. The kernel [logs a warning](memory.md#protection-against-meltdown) at boot if the CPU may have this error.
+- **Spectre** and similar attacks. Almost every modern CPU runs instructions ahead of time, on a guess. A wrong guess has no result, but it can leave traces in the caches, which a program can measure.
+- **Shared caches.** A program can find out which memory other code has used, by measuring how fast its own memory is.
+
+So do not run a program that you do not trust together with secrets, such as passwords or keys.
 
 ## Testing
 
@@ -115,6 +124,6 @@ An exception in the kernel itself is fatal as before.
 | `user_mode_double_fault` | The Task State Segment has no usable stack pointer when a program causes an exception. This gives a double fault report with the registers of the program. |
 | `user_mode_with_lock` | Running a program while a lock is held gives a panic. |
 
-The case `user_mode_cpu_max` boots the first one again on a CPU with every feature that QEMU has, such as AVX.
+The case `user_mode_cpu_max` boots the first one again on a CPU with every feature that QEMU has, such as AVX. `user_mode` also runs the five instructions that [UMIP](cpu.md#protections-between-the-kernel-and-programs) forbids. They end the run on that CPU, and work on the default one.
 
 Unit tests check which instruction pointers and which of the 64 flags are allowed, that a new context is empty, that the frame for `iretq` has the segments for programs, which vectors end the run of a program, and the text for an exception.

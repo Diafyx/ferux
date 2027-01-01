@@ -205,6 +205,21 @@ harness = false
 test = false
 
 [[test]]
+name = "read_program_memory"
+harness = false
+test = false
+
+[[test]]
+name = "write_program_memory"
+harness = false
+test = false
+
+[[test]]
+name = "run_program_code"
+harness = false
+test = false
+
+[[test]]
 name = "target_refused"
 harness = false
 test = false

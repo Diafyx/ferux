@@ -1,6 +1,6 @@
 # CPU setup
 
-This chapter describes the tables that Ferux sets up in the CPU at boot, the kernel stack, and how Ferux handles CPU exceptions. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that Ferux [reuses](memory.md#reusing-the-bootloaders-memory) later in the boot, and with no Interrupt Descriptor Table (IDT). So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs`, `ferux-core/src/cpu/idt.rs` and `ferux-core/src/stack.rs`.
+This chapter describes the tables that Ferux sets up in the CPU at boot, the kernel stack, and how Ferux handles CPU exceptions. Limine starts Ferux in 64-bit mode with its own Global Descriptor Table (GDT), in bootloader-reclaimable memory that Ferux [reuses](memory.md#reusing-the-bootloaders-memory) later in the boot, and with no Interrupt Descriptor Table (IDT). So Ferux builds its own tables in the kernel image and loads them early in boot. The code is in `ferux-core/src/cpu/gdt.rs`, `ferux-core/src/cpu/idt.rs`, `ferux-core/src/cpu/protection.rs` and `ferux-core/src/stack.rs`.
 
 ## The Global Descriptor Table
 
@@ -155,7 +155,7 @@ The routine does not save the SSE registers. The kernel is built for a target th
 The interrupted code can have any flags set, and code in user mode can choose most of them itself. The CPU clears some of them when it starts a handler, but not these two:
 
 - The *direction flag* makes string instructions run from high addresses to low ones. Rust code expects it to be clear, and would copy memory in the wrong direction.
-- The *alignment check flag* has a second meaning in ring 0. Some CPUs can stop the kernel from using user memory by mistake (SMAP). This flag turns that protection off. Ferux does not use SMAP yet.
+- The *alignment check flag* has a second meaning in ring 0. Some CPUs can stop the kernel from using user memory by mistake (SMAP). This flag turns [that protection](#protections-between-the-kernel-and-programs) off.
 
 So the entry routine loads one fixed value, `0x2`: all flags are clear, and bit 1 is always set. This also keeps interrupts off, as the interrupt gate left them. Not every CPU has `clac`, the instruction that clears only the alignment check flag, but loading a fixed value works on all of them.
 
@@ -185,6 +185,30 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
 
 `dispatch` also handles the timer interrupt on vector 32 and the [keyboard](keyboard.md) interrupt on vector 33, and ignores spurious interrupts, as described in [Interrupts and timer](interrupts.md). Any other interrupt on vectors 32 to 255 is fatal, and its report starts with `unexpected interrupt (vector N)`. Drivers for more of these vectors come later.
+
+## Protections between the kernel and programs
+
+The kernel may use all mapped memory, also the pages of a [program](memory.md#memory-of-programs). It never has to: it copies data of a program through its own mapping of the memory. But a mistake could lead it to an address that a program chose. Then it would use data of the program as its own, or even run code of the program in ring 0. Modern CPUs have three switches in CR4 that protect the border between the two:
+
+| Switch | Effect |
+|---|---|
+| SMEP, *supervisor-mode execution prevention* | The kernel cannot run code in pages that are open to programs. |
+| SMAP, *supervisor-mode access prevention* | The kernel cannot read or write such pages, as long as the alignment check flag is clear. |
+| UMIP, *user-mode instruction prevention* | In user mode, `sgdt`, `sidt`, `sldt`, `str` and `smsw` cause a general protection fault. Without it, a program can read the addresses of the tables in this chapter, and a part of CR0. |
+
+With SMEP and SMAP, such a mistake is a page fault, and the report shows where it happened. Without them, nobody would notice it.
+
+`paging::init` turns on each one that the CPU has, after the switch to Ferux's own page tables. A program cannot run before that. The kernel then logs the result. `off` means that the CPU does not have the protection:
+
+```text
+[INFO ] CPU protections: SMEP on, SMAP on, UMIP on
+```
+
+The default CPU of QEMU has none of the three. `cargo xtask run -- -cpu max` boots on one that has all of them.
+
+Some other kernels, such as Linux, turn SMAP off for a moment when they copy data of a program. Ferux never does, because the copy does not use the addresses of the program. A program can set the alignment check flag, but the entry routine [clears it](#flags-in-a-handler) before any Rust code runs, and nothing else in the kernel sets it.
+
+The switches exist once for each core. Ferux runs on one core for now.
 
 ## Breakpoints
 
@@ -221,4 +245,14 @@ Two more test kernels overflow the kernel stack with plain Rust code, without `t
 
 The `exception_stacks` test kernel overflows all three IST stacks in one boot, with a panic handler that starts an endless chain of calls. The test runner raises a machine check, and its stack overflows. The double fault handler then raises a non-maskable interrupt, whose stack overflows too, and at last the double fault stack overflows. Each overflow must give a double fault report that names the right stack. After the last report, the double fault stack overflows once more while the report is still running. The CPU core must halt then, and the machine must not reset.
 
-Unit tests check the encoding of the descriptors and the IDT entries, the order of the segments, which vectors have an error code and switch stacks, that the TSS has no I/O permission bitmap, that only the breakpoint is open to user mode, that a frame knows whether it is from user mode, the text of the reports, that a guard page is right below each stack, and that an address in a guard page gives the name of its stack.
+These test kernels check the protections between the kernel and programs, on the QEMU CPU with every feature. The first two run a program before, which sets the alignment check flag. Then the kernel uses an address of the program:
+
+| Test kernel | What the kernel does | Error code of the page fault |
+|---|---|---|
+| `read_program_memory` | Reads memory that the program can read | `0x1`, a page that is mapped |
+| `write_program_memory` | Writes to memory that the program can write to | `0x3`, a write to a page that is mapped |
+| `run_program_code` | Jumps to code of the program | `0x11`, an instruction fetch from a page that is mapped |
+
+The `user_mode` test kernel checks the five instructions that UMIP forbids, and that they work on a CPU without it.
+
+Unit tests check the encoding of the descriptors and the IDT entries, the order of the segments, which vectors have an error code and switch stacks, that the TSS has no I/O permission bitmap, that only the breakpoint is open to user mode, that a frame knows whether it is from user mode, the text of the reports, that a guard page is right below each stack, that an address in a guard page gives the name of its stack, which protections are turned on for which CPU, and which CPUs get the [warning about Meltdown](memory.md#protection-against-meltdown).

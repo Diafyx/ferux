@@ -155,6 +155,7 @@ All levels are written for now. A boot in QEMU looks like this, with the memory 
 [INFO ] Memory map: 32 regions, 200 MiB usable
 [INFO ] Frame allocator: 199 MiB free (51062 frames of 4 KiB)
 [INFO ] Page tables: Ferux's own, 21 tables
+[INFO ] CPU protections: SMEP off, SMAP off, UMIP off
 [INFO ] Bootloader memory: 49 MiB reused (12564 frames)
 [INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)
 [INFO ] Interrupts enabled

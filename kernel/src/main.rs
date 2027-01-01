@@ -16,7 +16,7 @@
 use core::panic::PanicInfo;
 
 use ferux_core::boot::{self, MemoryKind};
-use ferux_core::cpu::{self, gdt, idt};
+use ferux_core::cpu::{self, gdt, idt, protection};
 use ferux_core::keyboard::{self, Input};
 use ferux_core::{frames, paging, stack, thread, timer};
 use kernel::keyboard::{Action, Decoder};
@@ -99,6 +99,10 @@ fn kernel_main() -> ! {
     // The timer maps a device page, so this must come first.
     let page_tables = paging::init().expect("could not switch to Ferux's own page tables");
     info!("Page tables: Ferux's own, {} tables", page_tables.tables);
+    info!("CPU protections: {}", protection::active());
+    if protection::meltdown_possible() {
+        warning!("This CPU may be open to the Meltdown attack. Ferux has no protection against it");
+    }
     // Nothing uses the bootloader's GDT, stack or page tables any more. The
     // kernel can run without this memory, so a failure does not stop the boot.
     match frames::reclaim_bootloader_memory() {

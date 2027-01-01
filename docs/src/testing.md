@@ -48,8 +48,9 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 
 | Test case | Kernel | Passes when |
 |---|---|---|
-| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, stack guard pages, screen, bootloader, memory map, frame allocator, page tables, bootloader memory, timer, interrupts, threads, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
+| `boot` | The Ferux kernel | The serial output has the boot, GDT, IDT, stack guard pages, screen, bootloader, memory map, frame allocator, page tables, CPU protections, bootloader memory, timer, interrupts, threads, keyboard and last lines, in this order, and no `ERROR`, `WARN` or panic line. |
 | `boot_cpu_max` | The Ferux kernel, on a CPU with every feature that QEMU has | As for `boot`. |
+| `boot_cpu_intel` | The Ferux kernel, on the same CPU with Intel as its maker | All three [CPU protections](cpu.md#protections-between-the-kernel-and-programs) are on. The kernel logs the [warning about Meltdown](memory.md#protection-against-meltdown), and finishes the boot. |
 | `panic` | `kernel/tests/panic.rs` | A panic prints the [panic report](panics.md) with its message and location. |
 | `panic_serial_lock` | `kernel/tests/panic_serial_lock.rs` | A panic while the serial lock is held still prints the report. |
 | `panic_console_lock` | `kernel/tests/panic_console_lock.rs` | A panic while the console lock is held still prints the report. |
@@ -92,6 +93,9 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `run_data` | `kernel/tests/run_data.rs` | A jump to a variable gives a page fault. |
 | `run_direct_map` | `kernel/tests/run_direct_map.rs` | A jump to a frame in the direct map gives a page fault. |
 | `target_refused` | `kernel/tests/target_refused.rs` | The functions that the five cases above use for the write and the jump refuse an access that the page tables allow. |
+| `read_program_memory` | `kernel/tests/read_program_memory.rs`, on a CPU with every feature that QEMU has | The kernel reads the memory of a program, which gives a page fault. See [CPU setup](cpu.md#testing). |
+| `write_program_memory` | `kernel/tests/write_program_memory.rs`, on a CPU with every feature that QEMU has | The same for a write. |
+| `run_program_code` | `kernel/tests/run_program_code.rs`, on a CPU with every feature that QEMU has | The same for a jump to the code of a program. |
 | `stack_overflow` | `kernel/tests/stack_overflow.rs` | On Ferux's own page tables, a function that calls itself without end gives a double fault report that names the kernel stack overflow. See [CPU setup](cpu.md#the-kernel-stack). |
 | `stack_probe` | `kernel/tests/stack_probe.rs` | A stack frame larger than the kernel stack gives the same report, because stack probes hit the guard page. |
 | `exception_stacks` | `kernel/tests/exception_stacks.rs` | The stacks for machine checks, non-maskable interrupts and double faults overflow one after the other. Each time, a double fault report names the stack. An overflow during the last report halts the CPU core, and the machine does not reset. See [CPU setup](cpu.md#when-an-exception-stack-overflows). |

@@ -155,6 +155,7 @@ const BOOT: Expect = Expect::Output {
         "[INFO ] Memory map: ",
         "[INFO ] Frame allocator: ",
         "[INFO ] Page tables: Ferux's own, ",
+        "[INFO ] CPU protections: SMEP ",
         "[INFO ] Bootloader memory: ",
         "[INFO ] Timer: PIT at 99.998 Hz (100 Hz requested)",
         "[INFO ] Interrupts enabled",
@@ -226,6 +227,20 @@ const CASES: &[Case] = &[
         kernel: Kernel::Main,
         setup: Setup::QemuArgs(&["-cpu", "max"]),
         expect: BOOT,
+    },
+    // This CPU says that it is from Intel, and does not say that it is safe from Meltdown.
+    Case {
+        name: "boot_cpu_intel",
+        kernel: Kernel::Main,
+        setup: Setup::QemuArgs(&["-cpu", "max,vendor=GenuineIntel"]),
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] CPU protections: SMEP on, SMAP on, UMIP on\n",
+                "[WARN ] This CPU may be open to the Meltdown attack. ",
+                "[INFO ] Nothing more to do yet. Waiting for interrupts.",
+            ],
+            forbidden: &["[ERROR]", "KERNEL PANIC"],
+        },
     },
     Case {
         name: "panic",
@@ -605,6 +620,25 @@ const CASES: &[Case] = &[
         name: "target_refused",
         kernel: Kernel::Test("target_refused"),
         setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    // The default CPU of QEMU does not have the protections that these cases need.
+    Case {
+        name: "read_program_memory",
+        kernel: Kernel::Test("read_program_memory"),
+        setup: Setup::QemuArgs(&["-cpu", "max"]),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "write_program_memory",
+        kernel: Kernel::Test("write_program_memory"),
+        setup: Setup::QemuArgs(&["-cpu", "max"]),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "run_program_code",
+        kernel: Kernel::Test("run_program_code"),
+        setup: Setup::QemuArgs(&["-cpu", "max"]),
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {

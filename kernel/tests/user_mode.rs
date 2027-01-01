@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ferux_core::cpu::idt::{Frame, Registers};
 use ferux_core::cpu::trigger::PATTERNS;
 use ferux_core::cpu::user_mode::{self, ContextError, Exception, Exit, UserContext};
-use ferux_core::cpu::{self, gdt, idt};
+use ferux_core::cpu::{self, gdt, idt, protection};
 use ferux_core::paging::user_space::{Access, UserSpace};
 use ferux_core::paging::{self, PAGE_SIZE};
 use ferux_core::qemu::{self, Outcome};
@@ -80,6 +80,7 @@ fn main() -> ! {
     check_flags();
     check_memory();
     check_exceptions();
+    check_table_addresses();
     check_refused();
     check(
         "the kernel's breakpoint function did not run for programs",
@@ -468,6 +469,29 @@ fn check_exceptions() {
         ],
     );
     check("the memory of the kernel did not change", secret_is_safe());
+}
+
+/// A program cannot read the addresses of the CPU's tables, if the CPU can forbid that.
+fn check_table_addresses() {
+    let umip = protection::active().umip;
+    info!("CPU protections: {}", protection::active());
+    let cases: &[(&str, &[u8])] = &[
+        ("sgdt", &[0x0f, 0x01, 0x03, INT3]), // sgdt [rbx]
+        ("sidt", &[0x0f, 0x01, 0x0b, INT3]), // sidt [rbx]
+        ("sldt", &[0x0f, 0x00, 0xc0, INT3]), // sldt eax
+        ("str", &[0x0f, 0x00, 0xc8, INT3]),  // str eax
+        ("smsw", &[0x0f, 0x01, 0xe0, INT3]), // smsw eax
+    ];
+    for &(name, code) in cases {
+        let (mut context, mut space) = program(code);
+        context.registers.rbx = DATA;
+        let expected = if umip {
+            exception(GENERAL_PROTECTION, Some(0), None)
+        } else {
+            exception(BREAKPOINT, None, None)
+        };
+        check_exit(name, user_mode::run(&mut context, &mut space), expected);
+    }
 }
 
 /// `run` refuses a context that would fault in the kernel or give rights to a program.

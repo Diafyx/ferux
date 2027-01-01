@@ -431,6 +431,8 @@ pub fn init() -> Result<Summary, InitError> {
     // The next function takes a lock that is never held together with this one.
     drop(edits);
     pages::open();
+    // No program has run yet, because its address space needs these tables.
+    cpu::protection::init();
     Ok(summary)
 }
 

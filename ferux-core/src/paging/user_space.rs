@@ -245,6 +245,9 @@ pub struct ActiveSpace<'a> {
 impl ActiveSpace<'_> {
     /// Reads 8 bytes at an address of the program, as the CPU translates it.
     ///
+    /// If SMAP is on, the CPU refuses this with a page fault, which is fatal. The other
+    /// functions of the kernel copy the memory of a program in another way.
+    ///
     /// # Panics
     ///
     /// If the program has no memory there, or `address` is not a multiple of 8.
@@ -256,11 +259,10 @@ impl ActiveSpace<'_> {
         );
         let value: u64;
         // SAFETY: The page tables of the address space map the 8 bytes, which are
-        // in one page, and the memory is initialized. In ring 0, the CPU may read
-        // pages that are open to user mode, because SMAP is off. If the CPU used
-        // other tables after all, nothing would be mapped there, and the page fault
-        // would stop the kernel. The address means nothing to the compiler, so the
-        // read is an `asm!` block. It writes no memory.
+        // in one page, and the memory is initialized. If SMAP is on, or if the CPU
+        // used other tables after all, the read is a page fault, which stops the
+        // kernel. The address means nothing to the compiler, so the read is an `asm!`
+        // block. It writes no memory.
         unsafe {
             asm!(
                 "mov {value}, qword ptr [{address}]",
@@ -270,5 +272,71 @@ impl ActiveSpace<'_> {
             );
         }
         value
+    }
+
+    /// Writes one byte at an address of the program. SMAP must be on, so the CPU raises
+    /// a page fault.
+    ///
+    /// # Panics
+    ///
+    /// If SMAP is off, or if the program itself cannot write there.
+    pub fn write(&self, address: u64) -> ! {
+        assert!(cpu::protection::active().smap, "SMAP is off");
+        let page = self.page(address);
+        assert!(page.user && page.writable, "the program cannot write there");
+        // SAFETY: SMAP is on, as checked above, and nothing in the kernel sets the
+        // alignment check flag. So the write faults before it changes memory, and the
+        // handler reports that and halts the CPU core. If the CPU allows the write after
+        // all, it changes one byte of the program, to which no Rust reference exists, and
+        // `ud2` stops the code right after. The block never returns, so it may change every
+        // register.
+        unsafe {
+            asm!(
+                "mov byte ptr [{address}], 1",
+                "ud2",
+                address = in(reg) address,
+                options(noreturn, nostack),
+            )
+        }
+    }
+
+    /// Jumps to code of the program, in ring 0. SMEP must be on, so the CPU raises a page
+    /// fault.
+    ///
+    /// # Panics
+    ///
+    /// If SMEP is off, if the program itself cannot run the code, or if the code does not
+    /// start with `ud2`.
+    pub fn run(&self, address: u64) -> ! {
+        assert!(cpu::protection::active().smep, "SMEP is off");
+        let page = self.page(address);
+        assert!(
+            page.user && page.executable,
+            "the program has no code there"
+        );
+        let mut code = [0; 2];
+        let copied = self.space.read(address, &mut code);
+        assert!(
+            copied.is_ok() && code == [0x0f, 0x0b],
+            "the code is not `ud2`"
+        );
+        // SAFETY: SMEP is on, as checked above, so the CPU faults before it runs an
+        // instruction there, and the handler reports that and halts the CPU core. If the
+        // CPU runs the code after all, it is `ud2`, which has the same end. The block never
+        // returns, so it may change every register.
+        unsafe {
+            asm!(
+                "jmp {address}",
+                address = in(reg) address,
+                options(noreturn, nostack),
+            )
+        }
+    }
+
+    /// The page of the program at `address`.
+    fn page(&self, address: u64) -> MappedPage {
+        super::lookup(address)
+            .expect("the page tables can be read")
+            .expect("the program has memory there")
     }
 }

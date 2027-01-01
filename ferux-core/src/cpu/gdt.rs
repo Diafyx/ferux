@@ -154,7 +154,7 @@ struct TablesCell(UnsafeCell<Tables>);
 
 // SAFETY: `init` writes the tables, and `LOADED` lets it run only once. After that,
 // only two things change: the CPU writes the TSS descriptor in `ltr`, and
-// `user_mode::enter` writes the stack pointer for ring 0, with interrupts off.
+// `user_mode` writes the stack pointer for ring 0, with interrupts off.
 // `active`, `memory_in_use` and `entry_stack` read the tables through raw pointers,
 // and the first two do not read that stack pointer. Ferux runs on one CPU core, and
 // Rust code never creates a reference to the contents. So sharing the cell between
@@ -221,7 +221,7 @@ pub(super) fn entry_stack_slot() -> *mut u64 {
 ///
 /// Interrupts must be off, so that no other code writes the value during the read.
 pub(super) unsafe fn entry_stack() -> u64 {
-    // SAFETY: The slot is a field of a static, so it is valid. Only `user_mode::enter`
+    // SAFETY: The slot is a field of a static, so it is valid. Only `user_mode`
     // writes it, on the same CPU core and with interrupts off. The caller guarantees that
     // no interrupt lets such code run now. The field need not be 8-byte aligned, so the
     // read is unaligned.

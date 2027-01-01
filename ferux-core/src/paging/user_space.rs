@@ -15,11 +15,17 @@
 //! The rules for changing and freeing page tables (see `user`) hold because of
 //! this:
 //!
-//! - Only `while_loaded` loads the page tables of an address space into CR3. It borrows
-//!   the [`UserSpace`] for that time, and loads the page tables from before at the end.
-//!   So the compiler refuses to change or drop it in between. Interrupts are off
-//!   meanwhile, so no other thread runs with these tables. As one more check, dropping
-//!   it while CR3 has its tables is a panic.
+//! - `while_loaded` loads the page tables of an address space into CR3. It borrows the
+//!   [`UserSpace`] for that time, and loads the page tables from before at the end. So
+//!   the compiler refuses to change or drop it in between.
+//! - An interrupt can end the turn of a thread while its program runs. Then the thread
+//!   switch loads the kernel's own tables before the next thread runs, and loads the
+//!   tables of the program again when this thread continues (see
+//!   [`user_mode`](crate::cpu::user_mode)). The thread is paused inside `while_loaded`,
+//!   so its borrow lasts for the whole time. So the tables are still there, and nothing
+//!   has changed them.
+//! - No other thread ever runs with these tables. As one more check, dropping an
+//!   address space while CR3 has its tables is a panic.
 //! - Each load of CR3 drops every translation that the CPU has cached, also those
 //!   of the upper levels, because global pages and process-context identifiers are
 //!   off (Intel SDM, Volume 3A, "Operations that Invalidate TLBs and
@@ -30,12 +36,15 @@
 //! functions, as for [`pages`](super::pages).
 
 use super::user::UserTables;
-use super::{DirectMapTables, EDITS, Error as PagingError};
+use super::{DirectMapTables, Error as PagingError};
 use crate::boot;
 use crate::cpu::{self, InterruptsOff};
 use crate::frames::{self, OutOfFrames};
 #[cfg(feature = "user-space-tests")]
-use {super::MappedPage, core::arch::asm};
+use {
+    super::{EDITS, MappedPage},
+    core::arch::asm,
+};
 
 pub use super::entry::Access;
 pub use super::user::{CopyError, Error};
@@ -53,7 +62,7 @@ impl UserSpace {
     /// Refused if [`paging::init`](super::init) has not switched to Ferux's own
     /// page tables yet, or if no frame is free.
     pub fn new() -> Result<Self, PagingError> {
-        let kernel_root = EDITS.lock().own_root.ok_or(PagingError::NotReady)?;
+        let kernel_root = super::own_root().ok_or(PagingError::NotReady)?;
         let direct_map = boot::hhdm_offset().ok_or(PagingError::NoDirectMap)?;
         let tables = DirectMapTables {
             direct_map,
@@ -127,9 +136,15 @@ impl UserSpace {
     /// from before again.
     ///
     /// `f` can use the kernel as always, because the kernel has the same addresses in
-    /// every address space. `_off` shows that interrupts are off, so no other thread
-    /// runs with these page tables. `f` must not turn them on.
-    pub(crate) fn while_loaded<R>(&self, _off: &InterruptsOff, f: impl FnOnce() -> R) -> R {
+    /// every address space. It gets the guard `off` and must give it back, so interrupts
+    /// are off at its start and at its end. In between, only
+    /// [`InterruptsOff::while_in_user_mode`] can let another thread run, and then the
+    /// thread switch takes care of the page tables.
+    pub(crate) fn while_loaded<R>(
+        &self,
+        off: InterruptsOff,
+        f: impl FnOnce(InterruptsOff) -> (InterruptsOff, R),
+    ) -> (InterruptsOff, R) {
         let before = cpu::page_table_root();
         // SAFETY:
         // - The tables have the kernel at the same addresses as the kernel's own tables,
@@ -140,10 +155,10 @@ impl UserSpace {
         // - `CpuState::check` made sure that global pages and process-context identifiers
         //   are off.
         unsafe { cpu::load_page_tables(self.tables.root()) };
-        let result = f();
-        // SAFETY: As above. The CPU used these tables before, so they are the kernel's, or
-        // those of an address space that is borrowed by a call of this function further
-        // out.
+        let result = f(off);
+        // SAFETY: As above. The CPU used these tables before, in this thread, so they are
+        // the kernel's, or those of an address space that is borrowed by a call of this
+        // function further out.
         unsafe { cpu::load_page_tables(before) };
         result
     }
@@ -169,6 +184,13 @@ impl Drop for UserSpace {
     }
 }
 
+/// Whether the CPU uses the kernel's own page tables now. Every thread must see `true`,
+/// except inside [`UserSpace::activate`].
+#[cfg(feature = "user-space-tests")]
+pub fn kernel_tables_in_use() -> bool {
+    super::own_root() == Some(cpu::page_table_root())
+}
+
 /// Functions for test kernels.
 #[cfg(feature = "user-space-tests")]
 impl UserSpace {
@@ -189,8 +211,10 @@ impl UserSpace {
     /// page tables. `f` can use the kernel as always, because the kernel has the
     /// same addresses in every address space.
     pub fn activate<R>(&self, f: impl FnOnce(&ActiveSpace<'_>) -> R) -> R {
-        let off = InterruptsOff::new();
-        self.while_loaded(&off, || f(&ActiveSpace { space: self }))
+        let (_off, result) = self.while_loaded(InterruptsOff::new(), |off| {
+            (off, f(&ActiveSpace { space: self }))
+        });
+        result
     }
 
     /// Writes `data` to the memory of the program from `address` on, also to pages that

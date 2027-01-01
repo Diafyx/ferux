@@ -218,7 +218,7 @@ These rules hold:
 - **Every page is open to user mode, and no page of the kernel is.** The CPU lets a program use a page only if the entries at all four levels have the *user* bit. The functions that make entries for the kernel cannot set it. Two other functions make the entries for programs.
 - **A page table is freed with its last page.** This is different from [kernel memory](#the-range), where page tables stay.
 - **There is one owner.** Dropping a `UserSpace` gives every page of the program and every page table for them back to the frame allocator. The page tables themselves are the only list of these frames.
-- **A change needs exclusive access.** The compiler refuses to change the tables while something else uses them. Code that lets the CPU use the tables borrows the `UserSpace` until the CPU uses other tables again. So the CPU cannot have old translations of a page that is freed, and nothing has to be flushed.
+- **A change needs exclusive access.** The compiler refuses to change the tables while something else uses them. Code that lets the CPU use the tables borrows the `UserSpace` until it is done with them, also while its thread is paused. So the CPU cannot have old translations of a page that is freed, and nothing has to be flushed.
 
 ### The shared upper half
 
@@ -239,7 +239,7 @@ The kernel's tables do not belong to a `UserSpace`. Dropping one frees its top-l
 
 Writing the address of a top-level table to CR3 makes the CPU use it. The code goes on at the same addresses, because the kernel is in both. The same instruction drops all translations that the CPU has cached, also those from the upper levels, because Ferux uses no global pages and no process-context identifiers. `paging::init` checks that both are off.
 
-`user_mode::run` does this at the start and at the end of each [run of a program](user-mode.md#the-way-into-user-mode-and-back), with interrupts off in between.
+`user_mode::run` does this at the start and at the end of each [run of a program](user-mode.md#the-way-into-user-mode-and-back). If the timer pauses the thread in between, the thread switch loads the kernel's own tables, and [loads those of the program again](user-mode.md#interrupts-while-a-program-runs) when the thread continues. So other threads never use them.
 
 An address space must not be dropped while the CPU uses it. The compiler refuses that, because the CPU uses it only while it is borrowed. As one more check, dropping a `UserSpace` reads CR3, and panics if its table is there. Then nothing is freed, and the panic report works as always, because the kernel is in those tables too.
 

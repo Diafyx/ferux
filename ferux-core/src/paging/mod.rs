@@ -59,6 +59,8 @@ use core::fmt;
 use core::iter;
 use core::ops::Range;
 #[cfg(target_os = "none")]
+use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "none")]
 use core::{mem, ptr};
 
 use crate::boot::{MemoryKind, MemoryRegion};
@@ -345,8 +347,8 @@ pub struct Summary {
 pub fn init() -> Result<Summary, InitError> {
     // Held until the switch is done, so no edit runs during it, and interrupts
     // are off.
-    let mut edits = EDITS.lock();
-    if edits.own_root.is_some() {
+    let edits = EDITS.lock();
+    if own_root().is_some() {
         return Err(InitError::AlreadyInitialized);
     }
     if !cpu::idt::is_loaded() {
@@ -425,7 +427,7 @@ pub fn init() -> Result<Summary, InitError> {
         root,
         "the CPU does not use the new page tables"
     );
-    edits.own_root = Some(root);
+    OWN_ROOT.store(root, Ordering::Release);
     // The next function takes a lock that is never held together with this one.
     drop(edits);
     pages::open();
@@ -524,7 +526,19 @@ fn compare_with_active(
 /// Whether [`init`] has switched to Ferux's own page tables.
 #[cfg(target_os = "none")]
 pub(crate) fn own_tables_active() -> bool {
-    EDITS.lock().own_root.is_some()
+    own_root().is_some()
+}
+
+/// Returns the physical address of the top-level table that [`init`] built. `None`
+/// before the CPU uses it. The table is never freed.
+///
+/// It takes no lock, because every thread switch needs it.
+#[cfg(target_os = "none")]
+pub(crate) fn own_root() -> Option<u64> {
+    match OWN_ROOT.load(Ordering::Acquire) {
+        0 => None,
+        root => Some(root),
+    }
 }
 
 /// Returns the page that `address` is in, or `None` if it is not mapped. The
@@ -740,19 +754,19 @@ unsafe impl LiveTables for DirectMapTables {
 struct Edits {
     /// How many guard pages were unmapped.
     guard_pages: usize,
-    /// The physical address of the top-level table that [`init`] built, once the
-    /// CPU uses it.
-    own_root: Option<u64>,
 }
+
+/// The physical address of the top-level table that [`init`] built, and 0 before the
+/// CPU uses it. Only `init` writes it, once. No page table is at address 0, because the
+/// frame allocator hands out no frame below 1 MiB.
+#[cfg(target_os = "none")]
+static OWN_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Held during every edit of the kernel's tables and during [`init`], so only one
 /// of them runs at a time. The frame allocator may be called while it is held, but the lock of
 /// the addresses in `range` must not be taken.
 #[cfg(target_os = "none")]
-static EDITS: SpinLock<Edits> = SpinLock::new(Edits {
-    guard_pages: 0,
-    own_root: None,
-});
+static EDITS: SpinLock<Edits> = SpinLock::new(Edits { guard_pages: 0 });
 
 /// A mapped page of device registers. The mapping stays for the rest of the
 /// run.

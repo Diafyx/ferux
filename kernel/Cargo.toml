@@ -160,6 +160,16 @@ harness = false
 test = false
 
 [[test]]
+name = "user_mode_preemption"
+harness = false
+test = false
+
+[[test]]
+name = "user_mode_threads"
+harness = false
+test = false
+
+[[test]]
 name = "page_after_free"
 harness = false
 test = false

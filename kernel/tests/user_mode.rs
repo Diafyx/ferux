@@ -179,7 +179,10 @@ fn check_registers() {
             && context.rip == CODE + 0x42
             && context.rsp == STACK - 16,
     );
-    check("the kernel gets its own registers back", kept);
+    check(
+        "interrupts are off on the way there, and the kernel gets its own registers back",
+        kept,
+    );
     user_mode::run(&mut context, &mut space);
     check(
         "the program goes on after the breakpoint",
@@ -233,22 +236,22 @@ fn check_segments() {
 
 /// A program can change some flags, but not the ones that give it rights.
 fn check_flags() {
-    // All flags except the trap flag, also the interrupt flag and I/O privilege level 3.
+    // All flags except the trap flag and the interrupt flag, also I/O privilege level 3.
     let (mut context, mut space) = program(&[
-        0x68, 0xd7, 0x7e, 0x25, 0x00, // push 0x257ed7
+        0x68, 0xd7, 0x7c, 0x25, 0x00, // push 0x257cd7
         0x9d, // popfq
         0x9c, // pushfq
         0x58, // pop rax
         INT3, INT3,
     ]);
     let exit = user_mode::run(&mut context, &mut space);
-    // Without the interrupt flag, the I/O privilege level, and the resume flag, which
-    // `popfq` always clears.
+    // Without the I/O privilege level and the resume flag, which `popfq` always clears.
     let flags = 0x24_4cd7;
     check(
-        "a program cannot turn interrupts on or open the I/O ports",
+        "a program cannot turn interrupts off or open the I/O ports",
         exit == exception(BREAKPOINT, None, None)
-            && context.registers.rax == flags
+            // The program sees the interrupt flag. It is not a part of the context.
+            && context.registers.rax == flags | 0x200
             && context.rflags == flags,
     );
     let exit = user_mode::run(&mut context, &mut space);

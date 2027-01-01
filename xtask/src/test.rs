@@ -542,6 +542,21 @@ const CASES: &[Case] = &[
         expect: Expect::Exit(EXIT_SUCCESS),
     },
     Case {
+        name: "program_calls",
+        kernel: Kernel::Test("program_calls"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] Program in thread 0 \"main\": Hello from user mode\n",
+                "[INFO ] Program in thread 0 \"main\": a second line\n",
+                // The character that starts a command for a terminal is replaced.
+                "[INFO ] Program in thread 0 \"main\": a\u{fffd}[2Jb\n",
+                "All checks are done\n",
+            ],
+            forbidden: &["ERROR", "PANIC", "must not appear", "a\u{1b}[2Jb"],
+        },
+    },
+    Case {
         name: "page_after_free",
         kernel: Kernel::Test("page_after_free"),
         setup: Setup::Plain,

@@ -121,7 +121,7 @@ An exception in the kernel itself is fatal as before.
 ## Limits
 
 - **Nothing can end a program from outside.** A program with an endless loop does not stop other threads, but it uses its turns for good. `run` never returns then, so the thread and its memory stay in use.
-- There is only one [system call](system-calls.md), with which a program ends itself. A program cannot read input or print text yet.
+- There are only a few [system calls](system-calls.md). A program cannot read input yet.
 - On a CPU without UMIP, a program can find out some addresses and settings of the kernel, for example with `sidt` and `smsw`. It cannot use the memory there. Newer CPUs [forbid these instructions](cpu.md#protections-between-the-kernel-and-programs).
 - A program can read the time stamp counter of the CPU.
 - Each program has one thread.

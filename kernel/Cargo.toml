@@ -175,6 +175,11 @@ harness = false
 test = false
 
 [[test]]
+name = "program_calls"
+harness = false
+test = false
+
+[[test]]
 name = "page_after_free"
 harness = false
 test = false

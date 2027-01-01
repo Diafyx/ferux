@@ -343,7 +343,7 @@ fn check_exceptions() {
         ("a segment in the LDT", &[0x8e, 0xdb], 7, protection(4)),
         // The error code has the vector, times 8, and bit 1 for the IDT.
         ("int 14", &[0xcd, 14], 0, protection(14 * 8 + 2)),
-        ("int 0x80", &[0xcd, 0x80], 0, protection(0x80 * 8 + 2)),
+        ("int 0x81", &[0xcd, 0x81], 0, protection(0x81 * 8 + 2)),
         ("syscall", &[0x0f, 0x05], 0, plain(INVALID_OPCODE)),
         ("ud2", &[0x0f, 0x0b], 0, plain(INVALID_OPCODE)),
         ("a division by zero", &[0xf7, 0xf1], 0, plain(DIVIDE_ERROR)),

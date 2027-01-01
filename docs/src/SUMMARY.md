@@ -9,6 +9,7 @@
 - [Memory](memory.md)
 - [Kernel heap](heap.md)
 - [User mode](user-mode.md)
+- [System calls](system-calls.md)
 - [Interrupts and timer](interrupts.md)
 - [Threads](threads.md)
 - [Locks](locks.md)

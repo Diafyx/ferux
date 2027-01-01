@@ -112,7 +112,7 @@ The kernel calls `gdt::init` once, right after the log is set up, and logs `GDT 
 
 When an exception or an interrupt happens, the CPU looks up its *vector*, a number from 0 to 255, in the IDT, and runs the handler that the entry points to. Vectors 0 to 31 are CPU exceptions, such as a page fault (14). Vectors 32 to 255 are for hardware and software interrupts.
 
-Ferux's IDT has an entry for each of the 256 vectors. Every entry is an *interrupt gate*: the CPU disables interrupts before the handler runs, and the handler runs in the kernel code segment, in ring 0. Each gate also has a *privilege level*, which says up to which ring the instructions `int` and `int3` can use it. It is 3 for the breakpoint, so that a program can use `int3`, and 0 for all other vectors. A program that tries `int 14`, for example, gets a general protection fault, and cannot pretend that a page fault happened. The CPU ignores this level for exceptions that it raises itself and for interrupts from devices.
+Ferux's IDT has an entry for each of the 256 vectors. Every entry is an *interrupt gate*: the CPU disables interrupts before the handler runs, and the handler runs in the kernel code segment, in ring 0. Each gate also has a *privilege level*, which says up to which ring the instructions `int` and `int3` can use it. It is 3 for two vectors: for the breakpoint, so that a program can use `int3`, and for vector 128 (`0x80`), with which a program makes a [system call](system-calls.md). It is 0 for all other vectors. A program that tries `int 14`, for example, gets a general protection fault, and cannot pretend that a page fault happened. The CPU ignores this level for exceptions that it raises itself and for interrupts from devices.
 
 Three entries switch to an IST stack first:
 
@@ -184,7 +184,7 @@ KERNEL PANIC: CPU exception: page fault (vector 14), error code 0x0
 
 For a fault, RIP is the address of the instruction that caused it. The error code is only shown for exceptions that have one.
 
-`dispatch` also handles the timer interrupt on vector 32 and the [keyboard](keyboard.md) interrupt on vector 33, and ignores spurious interrupts, as described in [Interrupts and timer](interrupts.md). Any other interrupt on vectors 32 to 255 is fatal, and its report starts with `unexpected interrupt (vector N)`. Drivers for more of these vectors come later.
+`dispatch` also handles the timer interrupt on vector 32 and the [keyboard](keyboard.md) interrupt on vector 33, and ignores spurious interrupts, as described in [Interrupts and timer](interrupts.md). Vector 128 (`0x80`) is for system calls of programs, and no device may use it. Any other interrupt on vectors 32 to 255 is fatal, also vector 128 in the kernel itself, and its report starts with `unexpected interrupt (vector N)`. Drivers for more of these vectors come later.
 
 ## Protections between the kernel and programs
 
@@ -255,4 +255,4 @@ These test kernels check the protections between the kernel and programs, on the
 
 The `user_mode` test kernel checks the five instructions that UMIP forbids, and that they work on a CPU without it.
 
-Unit tests check the encoding of the descriptors and the IDT entries, the order of the segments, which vectors have an error code and switch stacks, that the TSS has no I/O permission bitmap, that only the breakpoint is open to user mode, that a frame knows whether it is from user mode, the text of the reports, that a guard page is right below each stack, that an address in a guard page gives the name of its stack, which protections are turned on for which CPU, and which CPUs get the [warning about Meltdown](memory.md#protection-against-meltdown).
+Unit tests check the encoding of the descriptors and the IDT entries, the order of the segments, which vectors have an error code and switch stacks, that the TSS has no I/O permission bitmap, that only the breakpoint and the system calls are open to user mode, that no device has the vector for system calls, that a frame knows whether it is from user mode, the text of the reports, that a guard page is right below each stack, that an address in a guard page gives the name of its stack, which protections are turned on for which CPU, and which CPUs get the [warning about Meltdown](memory.md#protection-against-meltdown).

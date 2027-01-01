@@ -170,6 +170,11 @@ harness = false
 test = false
 
 [[test]]
+name = "system_calls"
+harness = false
+test = false
+
+[[test]]
 name = "page_after_free"
 harness = false
 test = false
@@ -415,6 +420,7 @@ harness = false
 test = false
 
 [dependencies]
+ferux-abi = { path = "../ferux-abi" }
 ferux-core = { path = "../ferux-core" }
 
 [dev-dependencies]

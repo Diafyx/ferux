@@ -11,9 +11,9 @@
 //! shared routine. That routine saves every general-purpose register, which
 //! makes the stack a [`Frame`], and calls `dispatch` in Rust.
 //!
-//! If code in user mode causes an exception, `dispatch` lets [`user_mode::run`]
-//! return with the frame. The three exceptions with an IST stack mean a problem in the
-//! computer or the kernel, so they are fatal there too.
+//! If code in user mode causes an exception or makes a system call, `dispatch` lets
+//! [`user_mode::run`] return with the frame. The three exceptions with an IST stack
+//! mean a problem in the computer or the kernel, so they are fatal there too.
 //!
 //! For code of the kernel, `dispatch` logs a breakpoint through the function given to
 //! [`init`], and returns to the code after it.
@@ -35,9 +35,9 @@
 //!
 //! - Every entry is an interrupt gate, so the CPU disables interrupts before
 //!   the stub runs.
-//! - Code in user mode can use the breakpoint entry with `int3`. All other
-//!   entries are closed to `int` instructions from there. The CPU itself uses
-//!   every entry, whatever code runs.
+//! - Code in user mode can use the breakpoint entry with `int3`, and the entry for
+//!   system calls with `int 0x80`. All other entries are closed to `int` instructions
+//!   from there. The CPU itself uses every entry, whatever code runs.
 //! - The routine loads fixed flags and aligns the stack to 16 bytes before it
 //!   calls Rust code. The System V calling convention requires a clear direction
 //!   flag. No flag of the interrupted code has an effect on the handler.
@@ -55,7 +55,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::gdt::{self, DescriptorTablePointer, IstStack};
 use super::interrupts::{HandlerGuard, run_device_handler, switch_point};
-use super::user_mode;
+use super::user_mode::{self, SYSTEM_CALL_VECTOR};
 use crate::{apic, keyboard, pic, stack, timer};
 
 /// The number of vectors, and so of IDT entries.
@@ -318,29 +318,33 @@ const fn ist_stack(vector: usize) -> u8 {
 }
 
 /// Returns the ring number up to which the instructions `int` and `int3` can use
-/// the gate of a vector: 3 for the breakpoint, so that programs can use `int3`, and
-/// 0 for all others.
+/// the gate of a vector: 3 for the breakpoint and for system calls, so that programs
+/// can use `int3` and `int 0x80`, and 0 for all others.
 ///
 /// If a program could use the gate of a page fault with `int 14`, the frame would
 /// be off by one entry (see [`has_error_code`]). With the gate of a device, it
 /// could pretend that the device sent an interrupt. The CPU ignores this number
 /// for exceptions that it raises itself and for interrupts from devices.
 const fn privilege_level(vector: usize) -> u8 {
-    if vector == BREAKPOINT as usize { 3 } else { 0 }
+    if vector == BREAKPOINT as usize || vector == SYSTEM_CALL_VECTOR as usize {
+        3
+    } else {
+        0
+    }
 }
 
 /// Whether an exception or interrupt of code in user mode with this vector ends the run
 /// of the program.
 ///
-/// This is so for every exception except the three with an IST stack. They mean a
-/// problem in the computer or the kernel. That is so for a double fault too: the
-/// program can cause the first exception, but the second one comes from the IDT, the
-/// GDT, the TSS or the stack of the kernel (Intel SDM, Volume 3A, "Double Fault
-/// Exception"). Vectors from 32 on are interrupts from devices. The program goes on after
-/// them, as kernel code does. It cannot cause one itself, because `int` cannot use their
-/// gates.
+/// This is so for a system call, and for every exception except the three with an IST
+/// stack. These three mean a problem in the computer or the kernel. That is so for a
+/// double fault too: the program can cause the first exception, but the second one comes
+/// from the IDT, the GDT, the TSS or the stack of the kernel (Intel SDM, Volume 3A,
+/// "Double Fault Exception"). All other vectors from 32 on are interrupts from devices.
+/// The program goes on after them, as kernel code does. It cannot cause one itself,
+/// because `int` cannot use their gates.
 const fn ends_run(vector: u64) -> bool {
-    vector < 32 && ist_stack(vector as usize) == 0
+    vector == SYSTEM_CALL_VECTOR as u64 || vector < 32 && ist_stack(vector as usize) == 0
 }
 
 /// Whether the CPU pushes an error code for an exception.
@@ -835,10 +839,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_breakpoint_gate_is_open_to_user_mode() {
+    fn only_breakpoints_and_system_calls_are_open_to_user_mode() {
         for vector in 0..VECTORS {
             let [low, _] = idt_entry(vector, 0xffff_ffff_8000_a1b2);
-            let expected = if vector == 3 { 3 } else { 0 };
+            let expected = if matches!(vector, 3 | 0x80) { 3 } else { 0 };
             assert_eq!((low >> 45) & 0b11, expected, "privilege level of {vector}");
             assert_eq!((low >> 47) & 1, 1, "{vector} is present");
             assert_eq!((low >> 40) & 0x1f, 0x0e, "{vector} is an interrupt gate");
@@ -869,13 +873,19 @@ mod tests {
     }
 
     #[test]
-    fn exceptions_of_a_program_end_its_run_except_for_three() {
-        let fatal: Vec<u64> = (0..VECTORS as u64).filter(|&v| !ends_run(v)).collect();
-        let interrupts = 32..VECTORS as u64;
+    fn system_calls_and_all_exceptions_except_for_three_end_a_run() {
+        let others: Vec<u64> = (0..VECTORS as u64).filter(|&v| !ends_run(v)).collect();
+        let interrupts = (32..VECTORS as u64).filter(|&v| v != 0x80);
         assert_eq!(
-            fatal,
+            others,
             [2, 8, 18].into_iter().chain(interrupts).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn no_device_has_the_vector_for_system_calls() {
+        assert_eq!(pic::line(u64::from(SYSTEM_CALL_VECTOR)), None);
+        assert_ne!(SYSTEM_CALL_VECTOR, apic::SPURIOUS_VECTOR);
     }
 
     #[test]

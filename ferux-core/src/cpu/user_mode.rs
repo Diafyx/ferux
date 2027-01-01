@@ -2,9 +2,12 @@
 //!
 //! For the kernel, running a program is a function call. [`run`] loads the
 //! registers of the program from a [`UserContext`], and the page tables of its
-//! [`UserSpace`], and changes to ring 3. When the program causes an exception, the
-//! CPU changes back to ring 0, and `run` returns the reason. The kernel can then
-//! change the context and call `run` again, or drop both.
+//! [`UserSpace`], and changes to ring 3. When the program causes an exception or makes a
+//! system call, the CPU changes back to ring 0, and `run` returns the reason. The kernel
+//! can then change the context and call `run` again, or drop both.
+//!
+//! So the kernel handles a system call after `run`, in ordinary code: with its own page
+//! tables, with interrupts on, and without a frame of the program on its stack.
 //!
 //! # The way into user mode
 //!
@@ -64,15 +67,16 @@
 //! - `run` refuses flags that a program cannot set itself. So interrupts are always on
 //!   in a program, and I/O ports stay closed: the I/O privilege level is 0, and the TSS
 //!   has no I/O permission bitmap.
-//! - The only way into the kernel is through the IDT. `init` turns `syscall` and
+//! - The only way into the kernel is through the IDT. An `int` instruction can use two
+//!   entries, for a breakpoint and for a system call. `init` turns `syscall` and
 //!   `sysenter` off. The GDT has no call gate, and `gdt::init` turns off the LDT, the
 //!   other table that could have one.
 //! - x87, MMX and SSE instructions are off, because nothing saves their registers.
 //!   One program could read what another one has left there. `init` sets CR0.EM for
 //!   that. AVX is off, because Limine starts the kernel with CR4.OSXSAVE clear.
 //!
-//! A program that never causes an exception runs for good. Other threads have their
-//! turns meanwhile, but nothing can end the program yet.
+//! A program that never causes an exception and never makes a system call runs for good.
+//! Other threads have their turns meanwhile, but nothing can end the program yet.
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
@@ -88,6 +92,10 @@ use super::interrupts::INTERRUPT_FLAG;
 use crate::paging::USER_ADDRESSES;
 #[cfg(target_os = "none")]
 use crate::{cpu::InterruptsOff, paging, paging::user_space::UserSpace};
+
+/// The vector for system calls. A program makes one with the instruction `int 0x80`. No
+/// device may have this vector.
+pub const SYSTEM_CALL_VECTOR: u8 = 0x80;
 
 /// The EFER bit that turns on `syscall` and `sysret`.
 const EFER_SCE: u64 = 1 << 0;
@@ -192,7 +200,7 @@ impl UserContext {
         }
     }
 
-    /// The registers in the frame of an exception that the program caused.
+    /// The registers in the frame of an exception or a system call of the program.
     fn from_frame(frame: &Frame) -> Self {
         Self {
             registers: frame.registers,
@@ -208,6 +216,9 @@ impl UserContext {
 pub enum Exit {
     /// The program caused an exception.
     Exception(Exception),
+    /// The program made a system call. The next instruction in the context is the one
+    /// after `int 0x80`. What the values in the registers mean is not decided here.
+    SystemCall,
     /// The program did not run, because its context is not allowed. Nothing changed.
     InvalidContext(ContextError),
 }
@@ -225,11 +236,23 @@ pub struct Exception {
 }
 
 #[cfg(any(target_os = "none", test))]
+impl Exit {
+    /// The reason in `frame`, with the value of CR2 after it.
+    fn new(frame: &Frame, cr2: u64) -> Self {
+        if frame.vector == u64::from(SYSTEM_CALL_VECTOR) {
+            Self::SystemCall
+        } else {
+            Self::Exception(Exception::new(frame, cr2))
+        }
+    }
+}
+
+#[cfg(any(target_os = "none", test))]
 impl Exception {
     /// The exception that `frame` is from, with the value of CR2 after it.
     fn new(frame: &Frame, cr2: u64) -> Self {
         Self {
-            // `dispatch` returns to `run` only for vectors 0 to 31.
+            // `dispatch` returns to `run` only for vectors 0 to 31 and for system calls.
             vector: frame.vector as u8,
             error_code: idt::has_error_code(frame.vector).then_some(frame.error_code),
             address: (frame.vector == idt::PAGE_FAULT).then_some(cr2),
@@ -288,10 +311,11 @@ pub(super) fn init() {
     unsafe { super::write_msr(IA32_EFER, super::read_msr(IA32_EFER) & !EFER_SCE) };
 }
 
-/// Runs a program in user mode until it causes an exception, and returns the reason.
+/// Runs a program in user mode until it causes an exception or makes a system call, and
+/// returns the reason.
 ///
-/// Afterwards, `context` has the registers of the program as they were at the
-/// exception. A second call lets the program go on from there. After a breakpoint
+/// Afterwards, `context` has the registers of the program as they were at that moment. A
+/// second call lets the program go on from there. After a system call or a breakpoint
 /// (`int3`), that is the next instruction. After most other exceptions, the program
 /// tries the same instruction again.
 ///
@@ -300,8 +324,9 @@ pub(super) fn init() {
 /// computer or the kernel.
 ///
 /// Interrupts are on while the program runs, and the timer ends the turn of this thread
-/// as always. So other threads run meanwhile. **If the program never causes an exception,
-/// this function never returns**, and nothing can end the program yet.
+/// as always. So other threads run meanwhile. **If the program never causes an exception
+/// and never makes a system call, this function never returns**, and nothing can end the
+/// program yet.
 ///
 /// # Panics
 ///
@@ -349,7 +374,7 @@ unsafe fn run_through(enter: Enter, context: &mut UserContext, space: &mut UserS
             //   mode belongs to the program, and `space` is borrowed exclusively, so no
             //   Rust code uses it meanwhile, in no thread.
             unsafe { enter(&raw mut frame, gdt::entry_stack_slot()) };
-            // This is still the address of the exception that ended the run. Interrupts
+            // If a page fault ended the run, this is still its address. Interrupts
             // are off since then, so no other thread has run, whose program could cause
             // a page fault too. A page fault in the kernel is fatal.
             idt::read_cr2()
@@ -357,11 +382,11 @@ unsafe fn run_through(enter: Enter, context: &mut UserContext, space: &mut UserS
     });
     drop(off);
     *context = UserContext::from_frame(&frame);
-    Exit::Exception(Exception::new(&frame, cr2))
+    Exit::new(&frame, cr2)
 }
 
 /// Continues the program whose registers are in `frame`. Returns when the program
-/// causes an exception, with the frame of that exception in `frame`.
+/// causes an exception or makes a system call, with the new frame in `frame`.
 ///
 /// `entry_stack` is the place in the TSS for the stack pointer that the CPU loads
 /// when it leaves ring 3.
@@ -413,7 +438,7 @@ unsafe extern "sysv64" fn enter(frame: *mut Frame, entry_stack: *mut u64) {
     )
 }
 
-/// The end of [`enter`], when the program has caused an exception. The entry routine
+/// The end of [`enter`], when the program has ended its run. The entry routine
 /// jumps here with the address of the new frame in RBX, and in RAX the stack pointer
 /// that `enter` has stored in the TSS.
 ///
@@ -834,5 +859,15 @@ mod tests {
         let breakpoint = Exception::new(&frame(3, 0), 0x1234);
         assert_eq!((breakpoint.error_code, breakpoint.address), (None, None));
         assert_eq!(breakpoint.to_string(), "breakpoint (vector 3)");
+    }
+
+    #[test]
+    fn only_vector_0x80_is_a_system_call() {
+        assert_eq!(Exit::new(&frame(0x80, 0), 0x1234), Exit::SystemCall);
+        for vector in 0..32 {
+            let frame = frame(vector, 0);
+            let exception = Exit::Exception(Exception::new(&frame, 0x1234));
+            assert_eq!(Exit::new(&frame, 0x1234), exception);
+        }
     }
 }

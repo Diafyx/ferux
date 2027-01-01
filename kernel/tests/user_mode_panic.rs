@@ -36,6 +36,7 @@ fn main() -> ! {
     let mut context = UserContext::new(CODE, 0);
     match user_mode::run(&mut context, &mut space) {
         Exit::Exception(exception) => info!("The program ended: {exception}"),
+        Exit::SystemCall => panic!("the program has no system call"),
         Exit::InvalidContext(error) => panic!("the program did not run: {error:?}"),
     }
     drop(space);

@@ -53,6 +53,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferux-abi"
+version = "0.4.0"
+
+[[package]]
 name = "ferux-core"
 version = "0.4.0"
 
@@ -69,6 +73,7 @@ dependencies = [
 name = "kernel"
 version = "0.4.0"
 dependencies = [
+ "ferux-abi",
  "ferux-core",
 ]
 

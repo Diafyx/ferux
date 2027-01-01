@@ -8,6 +8,7 @@
 - [CPU setup](cpu.md)
 - [Memory](memory.md)
 - [Kernel heap](heap.md)
+- [User mode](user-mode.md)
 - [Interrupts and timer](interrupts.md)
 - [Threads](threads.md)
 - [Locks](locks.md)

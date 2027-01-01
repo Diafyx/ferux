@@ -7,7 +7,8 @@
 //! - Code segments. They tell the CPU to run 64-bit code, and in which ring:
 //!   ring 0, the most privileged level, for the kernel, and ring 3 for programs.
 //! - Data segments, for the stack segment register, also one for each ring.
-//! - A TSS. In 64-bit mode it holds no task state, only stack addresses. Its
+//! - A TSS. In 64-bit mode it holds no task state, only stack addresses. One is
+//!   for the change from ring 3 to ring 0 (see [`user_mode`](super::user_mode)). The
 //!   Interrupt Stack Table (IST) lists stacks that the CPU switches to before
 //!   it runs the handler of a chosen exception, whatever the stack pointer
 //!   was. The double fault handler needs this, because a double fault often
@@ -15,7 +16,8 @@
 //!
 //! Limine's GDT is in bootloader-reclaimable memory, which Ferux reuses later
 //! in the boot. So Ferux builds its own GDT and TSS in the kernel image and
-//! loads them with [`init`].
+//! loads them with [`init`]. It uses no Local Descriptor Table (LDT), a second table of
+//! segments.
 //!
 //! The layout of the GDT:
 //!
@@ -111,8 +113,8 @@ const TSS_ACCESS: u64 = 0x89;
 #[repr(C, packed(4))]
 struct TaskStateSegment {
     reserved_0: u32,
-    /// The stack pointers for a change to rings 0 to 2. Unused until Ferux
-    /// has user mode.
+    /// The stack pointers for a change to rings 0 to 2. Ferux uses only the one for
+    /// ring 0, see [`entry_stack_slot`].
     rsp: [u64; 3],
     reserved_1: u64,
     /// The Interrupt Stack Table: the top of IST stacks 1 to 7.
@@ -150,10 +152,13 @@ struct Tables {
 
 struct TablesCell(UnsafeCell<Tables>);
 
-// SAFETY: Only `init` writes the tables, and `LOADED` lets it run only once.
-// After that, only the CPU writes them, in `ltr`. `active` and `memory_in_use`
-// read them through raw pointers. Rust code never creates a reference to the
-// contents, so sharing the cell between threads is sound.
+// SAFETY: `init` writes the tables, and `LOADED` lets it run only once. After that,
+// only two things change: the CPU writes the TSS descriptor in `ltr`, and
+// `user_mode::enter` writes the stack pointer for ring 0, with interrupts off.
+// `active`, `memory_in_use` and `entry_stack` read the tables through raw pointers,
+// and the first two do not read that stack pointer. Ferux runs on one CPU core, and
+// Rust code never creates a reference to the contents. So sharing the cell between
+// threads is sound.
 unsafe impl Sync for TablesCell {}
 
 static TABLES: TablesCell = TablesCell(UnsafeCell::new(Tables {
@@ -194,9 +199,38 @@ pub(crate) fn ist_guard_pages() -> [&'static GuardPage; IST_STACK_COUNT] {
     IST_STACKS.each_ref().map(GuardedStack::guard)
 }
 
+/// Returns the place in the TSS of the stack pointer for ring 0. The CPU loads it when
+/// an exception or an interrupt stops code in ring 3, except if the IDT entry selects an
+/// IST stack.
+///
+/// The address is only 4-byte aligned.
+#[cfg_attr(
+    not(target_os = "none"),
+    allow(dead_code, reason = "host builds never enter ring 3")
+)]
+pub(super) fn entry_stack_slot() -> *mut u64 {
+    let tables = TABLES.0.get().cast::<u8>();
+    tables
+        .wrapping_add(offset_of!(Tables, tss) + offset_of!(TaskStateSegment, rsp))
+        .cast()
+}
+
+/// Returns the stack pointer for ring 0 from the TSS.
+///
+/// # Safety
+///
+/// Interrupts must be off, so that no other code writes the value during the read.
+pub(super) unsafe fn entry_stack() -> u64 {
+    // SAFETY: The slot is a field of a static, so it is valid. Only `user_mode::enter`
+    // writes it, on the same CPU core and with interrupts off. The caller guarantees that
+    // no interrupt lets such code run now. The field need not be 8-byte aligned, so the
+    // read is unaligned.
+    unsafe { entry_stack_slot().read_unaligned() }
+}
+
 /// Builds Ferux's GDT and TSS, loads them, and reloads every segment
-/// register and the task register. Call it once, at boot, on the CPU core
-/// that boots.
+/// register and the task register. It also tells the CPU that there is no LDT.
+/// Call it once, at boot, on the CPU core that boots.
 ///
 /// A second call changes nothing and returns [`AlreadyLoaded`].
 pub fn init() -> Result<(), AlreadyLoaded> {
@@ -244,6 +278,12 @@ pub fn init() -> Result<(), AlreadyLoaded> {
     //   unchanged. Ferux does not use the FS and GS base registers.
     // - `TSS` selects a valid, available 64-bit TSS descriptor. `LOADED`
     //   makes sure `ltr` runs only once, so the descriptor is not busy yet.
+    // - `lldt` with the null selector reads no descriptor. It marks the LDT as
+    //   invalid, so every use of a selector for the LDT faults (Intel SDM,
+    //   Volume 2A, "LLDT"). The kernel uses no such selector. After a reset, the
+    //   LDT is in the first 64 KiB, which is in the half for programs, although
+    //   nothing is mapped there. Limine loads the null selector too (base
+    //   revision 5 and later), but the kernel does not depend on that.
     unsafe {
         asm!(
             "lgdt [{pointer}]",
@@ -258,10 +298,12 @@ pub fn init() -> Result<(), AlreadyLoaded> {
             "mov fs, {data:x}",
             "mov gs, {data:x}",
             "ltr {tss:x}",
+            "lldt {no_ldt:x}",
             pointer = in(reg) &raw const pointer,
             code = in(reg) u64::from(KERNEL_CODE),
             data = in(reg) KERNEL_DATA,
             tss = in(reg) TSS,
+            no_ldt = in(reg) 0_u16,
             tmp = out(reg) _,
             options(preserves_flags),
         );
@@ -345,7 +387,7 @@ pub(crate) fn memory_in_use() -> [Range<u64>; 2 + IST_STACK_COUNT] {
     let ist = (tss as *const u8).wrapping_add(offset_of!(TaskStateSegment, ist));
     // SAFETY: The CPU uses this TSS, so it is mapped. `is_loaded` shows that
     // it is the one that `init` built, with seven stack addresses at this
-    // offset, and nothing writes it after `ltr`. The fields need not be
+    // offset, and nothing writes them after `ltr`. The fields need not be
     // 8-byte aligned, so the read is unaligned.
     let ist = unsafe { ist.cast::<[u64; IST_STACK_COUNT]>().read_unaligned() };
     let [stack_1, stack_2, stack_3] = ist.map(|top| top - IST_STACK_SIZE as u64..top);
@@ -464,6 +506,25 @@ mod tests {
         assert_eq!(usize::from(TSS) + 2 * 8, size_of_val(&entries));
         assert_eq!(IstStack::DoubleFault as usize, 1);
         assert_eq!(IstStack::MachineCheck as usize, IST_STACK_COUNT);
+    }
+
+    /// The offsets are from the manuals of Intel and AMD.
+    #[test]
+    fn tss_has_its_fields_where_the_cpu_reads_them() {
+        assert_eq!(offset_of!(TaskStateSegment, rsp), 0x4);
+        assert_eq!(offset_of!(TaskStateSegment, ist), 0x24);
+        assert_eq!(offset_of!(TaskStateSegment, io_map_base), 0x66);
+        let tss = TABLES.0.get() as usize + offset_of!(Tables, tss);
+        assert_eq!(entry_stack_slot() as usize, tss + 0x4);
+    }
+
+    /// The limit in the descriptor is the last byte of the TSS. A bitmap that starts
+    /// after it is no bitmap, so ring 3 cannot use any I/O port.
+    #[test]
+    fn tss_has_no_io_permission_bitmap() {
+        let limit = tss_descriptor(0)[0] & 0xffff;
+        let base = TaskStateSegment::new([0; 7]).io_map_base;
+        assert!(u64::from(base) > limit);
     }
 
     #[test]

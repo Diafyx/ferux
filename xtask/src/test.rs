@@ -451,6 +451,61 @@ const CASES: &[Case] = &[
         },
     },
     Case {
+        name: "user_mode",
+        kernel: Kernel::Test("user_mode"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    // This CPU has AVX and other extensions, which must be off for programs. It says that
+    // it is from Intel, the default one that it is from AMD. They differ in `sysenter`.
+    Case {
+        name: "user_mode_cpu_max",
+        kernel: Kernel::Test("user_mode"),
+        setup: Setup::QemuArgs(&["-cpu", "max,vendor=GenuineIntel"]),
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "user_mode_panic",
+        kernel: Kernel::Test("user_mode_panic"),
+        setup: Setup::Plain,
+        expect: exception_report!(
+            "page fault (vector 14), error code 0x0",
+            ["  CR2=0xffffffffffffffff\n"],
+            forbidden: &[]
+        ),
+    },
+    Case {
+        name: "user_mode_double_fault",
+        kernel: Kernel::Test("user_mode_double_fault"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "KERNEL PANIC: CPU exception: double fault (vector 8), error code 0x0\n",
+                // The segments and the stack pointer of the program.
+                " CS=0x0000000000000023 RFLAGS=0x",
+                "  RSP=0x0000000000007000 SS=0x000000000000001b\n",
+                "  RAX=0x1111111111111111 RBX=0x2222222222222222 RCX=0x3333333333333333\n",
+                "  at ",
+                "idt.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
+        name: "user_mode_with_lock",
+        kernel: Kernel::Test("user_mode_with_lock"),
+        setup: Setup::Plain,
+        expect: Expect::Output {
+            texts: &[
+                "[INFO ] a program may run after the lock was released\n",
+                "KERNEL PANIC: a program must not run with a spin lock held, ",
+                "  at ",
+                "user_mode_with_lock.rs:",
+            ],
+            forbidden: &[],
+        },
+    },
+    Case {
         name: "page_after_free",
         kernel: Kernel::Test("page_after_free"),
         setup: Setup::Plain,

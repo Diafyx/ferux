@@ -6,18 +6,20 @@
 //! [`UserSpace::write`] copy data between the program and the kernel. Dropping the
 //! value gives all memory back, with the page tables.
 //!
-//! No program runs yet, so the kernel does not use this module. In test kernels,
-//! `UserSpace::activate` lets the CPU use an address space for a moment.
+//! [`user_mode::run`](crate::cpu::user_mode::run) runs a program in its address space.
+//! In test kernels, `UserSpace::activate` lets the CPU use an address space for a
+//! moment.
 //!
 //! # When the CPU uses an address space
 //!
 //! The rules for changing and freeing page tables (see `user`) hold because of
 //! this:
 //!
-//! - Whoever loads the page tables of an address space into CR3 borrows the
-//!   [`UserSpace`] for that time, and loads the page tables from before when the
-//!   borrow ends. So the compiler refuses to change or drop it in between. As one
-//!   more check, dropping it while CR3 has its tables is a panic.
+//! - Only `while_loaded` loads the page tables of an address space into CR3. It borrows
+//!   the [`UserSpace`] for that time, and loads the page tables from before at the end.
+//!   So the compiler refuses to change or drop it in between. Interrupts are off
+//!   meanwhile, so no other thread runs with these tables. As one more check, dropping
+//!   it while CR3 has its tables is a panic.
 //! - Each load of CR3 drops every translation that the CPU has cached, also those
 //!   of the upper levels, because global pages and process-context identifiers are
 //!   off (Intel SDM, Volume 3A, "Operations that Invalidate TLBs and
@@ -29,8 +31,9 @@
 
 use super::user::UserTables;
 use super::{DirectMapTables, EDITS, Error as PagingError};
+use crate::boot;
+use crate::cpu::{self, InterruptsOff};
 use crate::frames::{self, OutOfFrames};
-use crate::{boot, cpu};
 #[cfg(feature = "user-space-tests")]
 use {super::MappedPage, core::arch::asm};
 
@@ -120,6 +123,31 @@ impl UserSpace {
         self.tables.read_u64(address)
     }
 
+    /// Lets the CPU use this address space while `f` runs, and then the page tables
+    /// from before again.
+    ///
+    /// `f` can use the kernel as always, because the kernel has the same addresses in
+    /// every address space. `_off` shows that interrupts are off, so no other thread
+    /// runs with these page tables. `f` must not turn them on.
+    pub(crate) fn while_loaded<R>(&self, _off: &InterruptsOff, f: impl FnOnce() -> R) -> R {
+        let before = cpu::page_table_root();
+        // SAFETY:
+        // - The tables have the kernel at the same addresses as the kernel's own tables,
+        //   with the same rights. Every address space has that, and the kernel uses no
+        //   address in the lower half.
+        // - `self` is borrowed until this function returns, so the tables are not changed
+        //   or freed. If `f` panics, the kernel stops, and this function never returns.
+        // - `CpuState::check` made sure that global pages and process-context identifiers
+        //   are off.
+        unsafe { cpu::load_page_tables(self.tables.root()) };
+        let result = f();
+        // SAFETY: As above. The CPU used these tables before, so they are the kernel's, or
+        // those of an address space that is borrowed by a call of this function further
+        // out.
+        unsafe { cpu::load_page_tables(before) };
+        result
+    }
+
     /// Whether the CPU uses these page tables now.
     fn is_active(&self) -> bool {
         cpu::page_table_root() == self.tables.root()
@@ -141,7 +169,7 @@ impl Drop for UserSpace {
     }
 }
 
-/// Functions for test kernels, until programs can run.
+/// Functions for test kernels.
 #[cfg(feature = "user-space-tests")]
 impl UserSpace {
     /// Calls `f` with every page of the address space, from the lowest address
@@ -161,32 +189,21 @@ impl UserSpace {
     /// page tables. `f` can use the kernel as always, because the kernel has the
     /// same addresses in every address space.
     pub fn activate<R>(&self, f: impl FnOnce(&ActiveSpace<'_>) -> R) -> R {
-        cpu::without_interrupts(|| {
-            let before = cpu::page_table_root();
-            // SAFETY:
-            // - The tables have the kernel at the same addresses as the kernel's
-            //   own tables, with the same rights. Every address space has that,
-            //   and the kernel uses no address in the lower half.
-            // - `self` is borrowed until this function returns, so the tables are
-            //   not changed or freed. If `f` panics, the kernel stops, and this
-            //   function never returns.
-            // - `CpuState::check` made sure that global pages and process-context
-            //   identifiers are off.
-            unsafe { cpu::load_page_tables(self.tables.root()) };
-            let result = f(&ActiveSpace { space: self });
-            // SAFETY: As above. The CPU used these tables before, so they are the
-            // kernel's, or those of an address space that is borrowed by a call of
-            // this function further out.
-            unsafe { cpu::load_page_tables(before) };
-            result
-        })
+        let off = InterruptsOff::new();
+        self.while_loaded(&off, || f(&ActiveSpace { space: self }))
+    }
+
+    /// Writes `data` to the memory of the program from `address` on, also to pages that
+    /// the program must not write to, such as those for its code.
+    pub fn fill(&mut self, address: u64, data: &[u8]) -> Result<(), CopyError> {
+        self.tables.fill(address, data)
     }
 
     /// Drops the address space while the CPU uses it, which must be a panic. Safe
     /// code has no other way to do this.
     pub fn drop_while_active(self) -> ! {
-        let _off = cpu::InterruptsOff::new();
-        // SAFETY: As in `activate`. The check in `drop` stops the kernel before
+        let _off = InterruptsOff::new();
+        // SAFETY: As in `while_loaded`. The check in `drop` stops the kernel before
         // the tables are freed.
         unsafe { cpu::load_page_tables(self.tables.root()) };
         drop(self);

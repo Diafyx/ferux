@@ -13,6 +13,7 @@ Ferux is a general-purpose operating system written in Rust, engineered for safe
 - [CPU setup](cpu.md) describes the GDT, the TSS, the IDT, the kernel stack and its guard page, and how CPU exceptions are caught and reported.
 - [Memory](memory.md) describes the frame allocator, the page tables, kernel memory, and how Ferux maps device registers and unmaps guard pages.
 - [Kernel heap](heap.md) describes the memory allocator behind `Box`, `Vec` and `String` in the kernel, and the rules for code that allocates.
+- [User mode](user-mode.md) describes how the code of a program runs with few rights, and how the CPU comes back to the kernel.
 - [Interrupts and timer](interrupts.md) describes how hardware interrupts reach Ferux through the legacy PICs and the local APIC, and the timer tick.
 - [Threads](threads.md) describes how several pieces of kernel code take turns on the CPU core: how threads start, wait and end, their order, their stacks and the context switch.
 - [Locks](locks.md) describes the spin lock and the mutex, when to use which, and the rule for locks and interrupts.

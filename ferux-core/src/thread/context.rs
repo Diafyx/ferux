@@ -31,7 +31,9 @@
 //!   x87 instructions, so there are no such registers to save either. The build
 //!   fails if SSE is turned on, see `cpu::idt`.
 //! - **The segment registers, CR3 and the TSS.** They are the same for all
-//!   kernel code.
+//!   kernel code. `cpu::user_mode` changes them to run a program, but interrupts are
+//!   off until they are back, so there is no switch meanwhile. The stack pointer in the
+//!   TSS is written before each run, so the old one never matters.
 //! - **The shadow stack pointer.** Shadow stacks are off: Limine starts the
 //!   kernel with CR4.CET clear, and nothing sets it.
 

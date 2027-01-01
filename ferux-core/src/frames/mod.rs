@@ -148,9 +148,9 @@ pub fn reclaim_bootloader_memory() -> Result<usize, ReclaimError> {
     //   `paging::init` checked that the code runs on it.
     // - The CPU: the GDT is in the kernel image, as checked above, and so are
     //   the TSS and the IDT, because `gdt::init` and `idt::init` set up
-    //   statics. Limine sets up no LDT. The page tables are in frames of this
-    //   allocator, and the switch to them dropped everything that the CPU had
-    //   cached from Limine's tables.
+    //   statics. `gdt::init` turned off the LDT. The page tables are in frames
+    //   of this allocator, and the switch to them dropped everything that the
+    //   CPU had cached from Limine's tables.
     // - Other CPU cores: Limine starts them only if a request asks for it, and
     //   none in `boot` does.
     // - Devices: Limine turns off the IOMMUs, whose tables the firmware may

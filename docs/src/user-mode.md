@@ -1,0 +1,120 @@
+# User mode
+
+This chapter describes how Ferux runs the code of a program with few rights, and how the CPU comes back to the kernel. The code is in `ferux-core/src/cpu/user_mode.rs`.
+
+The Ferux kernel does not start programs yet, because it cannot load program files. Only the test kernels use this part, with a few instructions of machine code.
+
+## Rings
+
+The CPU runs code in one of four *rings*. The kernel runs in ring 0 and may do everything. Programs run in ring 3, which is called *user mode*. There, the CPU checks each instruction:
+
+- Memory can be used only through pages that are [open to user mode](memory.md#memory-of-programs), and only in the way that the page allows.
+- Instructions that control the machine, such as `hlt`, `cli` and writes to CR3, cause an exception.
+- The instructions for I/O ports cause one too.
+
+So a mistake in a program, or a program that attacks the kernel, cannot change memory of the kernel. It causes an exception, and the kernel decides what happens next.
+
+## Running a program
+
+For the kernel, running a program is a function call:
+
+```rust,ignore
+let mut context = UserContext::new(start_address, end_of_stack);
+let exit = user_mode::run(&mut context, &mut space);
+```
+
+`UserContext` has the registers of a program while it does not run: the 15 general-purpose registers, the address of the next instruction, the stack pointer and the flags. `new` sets everything else to 0, so a new program gets no value from the kernel or from another program. `space` is the [address space](memory.md#memory-of-programs) of the program.
+
+`run` returns when the program causes an exception. Then the context has the registers as they were at that moment. The kernel can change them and call `run` again, and the program goes on. To end a program, the kernel does not call `run` again and drops the address space.
+
+`run` returns an `Exit`:
+
+| Exit | Meaning |
+|---|---|
+| `Exception` | The program caused an exception. It has the vector, the error code if there is one, and for a page fault the address that the program tried to use. |
+| `InvalidContext` | The program did not run, because its [context is not allowed](#checks-before-the-change). |
+
+A breakpoint (`int3`) is an exit like the others. The function for [breakpoints in the kernel](cpu.md#breakpoints) does not run for programs.
+
+`run` borrows the address space exclusively. So the compiler makes sure that no other code changes the memory of the program, copies from it, or drops it while the program runs.
+
+`run` panics if the code [may not wait](locks.md#locks-and-interrupts): with a spin lock held, with interrupts off, or in a handler.
+
+## The way into user mode and back
+
+1. `run` checks the context, turns interrupts off, and loads the page tables of the program into CR3.
+2. An assembly routine pushes the six registers that a function must keep for its caller, as in the [context switch](threads.md#the-context-switch). Then it writes the stack pointer to the [Task State Segment](cpu.md#the-task-state-segment-and-the-ist-stacks).
+3. It loads the segment registers for programs, all general-purpose registers of the program, and at last RIP, RSP, the flags, CS and SS with one instruction, `iretq`. The two low bits of the new CS are 3, so the CPU is in ring 3 from then on.
+4. The program runs until it causes an exception.
+5. The CPU changes to ring 0, takes the stack pointer from the Task State Segment, and pushes its part of the frame there. So the kernel never uses the stack of the program, whose stack pointer can have any value. The [entry routine](cpu.md#entry-stubs) saves the registers.
+6. `dispatch` sees that the frame is from user mode, and tells the entry routine not to go back to the program.
+7. A second assembly routine copies the frame to `run`, loads the segment registers of the kernel, and takes the six registers off the stack. Its `ret` returns to `run`, as if step 2 had been an ordinary function call.
+8. `run` loads the page tables from before. Interrupts come back on.
+
+No function in Rust is left in the middle, so every value is dropped as usual.
+
+## Checks before the change
+
+A program can put any value into its registers. Most of them are harmless, because the kernel only stores them. Two are not, so `run` checks them each time:
+
+| Register | Allowed | Reason |
+|---|---|---|
+| RIP | The [range for programs](memory.md#memory-of-programs) | If the address is not valid on the CPU, `iretq` causes an exception while it is still in ring 0. |
+| RFLAGS | The flags that a program can also set itself, for example with `popfq` | The interrupt flag, the I/O privilege level and the flags for virtual 8086 mode would give the program rights. |
+
+A program can cause the first error itself, with a jump to such an address. So a refused context is an ordinary result and not a panic.
+
+The segments are not a part of the context. They always have the same values.
+
+## What a program can use
+
+| Part of the CPU | In user mode |
+|---|---|
+| General-purpose registers, RIP, RSP | Belong to the program. The kernel saves and restores them. |
+| Flags | The program can change the ones for calculations and a few others. If it sets the trap flag, it ends with a debug exception after the next instruction. |
+| DS, ES, FS, GS | Have the segment for user data at every start. A program can load other segments for programs, but they have no effect in 64-bit mode. |
+| x87, MMX, SSE and AVX | [Off](#no-floating-point-numbers-yet) |
+| I/O ports | Closed: the I/O privilege level is 0, and the Task State Segment has no permission bitmap. |
+| `syscall`, `sysenter` | Off. They are other ways into the kernel, which Ferux does not use. |
+| Local Descriptor Table | [Off](cpu.md#loading-the-tables). It could have more segments and other ways into the kernel. A selector for this table causes a general protection fault. |
+| `int` | Only for the breakpoint, vector 3. All other gates are closed, see [the IDT](cpu.md#the-interrupt-descriptor-table). |
+
+### No floating-point numbers yet
+
+The kernel uses no x87, MMX or SSE registers and does not save them. If programs could use them, one program could read the numbers that another one has left there. So `idt::init` sets the EM bit in the control register CR0 at boot. From then on, an x87 instruction causes *device not available* (vector 7), and an instruction that uses MMX or SSE registers causes *invalid opcode* (vector 6). AVX needs a bit in CR4 that Limine clears before it starts the kernel, and Ferux does not set it.
+
+`idt::init` also turns `syscall` and `sysenter` off. Limine starts the kernel with `syscall` turned off too, but the kernel does not depend on that.
+
+## Exceptions that still stop the kernel
+
+Three exceptions end in a [panic report](cpu.md#exception-reports), also if a program was running: a non-maskable interrupt, a double fault and a machine check. They mean a problem in the computer or the kernel:
+
+- A non-maskable interrupt comes from the hardware, not from an instruction of the program.
+- A double fault means that the CPU could not start the handler of another exception. The program can cause that first exception. But the CPU needs only tables and a stack of the kernel to start the handler, and the program can change none of them.
+- A machine check means that the hardware has found an error, for example in the memory.
+
+The report shows the registers of the program, with `CS=0x0000000000000023`.
+
+An exception in the kernel itself is fatal as before.
+
+## Limits
+
+- **A program that never causes an exception stops the machine.** Interrupts are off while a program runs. An endless loop in a program blocks all threads, the timer and the keyboard for good. The timer cannot pause a program yet.
+- There are no system calls. A program can only calculate, use its own memory and end with an exception.
+- There is no protection against [Meltdown](memory.md#protection-against-meltdown) and similar errors of the CPU.
+- A program can find out some addresses and settings of the kernel, for example with `sidt` and `smsw`. It cannot use the memory there. Newer CPUs can forbid these instructions, but Ferux does not turn that on yet.
+- A program can read the time stamp counter of the CPU.
+- Each program has one thread.
+
+## Testing
+
+| Test kernel | Checks |
+|---|---|
+| `user_mode` | A new program sees 0 in all registers. All registers go in and come out, and the kernel gets its own ones back. A program goes on after a breakpoint. It sees only the segments for programs, cannot turn interrupts on, and ends with a debug exception if it sets the trap flag. Two programs have different data at the same address. The stack pointer can have any value. 31 forbidden actions each end the run with the right exception, for example `hlt`, a read of kernel memory, a write to code, a jump to data, an I/O port, x87 and SSE. A wrong RIP and wrong flags are refused. No frame is lost. Four threads run programs while the timer switches between the threads. |
+| `user_mode_panic` | After a program has caused a page fault, a page fault in the kernel still gives a panic report with the segments and registers of the kernel. |
+| `user_mode_double_fault` | The Task State Segment has no usable stack pointer when a program causes an exception. This gives a double fault report with the registers of the program. |
+| `user_mode_with_lock` | Running a program while a lock is held gives a panic. |
+
+The case `user_mode_cpu_max` boots the first one again on a CPU with every feature that QEMU has, such as AVX.
+
+Unit tests check which instruction pointers and which of the 64 flags are allowed, that a new context is empty, that the frame for `iretq` has the segments for programs, which vectors end the run of a program, and the text for an exception.

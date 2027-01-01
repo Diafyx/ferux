@@ -31,9 +31,10 @@
 //!   x87 instructions, so there are no such registers to save either. The build
 //!   fails if SSE is turned on, see `cpu::idt`.
 //! - **The segment registers, CR3 and the TSS.** They are the same for all
-//!   kernel code. `cpu::user_mode` changes them to run a program, but interrupts are
-//!   off until they are back, so there is no switch meanwhile. The stack pointer in the
-//!   TSS is written before each run, so the old one never matters.
+//!   kernel code. They are different only while a program runs. If the timer pauses a
+//!   thread there, [`switch`] stores them on the stack of the thread and loads the ones
+//!   of the kernel, before it changes the stack. It puts them back when the thread
+//!   continues (see `cpu::user_mode`).
 //! - **The shadow stack pointer.** Shadow stacks are off: Limine starts the
 //!   kernel with CR4.CET clear, and nothing sets it.
 
@@ -41,6 +42,8 @@ use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cpu::InterruptsOff;
+#[cfg(target_os = "none")]
+use crate::cpu::user_mode;
 
 /// The size of what paused code has on its stack: six registers and the address
 /// to return to, 8 bytes each.
@@ -186,6 +189,7 @@ pub(super) fn around_switch(off: &InterruptsOff, change: impl FnOnce()) {
 #[cfg(target_os = "none")]
 pub(super) unsafe fn switch(off: &InterruptsOff, from: *const Context, to: *const Context) {
     around_switch(off, || {
+        let program = user_mode::pause(off);
         // SAFETY: The caller guarantees that both contexts are valid now. A context
         // has only an atomic value, so shared references to it are always allowed.
         // They end with this statement. A reference that lasts until the code
@@ -200,6 +204,13 @@ pub(super) unsafe fn switch(off: &InterruptsOff, from: *const Context, to: *cons
         // memory, and that the stack of the running code stays until the code
         // continues. `off` keeps interrupts off.
         unsafe { switch_stacks(save, next) };
+        if let Some(program) = program {
+            // SAFETY: `pause` returned it above, on this stack, and this is the first code
+            // that runs here since then. `off` keeps interrupts off. Only a device
+            // interrupt can pause a thread inside a program, and after it, they stay off
+            // until the `iretq` back into the program.
+            unsafe { user_mode::resume(off, program) };
+        }
     });
 }
 

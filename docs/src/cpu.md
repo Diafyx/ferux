@@ -36,7 +36,7 @@ The code and data descriptors have their *accessed* bit set already, so the CPU 
 
 ## The Task State Segment and the IST stacks
 
-In 64-bit mode, the Task State Segment (TSS) holds no task state, only stack addresses. One of them is the stack pointer for ring 0: the CPU loads it when an exception stops code in ring 3. `user_mode::run` writes it before each [run of a program](user-mode.md#the-way-into-user-mode-and-back). The *Interrupt Stack Table* (IST) has up to seven more stacks, which the CPU can switch to before it runs the handler of an exception, whatever the stack pointer was before.
+In 64-bit mode, the Task State Segment (TSS) holds no task state, only stack addresses. One of them is the stack pointer for ring 0: the CPU loads it when an exception or an interrupt stops code in ring 3. `user_mode::run` writes it before each [run of a program](user-mode.md#the-way-into-user-mode-and-back), and a thread switch writes it when it [continues a program](user-mode.md#interrupts-while-a-program-runs). The *Interrupt Stack Table* (IST) has up to seven more stacks, which the CPU can switch to before it runs the handler of an exception, whatever the stack pointer was before.
 
 Some exceptions need this. A double fault often happens because the stack itself is broken, for example after a stack overflow. A handler that runs on the broken stack would fault again, and the CPU would reset. With its own stack, the handler can still print a report.
 

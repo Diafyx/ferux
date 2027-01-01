@@ -9,25 +9,48 @@
 //! # The way into user mode
 //!
 //! 1. `run` checks the context, turns interrupts off, and loads the page tables of
-//!    the program.
+//!    the program. Interrupts stay off until step 3.
 //! 2. `enter` pushes the registers that a function must keep, and writes its stack
 //!    pointer to the TSS. That is where the CPU starts to push when it comes back.
 //! 3. It loads the segment registers for programs, and the registers of the program
 //!    from a [`Frame`], like the return from an interrupt. The `iretq` at the end
-//!    changes to ring 3.
+//!    changes to ring 3 and turns interrupts on in the same step.
 //!
 //! # The way back
 //!
-//! 1. The CPU loads the stack pointer from the TSS. The entry stub and the entry
-//!    routine of [`idt`] complete a new [`Frame`] below the registers from step 2.
+//! 1. The CPU turns interrupts off and loads the stack pointer from the TSS. The entry
+//!    stub and the entry routine of [`idt`] complete a new [`Frame`] below the registers
+//!    from step 2.
 //! 2. `dispatch` sees that the frame is from user mode, and returns that stack
 //!    pointer to the entry routine, which jumps to `leave`.
 //! 3. `leave` copies the frame to the place from which `enter` took the first one,
 //!    loads the segment registers of the kernel, takes its registers off the stack,
 //!    and returns as if it were the end of `enter`.
-//! 4. `run` loads the page tables of the kernel, and interrupts come back on.
+//! 4. `run` reads the address of a page fault, loads the page tables of the kernel, and
+//!    interrupts come back on.
 //!
 //! No Rust function is left in the middle: `dispatch` returns first.
+//!
+//! # Interrupts and other threads
+//!
+//! An interrupt while a program runs takes the same way into the kernel, but `dispatch`
+//! handles it and goes back to the program. If the turn of the thread is over, the switch
+//! to the next thread comes first, as for a thread that runs kernel code.
+//!
+//! Three things on the CPU core then belong to the program: the page tables in CR3, the
+//! stack pointer in the TSS, and the segment registers. They wait on the stack of the
+//! paused thread, like its other registers:
+//!
+//! - `pause` stores them right before the stack changes, and loads the page tables and
+//!   segments of the kernel. So all kernel code that the next thread runs finds the same
+//!   state as always. Such a thread can be new, or run no program at all.
+//! - `resume` loads them right after the stack has changed back.
+//!
+//! Interrupts are off from the interrupt of the program until the `iretq` that goes back
+//! to it. So nothing can come from ring 3 in between, and the stack pointer in the TSS is
+//! not used before it is right again. A non-maskable interrupt and the other exceptions
+//! that can arrive at any time have stacks of their own, and find the kernel at the same
+//! addresses in both sets of page tables.
 //!
 //! # What a program can and cannot do
 //!
@@ -38,9 +61,9 @@
 //! - `run` refuses an instruction pointer that a program cannot have, because
 //!   `iretq` with a bad one faults in ring 0. The CPU does not check the stack pointer
 //!   there (Intel SDM, Volume 2A, "IRET"), so any value is fine.
-//! - `run` refuses flags that a program cannot set itself. So interrupts stay as
-//!   `run` wants them, and I/O ports stay closed: the I/O privilege level is 0, and
-//!   the TSS has no I/O permission bitmap.
+//! - `run` refuses flags that a program cannot set itself. So interrupts are always on
+//!   in a program, and I/O ports stay closed: the I/O privilege level is 0, and the TSS
+//!   has no I/O permission bitmap.
 //! - The only way into the kernel is through the IDT. `init` turns `syscall` and
 //!   `sysenter` off. The GDT has no call gate, and `gdt::init` turns off the LDT, the
 //!   other table that could have one.
@@ -48,8 +71,8 @@
 //!   One program could read what another one has left there. `init` sets CR0.EM for
 //!   that. AVX is off, because Limine starts the kernel with CR4.OSXSAVE clear.
 //!
-//! Interrupts are off while a program runs, so nothing can stop one that never
-//! causes an exception.
+//! A program that never causes an exception runs for good. Other threads have their
+//! turns meanwhile, but nothing can end the program yet.
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
@@ -60,9 +83,11 @@ use super::IA32_EFER;
 use super::gdt;
 use super::idt::{self, Frame, Registers};
 #[cfg(any(target_os = "none", test))]
+use super::interrupts::INTERRUPT_FLAG;
+#[cfg(any(target_os = "none", test))]
 use crate::paging::USER_ADDRESSES;
 #[cfg(target_os = "none")]
-use crate::{cpu::InterruptsOff, paging::user_space::UserSpace};
+use crate::{cpu::InterruptsOff, paging, paging::user_space::UserSpace};
 
 /// The EFER bit that turns on `syscall` and `sysret`.
 const EFER_SCE: u64 = 1 << 0;
@@ -80,8 +105,9 @@ const NEW_FLAGS: u64 = 1 << 1;
 /// The flags that a program can set or clear itself, with `popfq` for example, and
 /// the resume flag, which the CPU sets in the saved flags of most exceptions.
 ///
-/// Not in it are the interrupt flag, the I/O privilege level, the three flags for
-/// virtual 8086 mode, and all reserved bits. The CPU ignores bit 1.
+/// Not in it are the interrupt flag, which is always set in a program, the I/O privilege
+/// level, the three flags for virtual 8086 mode, and all reserved bits. The CPU ignores
+/// bit 1.
 #[cfg(any(target_os = "none", test))]
 const PROGRAM_FLAGS: u64 = NEW_FLAGS
     | 1 << 0 // carry
@@ -108,7 +134,8 @@ pub struct UserContext {
     pub rip: u64,
     /// The stack pointer. The kernel never uses the stack of a program.
     pub rsp: u64,
-    /// The flags.
+    /// The flags, without the interrupt flag. That one is always set while the program
+    /// runs, and is not a part of the context.
     pub rflags: u64,
 }
 
@@ -159,7 +186,7 @@ impl UserContext {
             error_code: 0,
             rip: self.rip,
             cs: u64::from(gdt::USER_CODE),
-            rflags: self.rflags,
+            rflags: self.rflags | INTERRUPT_FLAG,
             rsp: self.rsp,
             ss: u64::from(gdt::USER_DATA),
         }
@@ -171,7 +198,7 @@ impl UserContext {
             registers: frame.registers,
             rip: frame.rip,
             rsp: frame.rsp,
-            rflags: frame.rflags,
+            rflags: frame.rflags & !INTERRUPT_FLAG,
         }
     }
 }
@@ -272,8 +299,9 @@ pub(super) fn init() {
 /// non-maskable interrupt and a machine check. These three mean a problem in the
 /// computer or the kernel.
 ///
-/// Interrupts are off while the program runs. So no other thread runs, no key
-/// arrives, and **a program that never causes an exception stops the machine**.
+/// Interrupts are on while the program runs, and the timer ends the turn of this thread
+/// as always. So other threads run meanwhile. **If the program never causes an exception,
+/// this function never returns**, and nothing can end the program yet.
 ///
 /// # Panics
 ///
@@ -306,23 +334,26 @@ unsafe fn run_through(enter: Enter, context: &mut UserContext, space: &mut UserS
         return Exit::InvalidContext(error);
     }
     let mut frame = context.to_frame();
-    let off = InterruptsOff::new();
-    let cr2 = space.while_loaded(&off, || {
-        // SAFETY:
-        // - `frame` is a local variable that nothing else uses until the call returns.
-        //   It has the user segments, and `check` has accepted RIP and the flags.
-        // - Interrupts were on, so `idt::init` has run, and `gdt::init` before it. So
-        //   the IDT and the TSS are loaded, and `init` has closed the other ways into
-        //   the kernel.
-        // - `off` keeps interrupts off until after the call.
-        // - The CPU uses the page tables of `space`. They have the kernel at the same
-        //   addresses as always, closed to user mode. Everything that is open to user
-        //   mode belongs to the program, and `space` is borrowed exclusively, so no
-        //   Rust code uses it meanwhile.
-        unsafe { enter(&raw mut frame, gdt::entry_stack_slot()) };
-        // Nothing has caused a page fault since the exception of the program, because
-        // interrupts are off, and a page fault in the kernel is fatal.
-        idt::read_cr2()
+    let (off, cr2) = space.while_loaded(InterruptsOff::new(), |off| {
+        off.while_in_user_mode(|| {
+            // SAFETY:
+            // - `frame` is a local variable that nothing else uses until the call returns.
+            //   It has the user segments, and `check` has accepted RIP and the flags.
+            // - Interrupts were on, so `idt::init` has run, and `gdt::init` before it. So
+            //   the IDT and the TSS are loaded, and `init` has closed the other ways into
+            //   the kernel.
+            // - The guard has turned interrupts off, and it does not count any more.
+            // - The CPU uses the page tables of `space`, also after a switch to other
+            //   threads and back (see `resume`). They have the kernel at the same
+            //   addresses as always, closed to user mode. Everything that is open to user
+            //   mode belongs to the program, and `space` is borrowed exclusively, so no
+            //   Rust code uses it meanwhile, in no thread.
+            unsafe { enter(&raw mut frame, gdt::entry_stack_slot()) };
+            // This is still the address of the exception that ended the run. Interrupts
+            // are off since then, so no other thread has run, whose program could cause
+            // a page fault too. A page fault in the kernel is fatal.
+            idt::read_cr2()
+        })
     });
     drop(off);
     *context = UserContext::from_frame(&frame);
@@ -339,21 +370,25 @@ unsafe fn run_through(enter: Enter, context: &mut UserContext, space: &mut UserS
 ///
 /// - `frame` must be valid for reads and writes until the function returns, and
 ///   nothing else may use it. Its segments must be [`gdt::USER_CODE`] and
-///   [`gdt::USER_DATA`], its RIP canonical, and its flags must have the interrupt flag
-///   and the I/O privilege level clear.
+///   [`gdt::USER_DATA`], its RIP canonical, and the I/O privilege level in its flags must
+///   be 0. If the interrupt flag is set in them, a device interrupt can let other threads
+///   run before the function returns.
 /// - `entry_stack` must be [`gdt::entry_stack_slot`]. The GDT, the TSS and the IDT of
 ///   Ferux must be loaded, and [`init`] must have run.
-/// - Interrupts must be off.
+/// - Interrupts must be off. No [`InterruptsOff`] guard may count, because an interrupt
+///   can end the turn of the thread.
 /// - The page tables in use must map the kernel, closed to user mode. No Rust code may
 ///   rely on memory that is open to user mode until the function returns.
 // SAFETY: The function starts like any other one: it pushes the six registers that its
 // caller expects to keep. Then it pushes the address of the frame, for `leave`, and
 // stores RSP in the TSS. So the CPU pushes the next frame below all of this, and `leave`
-// finds it again. Nothing uses the stack in between: `resume` only takes values off
-// `frame`, interrupts are off, and exceptions that can arrive at any time have their own
-// stacks. In 64-bit mode, the base and the limit of DS and ES have no effect, and FS and
-// GS get the base 0 that they had. All general-purpose registers are loaded from the
-// frame, so no value of the kernel is left in them.
+// finds it again. Nothing uses the stack in between: `idt::resume` only takes values off
+// `frame`, interrupts are off until its `iretq`, and exceptions that can arrive at any time
+// have their own stacks. Each interrupt of the program starts at the same place again, and
+// has left the stack when the program goes on. If other threads run in between, `resume`
+// puts the stack pointer back into the TSS. In 64-bit mode, the base and the limit of DS
+// and ES have no effect, and FS and GS get the base 0 that they had. All general-purpose
+// registers are loaded from the frame, so no value of the kernel is left in them.
 #[cfg(target_os = "none")]
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter(frame: *mut Frame, entry_stack: *mut u64) {
@@ -421,6 +456,117 @@ pub(super) unsafe extern "C" fn leave() {
     )
 }
 
+/// What belongs to a program while it runs, and not to the kernel code of its thread.
+#[cfg(target_os = "none")]
+pub(crate) struct PausedProgram {
+    /// The physical address of its top-level page table.
+    tables: u64,
+    /// The stack pointer in the TSS for its next exception or interrupt.
+    entry_stack: u64,
+    /// DS, ES, FS and GS. The program can load the segments for programs, or a null
+    /// selector (0 to 3).
+    segments: [u16; 4],
+}
+
+/// If the running thread is in the middle of a program, stores what belongs to the
+/// program, and loads the page tables and segments of the kernel. A thread switch calls
+/// this before it changes the stack.
+///
+/// `_off` shows that interrupts are off. They must stay off until the switch.
+#[cfg(target_os = "none")]
+pub(crate) fn pause(_off: &InterruptsOff) -> Option<PausedProgram> {
+    let tables = super::page_table_root();
+    // Without tables of the kernel's own, there are no programs.
+    let own = paging::own_root()?;
+    if tables == own {
+        return None;
+    }
+    let [ds, es, fs, gs]: [u16; 4];
+    // SAFETY: The block only copies four segment registers. The kernel runs in 64-bit
+    // mode with flat segments, so DS, ES and SS have no effect on memory accesses, and it
+    // does not use FS and GS.
+    unsafe {
+        asm!(
+            "mov {ds:x}, ds",
+            "mov {es:x}, es",
+            "mov {fs:x}, fs",
+            "mov {gs:x}, gs",
+            ds = out(reg) ds,
+            es = out(reg) es,
+            fs = out(reg) fs,
+            gs = out(reg) gs,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let program = PausedProgram {
+        tables,
+        // SAFETY: `_off` shows that interrupts are off.
+        entry_stack: unsafe { gdt::entry_stack() },
+        segments: [ds, es, fs, gs],
+    };
+    // SAFETY: These are the kernel's own tables, which are never freed. The tables of the
+    // program have the kernel at the same addresses, with the same rights, and the kernel
+    // uses nothing else. `paging::init` made sure that CR4.PGE and CR4.PCIDE are off.
+    unsafe { super::load_page_tables(own) };
+    // SAFETY: The CPU has set SS to 0 when it left ring 3. `KERNEL_DATA` is the valid data
+    // segment for ring 0 that all five registers have in the rest of the kernel.
+    unsafe {
+        asm!(
+            "mov ss, {data:x}",
+            "mov ds, {data:x}",
+            "mov es, {data:x}",
+            "mov fs, {data:x}",
+            "mov gs, {data:x}",
+            data = in(reg) gdt::KERNEL_DATA,
+            options(nostack, preserves_flags),
+        );
+    }
+    Some(program)
+}
+
+/// Loads what belongs to the program again. The thread switch calls this when it has
+/// changed back to the stack of the thread that called [`pause`].
+///
+/// # Safety
+///
+/// - `program` must be from the last call of [`pause`] in the same thread, and that thread
+///   must not have run since then.
+/// - Interrupts must stay off until the thread is back in the program.
+#[cfg(target_os = "none")]
+pub(crate) unsafe fn resume(_off: &InterruptsOff, program: PausedProgram) {
+    let PausedProgram {
+        tables,
+        entry_stack,
+        segments: [ds, es, fs, gs],
+    } = program;
+    // SAFETY: The slot is a field of a static, and only this module writes it, with
+    // interrupts off. It need not be 8-byte aligned, so the write is unaligned. The value
+    // is from the slot, so `enter` of this thread stored it. The thread is still in that
+    // call, so its registers are still at that address.
+    unsafe { gdt::entry_stack_slot().write_unaligned(entry_stack) };
+    // SAFETY: The thread is still inside `UserSpace::while_loaded`, which borrows the
+    // address space. So its tables were not changed or freed. They have the kernel at the
+    // same addresses as the kernel's own tables, with the same rights. `paging::init` made
+    // sure that CR4.PGE and CR4.PCIDE are off, so the CPU has no old translations.
+    unsafe { super::load_page_tables(tables) };
+    // SAFETY: The program or `enter` has loaded the same values before. So each is a null
+    // selector or a segment for programs in the GDT, which never changes. Ring 0 may load
+    // both. The kernel does not need these registers, as in `pause`.
+    unsafe {
+        asm!(
+            "mov ds, {ds:x}",
+            "mov es, {es:x}",
+            "mov fs, {fs:x}",
+            "mov gs, {gs:x}",
+            ds = in(reg) ds,
+            es = in(reg) es,
+            fs = in(reg) fs,
+            gs = in(reg) gs,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 /// The values that [`enter_with_values`] puts into the registers that a function must
 /// keep: RBX, RBP and R12 to R15.
 #[cfg(all(feature = "user-space-tests", target_os = "none"))]
@@ -437,16 +583,31 @@ const KEPT_VALUES: [u32; 6] = [
 #[cfg(all(feature = "user-space-tests", target_os = "none"))]
 static CHANGED_BITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Does the same as [`run`], and checks that the way into user mode and back keeps the
-/// registers that a function must keep. Also returns whether it did.
+/// Does the same as [`run`], and checks that interrupts are off on the way into user mode,
+/// and that the way there and back keeps the registers that a function must keep. Also
+/// returns whether the registers were kept. Only one thread at a time may call it.
 ///
 /// # Panics
 ///
 /// As for [`run`].
 #[cfg(all(feature = "user-space-tests", target_os = "none"))]
 pub fn run_checking_registers(context: &mut UserContext, space: &mut UserSpace) -> (Exit, bool) {
+    /// As [`enter`], with the check of the interrupt flag.
+    ///
+    /// # Safety
+    ///
+    /// As for [`enter`].
+    unsafe extern "sysv64" fn enter_checked(frame: *mut Frame, entry_stack: *mut u64) {
+        assert!(
+            !super::interrupts_enabled(),
+            "interrupts are on right before the entry into user mode"
+        );
+        // SAFETY: As the caller guarantees.
+        unsafe { enter_with_values(frame, entry_stack) };
+    }
+
     // SAFETY: The function only calls `enter`, and keeps the registers of its caller.
-    let exit = unsafe { run_through(enter_with_values, context, space) };
+    let exit = unsafe { run_through(enter_checked, context, space) };
     let changed = CHANGED_BITS.load(core::sync::atomic::Ordering::Relaxed);
     (exit, changed == 0)
 }
@@ -651,7 +812,8 @@ mod tests {
         assert_eq!((frame.cs, frame.ss), (0x23, 0x1b));
         assert_eq!((frame.registers.rax, frame.registers.r15), (0x1111, 0xffff));
         assert_eq!((frame.rip, frame.rsp), (CODE, STACK));
-        assert_eq!(frame.rflags, 0x25_4dd7);
+        // With the interrupt flag, which is not a part of the context.
+        assert_eq!(frame.rflags, 0x25_4fd7);
         assert_eq!(UserContext::from_frame(&frame), context);
     }
 

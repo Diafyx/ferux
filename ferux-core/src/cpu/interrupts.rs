@@ -20,6 +20,10 @@
 //! So the guards can be dropped in any order, and interrupts stay off until
 //! all of them are gone.
 //!
+//! While a program runs in user mode, interrupts are on and no guard counts, see
+//! [`InterruptsOff::while_in_user_mode`]. So a thread that is paused there looks like
+//! any other thread that the timer has paused.
+//!
 //! All counts are in one place, [`CoreState`]. Ferux runs on one CPU core for
 //! now. Once it starts other cores, each core needs its own state.
 //!
@@ -40,7 +44,7 @@ use crate::measure;
 use crate::thread;
 
 /// The RFLAGS bit of the interrupt flag.
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", test))]
 pub(super) const INTERRUPT_FLAG: u64 = 1 << 9;
 
 /// Disables interrupts on this CPU core.
@@ -272,7 +276,8 @@ impl Drop for HandlerGuard {
 /// again.
 ///
 /// `dispatch` calls it at the end of a device interrupt, with interrupts off.
-/// They were on before the interrupt, so the code that it stopped holds no lock.
+/// They were on before the interrupt, so the code that it stopped holds no lock. It can
+/// be a program in user mode.
 /// An exception can stop code that holds one, so it must never get here. Its
 /// handler can also be on an IST stack, which the next exception would overwrite.
 ///
@@ -394,6 +399,39 @@ impl InterruptsOff {
         // between `sti` and the next instruction, so one that is already
         // pending ends the `hlt`.
         unsafe { asm!("sti", "hlt", options(nostack)) };
+    }
+}
+
+#[cfg(target_os = "none")]
+impl InterruptsOff {
+    /// Gives up the guard while `run` runs a program in user mode, and takes it back
+    /// afterwards. Interrupts are off in the code of `run` itself, but they are on in the
+    /// program.
+    ///
+    /// The guard must not count meanwhile. An interrupt of the program can let other
+    /// threads run, and these would inherit the count.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this is not the last guard, if interrupts were off before it, or if
+    /// `run` comes back with interrupts on.
+    pub(crate) fn while_in_user_mode<R>(self, run: impl FnOnce() -> R) -> (Self, R) {
+        let (nesting, enable) = load().pop();
+        assert!(enable, "a program must not run while a lock is held");
+        store(nesting);
+        // The guard is off the count now, so `drop` must not run.
+        core::mem::forget(self);
+        #[cfg(feature = "measurements")]
+        measure::interrupts_on();
+        let result = run();
+        assert!(!interrupts_enabled(), "a program ended with interrupts on");
+        // The saved state can be from another thread by now, but the first guard replaces
+        // it. Interrupts were on before `self`, so they come back on after the new one.
+        store(load().push(true));
+        let off = Self {
+            _not_send: PhantomData,
+        };
+        (off, result)
     }
 }
 

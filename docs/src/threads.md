@@ -75,6 +75,8 @@ The timer pauses a thread that does not give up the CPU core. This is called *pr
 
 At step 3, all general-purpose registers of the interrupted code are already in the [frame](cpu.md#entry-stubs) that the interrupt has put on the stack of that thread. They stay there until step 5. So the [context switch](#the-context-switch) is the same as for a thread that yields, and the code does not notice that it was paused. A thread has at most one such frame from a device interrupt, because interrupts stay off from the interrupt to step 5.
 
+This is the same if the interrupt has stopped a program in [user mode](user-mode.md#interrupts-while-a-program-runs). The switch then also changes the page tables and the stack for the next interrupt.
+
 A turn can start right before a tick, so 2 ticks are between about 10 and 20 ms. If no other thread is ready at the end of the turn, the thread runs on. Once another one is ready, the next device interrupt switches.
 
 ### What is never paused
@@ -227,7 +229,7 @@ The switch is a *naked function*: the compiler adds no code to it, so the source
 | The other flags | No | They may change in every call. |
 | MXCSR and the control word of the x87 unit | No | A function must keep them, but nothing in the kernel changes them. |
 | The SSE, AVX and x87 registers | No | The kernel is built without them. In user mode, they are [turned off](user-mode.md#no-floating-point-numbers-yet). |
-| CS, SS, DS, ES, FS, GS, CR3 and the TSS | No | They are the same for all kernel code. They are different while a [program runs](user-mode.md), but interrupts are off then, so there is no switch. |
+| CS, SS, DS, ES, FS, GS, CR3 and the stack pointer in the TSS | In Rust, only in the middle of a [program](user-mode.md#interrupts-while-a-program-runs) | They are the same for all kernel code. If the timer pauses a thread in the middle of a program, those of the program wait on the stack of the thread. |
 | The shadow stack pointer | No | The CPU feature behind it is off. |
 
 ### A new stack

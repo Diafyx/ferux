@@ -11,12 +11,14 @@
 //! shared routine. That routine saves every general-purpose register, which
 //! makes the stack a [`Frame`], and calls `dispatch` in Rust.
 //!
-//! If the interrupted code ran in user mode, `dispatch` lets
-//! [`user_mode::run`] return with the frame. The three exceptions with an IST stack
-//! mean a problem in the computer or the kernel, so they are fatal there too.
+//! If code in user mode causes an exception, `dispatch` lets [`user_mode::run`]
+//! return with the frame. The three exceptions with an IST stack mean a problem in the
+//! computer or the kernel, so they are fatal there too.
 //!
 //! For code of the kernel, `dispatch` logs a breakpoint through the function given to
-//! [`init`], and returns to the code after it. It passes the timer line of the legacy PICs
+//! [`init`], and returns to the code after it.
+//!
+//! Interrupts are the same for both. `dispatch` passes the timer line of the legacy PICs
 //! (vector 32) to the timer and the keyboard line (vector 33) to the
 //! keyboard driver, and ignores spurious interrupts from the PICs and the
 //! local APIC (vector 255). Every other exception or interrupt is fatal:
@@ -327,15 +329,16 @@ const fn privilege_level(vector: usize) -> u8 {
     if vector == BREAKPOINT as usize { 3 } else { 0 }
 }
 
-/// Whether an interrupt of code in user mode with this vector ends the run of the
-/// program, so that the kernel goes on with other work.
+/// Whether an exception or interrupt of code in user mode with this vector ends the run
+/// of the program.
 ///
 /// This is so for every exception except the three with an IST stack. They mean a
 /// problem in the computer or the kernel. That is so for a double fault too: the
 /// program can cause the first exception, but the second one comes from the IDT, the
 /// GDT, the TSS or the stack of the kernel (Intel SDM, Volume 3A, "Double Fault
-/// Exception"). Vectors from 32 on are interrupts, which are off in user mode, and `int`
-/// cannot use their gates.
+/// Exception"). Vectors from 32 on are interrupts from devices. The program goes on after
+/// them, as kernel code does. It cannot cause one itself, because `int` cannot use their
+/// gates.
 const fn ends_run(vector: u64) -> bool {
     vector < 32 && ist_stack(vector as usize) == 0
 }
@@ -552,7 +555,7 @@ unsafe extern "C" fn dispatch(frame: *const Frame) -> u64 {
     let frame = unsafe { &*frame };
     // Declared first, so it is dropped last, when this thread continues.
     #[cfg(all(feature = "measurements", target_os = "none"))]
-    let _time = {
+    let time = {
         let were_enabled = frame.rflags & super::interrupts::INTERRUPT_FLAG != 0;
         crate::measure::HandlerTime::new(were_enabled)
     };
@@ -563,8 +566,10 @@ unsafe extern "C" fn dispatch(frame: *const Frame) -> u64 {
     // A fatal exception never returns from here, so its handler stays counted.
     let handler = HandlerGuard::new();
     if frame.from_user_mode() && ends_run(frame.vector) {
-        // Interrupts are off in user mode, so `run` can still read CR2.
-        //
+        // Interrupts stay off until `run` has read CR2. `run` also ends the time that is
+        // measured here, when it turns them back on.
+        #[cfg(all(feature = "measurements", target_os = "none"))]
+        core::mem::forget(time);
         // SAFETY: Every gate turns interrupts off, and nothing above turns them on.
         return unsafe { gdt::entry_stack() };
     }

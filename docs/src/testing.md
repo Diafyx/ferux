@@ -78,6 +78,8 @@ This builds the kernel and the test kernels, then boots each one in QEMU without
 | `user_mode_panic` | `kernel/tests/user_mode_panic.rs` | An exception in the kernel still gives a panic report after a program has run. |
 | `user_mode_double_fault` | `kernel/tests/user_mode_double_fault.rs` | A double fault while a program runs gives a report with the registers of the program. |
 | `user_mode_with_lock` | `kernel/tests/user_mode_with_lock.rs` | Running a program while a lock is held gives a panic report. |
+| `user_mode_preemption` | `kernel/tests/user_mode_preemption.rs` | Programs that do not give up the CPU core share it with each other and with the kernel, also one that never ends. Each one goes on after a pause with its own registers and memory. See [User mode](user-mode.md#testing). |
+| `user_mode_threads` | `kernel/tests/user_mode_threads.rs` | Many threads run programs that end, while the timer switches between them. No page fault gets the address of another one, and no frame is lost. |
 | `page_after_free` | `kernel/tests/page_after_free.rs` | A read of kernel memory that was given back gives a page fault with its address in CR2. |
 | `heap` | `kernel/tests/heap.rs` | `Box`, `Vec`, `String` and `BTreeMap` work, also over many frames, freed memory is used again, and running out of memory is an error. See [Kernel heap](heap.md#testing). |
 | `heap_out_of_memory` | `kernel/tests/heap_out_of_memory.rs` | A failed allocation that the code does not handle gives a panic report with its size. |

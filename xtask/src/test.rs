@@ -506,6 +506,21 @@ const CASES: &[Case] = &[
         },
     },
     Case {
+        name: "user_mode_preemption",
+        kernel: Kernel::Test("user_mode_preemption"),
+        setup: Setup::Monitor {
+            after: "READY\n",
+            commands: &["sendkey a"],
+        },
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
+        name: "user_mode_threads",
+        kernel: Kernel::Test("user_mode_threads"),
+        setup: Setup::Plain,
+        expect: Expect::Exit(EXIT_SUCCESS),
+    },
+    Case {
         name: "page_after_free",
         kernel: Kernel::Test("page_after_free"),
         setup: Setup::Plain,

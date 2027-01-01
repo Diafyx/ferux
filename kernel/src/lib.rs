@@ -1,5 +1,5 @@
 //! The Ferux kernel library: the console, its font, the log, the keyboard
-//! layout and the check of program files.
+//! layout, the check of program files and the system calls.
 //!
 //! The kernel binary in `main.rs` uses this library. Unlike the binary, the
 //! library also builds for the host, so its unit tests run with `cargo test`.
@@ -13,3 +13,4 @@ pub mod elf;
 mod font;
 pub mod keyboard;
 pub mod log;
+pub mod system_calls;

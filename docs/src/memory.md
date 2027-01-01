@@ -289,7 +289,7 @@ There is no warning for CPUs of AMD, which do not have the error, and for CPUs t
 
 ### Not supported yet
 
-- There are no system calls.
+- No [system call](system-calls.md) uses the memory of a program yet.
 - Program files cannot be loaded.
 - Programs cannot share memory.
 - All memory is taken when it is mapped, not when it is used first. There is no copy on write.

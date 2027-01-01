@@ -43,12 +43,13 @@ You need [rustup](https://rustup.rs/) and a linker, and on Linux also `curl`. [B
 rustup toolchain install
 ```
 
-The workspace has three crates:
+The workspace has four crates:
 
 | Crate | Purpose |
 |---|---|
 | `kernel` | The kernel, built for the `x86_64-unknown-none` target |
 | `ferux-core` | The trusted core, the only crate that may contain `unsafe` code |
+| `ferux-abi` | The numbers of the system calls and their errors, for the kernel and for programs |
 | `xtask` | The build tool, run with `cargo xtask` |
 
 Build the kernel and the boot files, then boot Ferux in QEMU:
@@ -71,7 +72,7 @@ cargo clippy --workspace --exclude kernel --all-targets -- -D warnings
 cargo clippy -p kernel --lib --tests -- -D warnings
 cargo test --workspace
 cargo +nightly-2026-12-16 miri test -p ferux-core -p kernel --lib
-cargo doc --no-deps -p ferux-core -p kernel --lib --all-features --document-private-items --target x86_64-unknown-none
+cargo doc --no-deps -p ferux-abi -p ferux-core -p kernel --lib --all-features --document-private-items --target x86_64-unknown-none
 cargo doc --no-deps -p xtask --document-private-items
 cargo xtask build
 cargo xtask test

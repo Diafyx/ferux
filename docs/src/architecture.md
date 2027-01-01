@@ -4,17 +4,18 @@ This chapter describes the structure of Ferux and the rules that every part of i
 
 ## Crates
 
-The source is one Cargo workspace with three crates:
+The source is one Cargo workspace with four crates:
 
 | Crate | Kind | Purpose |
 |---|---|---|
-| `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, sets up its memory, writes its log to the serial port and the screen, starts the timer and the scheduler, and logs key presses. The library holds the console, its font, the log and the keyboard layout, so their unit tests run on the host. |
+| `kernel` | `no_std` binary for `x86_64-unknown-none`, and a library | The kernel. It boots, sets up its memory, writes its log to the serial port and the screen, starts the timer and the scheduler, and logs key presses. The library holds the console, its font, the log, the keyboard layout, the check of program files and the system calls, so their unit tests run on the host. |
 | `ferux-core` | `no_std` library | The trusted core, the only crate that may contain `unsafe` code. It has the entry point, the kernel stack, the Limine requests, the GDT, TSS and IDT, the CPU exception handlers, the PIC, local APIC and timer setup, the PS/2 keyboard driver, the frame allocator, the page tables, kernel memory, the kernel heap, the way into user mode and back, threads and their scheduler, framebuffer access, port I/O, the serial driver, the [locks](locks.md), and the support for panic reports. |
+| `ferux-abi` | `no_std` library | The numbers of the [system calls](system-calls.md) and of their errors. The kernel uses it, and programs will use it too, so both always have the same numbers. It has no dependencies. |
 | `xtask` | Host program | The build tool, run with `cargo xtask`. It builds the boot files and the [release image](releases.md), runs Ferux in QEMU, and runs the [tests in QEMU](testing.md). |
 
 `x86_64-unknown-none` is a built-in Rust target for 64-bit x86 code that runs without an operating system underneath. Code for this target has no standard library. It uses `core`, the part of the Rust library that needs no operating system, and can use `alloc`, the part that also needs a [heap](heap.md).
 
-The kernel is `#![no_std]` and `#![no_main]`. It does not link the standard library, and it has no ordinary `main` function, because a bootloader starts it instead of an operating system. `ferux-core` and the kernel library are also `no_std`, except in host tests, which run on the standard test harness.
+The kernel is `#![no_std]` and `#![no_main]`. It does not link the standard library, and it has no ordinary `main` function, because a bootloader starts it instead of an operating system. `ferux-core`, `ferux-abi` and the kernel library are also `no_std`, except in host tests, which run on the standard test harness.
 
 ## The trusted core
 
@@ -57,7 +58,7 @@ The compiler checks the first rule on every build. Clippy checks the second, and
 | `clippy::undocumented_unsafe_blocks` | `deny` | An `unsafe` block without a `// SAFETY:` comment fails Clippy. |
 | `clippy::missing_safety_doc` | `deny` | A public `unsafe fn` without a `# Safety` section fails Clippy. |
 
-`kernel` and `xtask` also state `#![forbid(unsafe_code)]` in their source, so the rule is visible where the code is.
+`kernel`, `ferux-abi` and `xtask` also state `#![forbid(unsafe_code)]` in their source, so the rule is visible where the code is.
 
 CI also counts the `unsafe` blocks, functions, implementations, traits, `extern` blocks and attributes, and the blocks of inline assembly, in `ferux-core` on every pull request. It shows the counts in the summary of the `Unsafe count` job.
 

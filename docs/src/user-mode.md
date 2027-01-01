@@ -25,13 +25,14 @@ let exit = user_mode::run(&mut context, &mut space);
 
 `UserContext` has the registers of a program while it does not run: the 15 general-purpose registers, the address of the next instruction, the stack pointer and the flags. `new` sets everything else to 0, so a new program gets no value from the kernel or from another program. `space` is the [address space](memory.md#memory-of-programs) of the program.
 
-`run` returns when the program causes an exception. Then the context has the registers as they were at that moment. The kernel can change them and call `run` again, and the program goes on. To end a program, the kernel does not call `run` again and drops the address space.
+`run` returns when the program causes an exception or makes a [system call](system-calls.md). Then the context has the registers as they were at that moment. The kernel can change them and call `run` again, and the program goes on. To end a program, the kernel does not call `run` again and drops the address space.
 
 `run` returns an `Exit`:
 
 | Exit | Meaning |
 |---|---|
 | `Exception` | The program caused an exception. It has the vector, the error code if there is one, and for a page fault the address that the program tried to use. |
+| `SystemCall` | The program made a [system call](system-calls.md). The registers in the context have its number and its arguments. |
 | `InvalidContext` | The program did not run, because its [context is not allowed](#checks-before-the-change). |
 
 A breakpoint (`int3`) is an exit like the others. The function for [breakpoints in the kernel](cpu.md#breakpoints) does not run for programs.
@@ -45,7 +46,7 @@ A breakpoint (`int3`) is an exit like the others. The function for [breakpoints 
 1. `run` checks the context, turns interrupts off, and loads the page tables of the program into CR3.
 2. An assembly routine pushes the six registers that a function must keep for its caller, as in the [context switch](threads.md#the-context-switch). Then it writes the stack pointer to the [Task State Segment](cpu.md#the-task-state-segment-and-the-ist-stacks).
 3. It loads the segment registers for programs, all general-purpose registers of the program, and at last RIP, RSP, the flags, CS and SS with one instruction, `iretq`. The two low bits of the new CS are 3, so the CPU is in ring 3 from then on. The new flags also turn interrupts on.
-4. The program runs until it causes an exception. [Interrupts](#interrupts-while-a-program-runs) stop it only for a while.
+4. The program runs until it causes an exception or makes a system call. [Interrupts](#interrupts-while-a-program-runs) stop it only for a while.
 5. The CPU changes to ring 0, turns interrupts off, takes the stack pointer from the Task State Segment, and pushes its part of the frame there. So the kernel never uses the stack of the program, whose stack pointer can have any value. The [entry routine](cpu.md#entry-stubs) saves the registers.
 6. `dispatch` sees that the frame is from user mode, and tells the entry routine not to go back to the program.
 7. A second assembly routine copies the frame to `run`, loads the segment registers of the kernel, and takes the six registers off the stack. Its `ret` returns to `run`, as if step 2 had been an ordinary function call.
@@ -97,7 +98,7 @@ The segments are not a part of the context. They always have the same values.
 | I/O ports | Closed: the I/O privilege level is 0, and the Task State Segment has no permission bitmap. |
 | `syscall`, `sysenter` | Off. They are other ways into the kernel, which Ferux does not use. |
 | Local Descriptor Table | [Off](cpu.md#loading-the-tables). It could have more segments and other ways into the kernel. A selector for this table causes a general protection fault. |
-| `int` | Only for the breakpoint, vector 3. All other gates are closed, see [the IDT](cpu.md#the-interrupt-descriptor-table). |
+| `int` | Only for the breakpoint, vector 3, and for [system calls](system-calls.md), vector 128 (`0x80`). All other gates are closed, see [the IDT](cpu.md#the-interrupt-descriptor-table). |
 
 ### No floating-point numbers yet
 
@@ -120,7 +121,7 @@ An exception in the kernel itself is fatal as before.
 ## Limits
 
 - **Nothing can end a program from outside.** A program with an endless loop does not stop other threads, but it uses its turns for good. `run` never returns then, so the thread and its memory stay in use.
-- There are no system calls. A program can only calculate, use its own memory and end with an exception.
+- There is only one [system call](system-calls.md), with which a program ends itself. A program cannot read input or print text yet.
 - On a CPU without UMIP, a program can find out some addresses and settings of the kernel, for example with `sidt` and `smsw`. It cannot use the memory there. Newer CPUs [forbid these instructions](cpu.md#protections-between-the-kernel-and-programs).
 - A program can read the time stamp counter of the CPU.
 - Each program has one thread.
@@ -148,4 +149,4 @@ So do not run a program that you do not trust together with secrets, such as pas
 
 The case `user_mode_cpu_max` boots the first one again on a CPU with every feature that QEMU has, such as AVX. `user_mode` also runs the five instructions that [UMIP](cpu.md#protections-between-the-kernel-and-programs) forbids. They end the run on that CPU, and work on the default one.
 
-Unit tests check which instruction pointers and which of the 64 flags are allowed, that a new context is empty, that the frame for `iretq` has the segments for programs, which vectors end the run of a program, and the text for an exception.
+Unit tests check which instruction pointers and which of the 64 flags are allowed, that a new context is empty, that the frame for `iretq` has the segments for programs, which vectors end the run of a program, that only vector 128 (`0x80`) is a system call, and the text for an exception.
